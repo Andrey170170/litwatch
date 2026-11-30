@@ -392,8 +392,9 @@ class DatabaseGate:
     open it before use and close it at the end (`async with DatabaseGate(dsn) as db`).
 
     `schema` puts every connection's search path on that schema (tests' throwaway ones). A unit
-    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. Every
-    connection runs with JIT off (`_configure`).
+    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. The pool's
+    connections and the session locks' run with JIT off (`_configure`); the listener only
+    listens.
     """
 
     def __init__(

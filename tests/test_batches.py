@@ -2764,7 +2764,7 @@ async def test_a_batch_whose_deadline_passes_while_its_status_is_read_is_cancell
     await gw.close()
 
 
-async def test_the_batch_lookup_reads_by_its_index(conn: Session, db):
+async def test_the_batch_lookup_reads_by_its_index(db):
     """`in_batch` runs before every call of a batching step, so it must find its rows by request,
     not walk every batched row: on 2026-11-30 a walk took ~570 ms a call and exhausted the pool.
     Planned with sequential scans off, so the plan says which index its predicates allow."""
@@ -2773,7 +2773,6 @@ async def test_the_batch_lookup_reads_by_its_index(conn: Session, db):
     class Capturing(CallJournal):
         async def _one(self, name, query, params=None):
             asked.append((query, params))
-            return await super()._one(name, query, params)
 
     await Capturing(db).in_batch("some request", 7, [1, 2])
     (query, params) = asked[-1]
