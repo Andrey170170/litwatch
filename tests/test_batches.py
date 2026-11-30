@@ -23,7 +23,7 @@ from litwatch.core import FAILED_RUNS
 from litwatch.core.budget import CallStart
 from litwatch.core.fulltext import LEASE
 from litwatch.core.work import ItemState, WorkItem
-from litwatch.gates.context import Attribution, Work, attributed, working
+from litwatch.gates.context import Work, working
 from litwatch.gates.database import LOCKS, DatabaseGate
 from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run
@@ -758,16 +758,20 @@ async def test_a_step_wider_than_the_pool_queues_its_bookkeeping_and_leaves_the_
         journal = Slow(small, await started(conn, "nightly"), n, seconds=0.02)
         gw, anthropic, _, _ = batching(journal)
         asked = [asyncio.create_task(gw.ask("brief", ask(i))) for i in range(n)]
-        await until(lambda: journal.slept >= 20)
-        with attributed(Attribution.system("work gate")):
+        try:
+            await until(lambda: journal.slept >= 20)
             async with small.write("lease heartbeat") as unit:
                 await unit.execute("SELECT 1")
-        assert journal.slept < n  # the step's bookkeeping was still queued meanwhile
-        answers = await asyncio.wait_for(asyncio.gather(*asked), 30)
+            assert journal.slept < n  # the step's bookkeeping was still queued meanwhile
+            answers = await asyncio.wait_for(asyncio.gather(*asked), 30)
+        finally:  # a failure leaves no call holding the schema the fixture drops
+            for task in asked:
+                task.cancel()
+            await asyncio.gather(*asked, return_exceptions=True)
+            await gw.close()
         assert {a.usage.service_tier for a in answers} == {"batch"}
         assert [len(keys) for keys in anthropic.submitted] == [n]
         assert anthropic.calls == []
-        await gw.close()
 
 
 async def test_a_run_started_again_waits_on_the_batch_a_dead_run_sent(conn: Session, db):

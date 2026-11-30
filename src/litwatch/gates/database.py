@@ -22,7 +22,7 @@ LISTEN.
 
 A unit opened `bounded` is one of a class that can come many at once (the Model gate's call
 journal, one per model call however wide a step fans out): it first waits its turn among at most
-`DatabaseGate.bounded` such units, half the pool, so they never hold the rest, which the API, the
+half the pool's such units (at least one), so they never hold the rest, which the API, the
 Work gate's leases and every other unit keep. Waiting for its turn is load, not a lost database:
 it does not count toward the unit's wait for a connection (`timeout`).
 
@@ -399,10 +399,9 @@ class DatabaseGate:
     open it before use and close it at the end (`async with DatabaseGate(dsn) as db`).
 
     `schema` puts every connection's search path on that schema (tests' throwaway ones). A unit
-    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. At most
-    `bounded` units opened `bounded` are open at once: half the pool, at least one. The pool's
-    connections and the session locks' run with JIT off (`_configure`); the listener only
-    listens.
+    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. Units opened
+    `bounded` are open at most half the pool at once, at least one. The pool's connections and
+    the session locks' run with JIT off (`_configure`); the listener only listens.
     """
 
     def __init__(
@@ -415,8 +414,7 @@ class DatabaseGate:
         timeout: float = 30.0,
     ) -> None:
         self._dsn, self._schema, self.timeout = dsn, schema, timeout
-        self.bounded = max(1, max_size // 2)
-        self._turns = asyncio.Semaphore(self.bounded)
+        self._turns = asyncio.Semaphore(max(1, max_size // 2))
         self._pool = AsyncConnectionPool[Connection](
             dsn,
             connection_class=psycopg.AsyncConnection[dict[str, Any]],
