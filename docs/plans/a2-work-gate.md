@@ -327,7 +327,9 @@ Found while building, owned by the stage named.
   run lock taken, text awaited). Raising fails the item, with the cost a `TerminalError` carries (P6: a find
   that failed after deep charged for it); only a lost database (a dropped connection, a server
   shutting down or ending the session, an empty pool) or a lost deadlock or serialization conflict
-  (`gates.work.conflicted`) gives it back to try again. Settling needs a live lease.
+  (`gates.work.conflicted`) gives it back to try again, after a delay that doubles with each such retry in a row
+  (2 seconds, at most 5 minutes, `gates.work.backoff`), logged as an error from the third; a command's item fails
+  instead. Settling needs a live lease.
   `LeaseLostError` from a write unit means the item is no longer the task's.
 - **P2, P3, P5: keys.** A key is unique within its kind while open. A submission that finds its key pending brings
   it forward to the sooner `not_before`, which is the owner's "run it now". One that finds it running marks it

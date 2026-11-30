@@ -17,7 +17,14 @@ from psycopg.abc import Params
 
 from litwatch.core.work import ItemState, Outcome, WorkItem
 from litwatch.gates.context import Attribution, Work, attribution, current_work, working
-from litwatch.gates.database import Cursor, DatabaseGate, LeaseLostError, Query, WriteUnit
+from litwatch.gates.database import (
+    Cursor,
+    DatabaseGate,
+    LeaseLostError,
+    PoolTimeoutError,
+    Query,
+    WriteUnit,
+)
 from litwatch.gates.work import SYSTEM, Done, Later, TerminalError, Worker, WorkGate
 from litwatch.store import work as queue
 from tests.sessions import Session, in_read, sibling, staged
@@ -841,6 +848,57 @@ async def test_only_a_lost_database_or_a_lost_conflict_tries_an_item_again(
         assert (found.outcome, found.attempts) == (Outcome.DONE, 2)
     else:
         assert (found.outcome, found.attempts) == (outcome, 1)
+
+
+async def test_an_item_tried_again_in_a_row_waits_longer_each_time_and_says_so(
+    conn: Session, db, caplog
+):
+    """Tried again after a lost database, an item waits 2 s, doubling each retry in a row up to
+    5 minutes, from its give-back, and is never failed for it; from the third retry in a row it
+    is logged as an error, with its cause. Settled any other way (here, `Later`), its count
+    starts over. Each wait is cut short by a resubmission, the owner's "run it now"."""
+    waits = [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]  # seconds, retries 1 to 10 in a row
+    tries = len(waits)
+    raised: dict[int, datetime] = {}
+
+    async def worker(item: WorkItem) -> Done | Later:
+        if item.attempts == tries + 1:
+            return Later(datetime.now(UTC))
+        if item.attempts == tries + 3:
+            return Done()
+        raised[item.attempts] = datetime.now(UTC)
+        raise PoolTimeoutError("no connection from the pool")
+
+    async def given_back(attempts: int) -> tuple[datetime, datetime]:
+        """The item's `not_before` once it is pending after `attempts`, and when it was seen so;
+        then brought forward."""
+
+        async def pending() -> bool:
+            found = await item(conn, submitted.id)
+            return found.state == ItemState.PENDING and found.attempts == attempts
+
+        await until(pending, f"the item pending after attempt {attempts}")
+        seen = datetime.now(UTC)
+        found = await item(conn, submitted.id)
+        await submit(db, "fulltext", "1")
+        return found.not_before, seen
+
+    caplog.set_level("WARNING", logger="litwatch.gates.work")
+    submitted = await submit(db, "fulltext", "1")
+    slack = timedelta(milliseconds=100)  # the test's clock against the database's
+    async with serving(WorkGate(db, poll=60), {"fulltext": worker}):
+        for attempt in [*range(1, tries + 1), tries + 2]:  # attempt tries + 1 waits (`Later`)
+            wait = timedelta(seconds=waits[attempt - 1 if attempt <= tries else 0])
+            not_before, seen = await given_back(attempt)
+            # Given back after the worker raised and before the test saw it pending.
+            assert raised[attempt] + wait - slack <= not_before <= seen + wait + slack, attempt
+        await until(state_is(conn, submitted.id, ItemState.ENDED), "the item done")
+    found = await item(conn, submitted.id)
+    assert (found.outcome, found.attempts) == (Outcome.DONE, tries + 3)
+
+    tried = [r for r in caplog.records if "is tried again" in r.getMessage()]
+    assert [r.levelname for r in tried] == ["WARNING"] * 2 + ["ERROR"] * 8 + ["WARNING"]
+    assert all(r.exc_info for r in tried if r.levelname == "ERROR")
 
 
 async def test_a_worker_that_exits_while_its_last_write_fails_leaves_its_item(

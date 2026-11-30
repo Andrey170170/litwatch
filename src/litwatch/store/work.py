@@ -502,11 +502,17 @@ def _stored(error: str | None) -> str | None:
 
 
 async def again(
-    unit: WriteUnit, item: WorkItem, not_before: datetime | None = None, *, live: bool = True
+    unit: WriteUnit,
+    item: WorkItem,
+    not_before: datetime | None = None,
+    *,
+    after: timedelta | None = None,
+    live: bool = True,
 ) -> bool:
     """Put the item, held under its lease, back to pending, to run again no earlier than
-    `not_before` (sooner if it was resubmitted meanwhile); when not given, at once, in the place
-    in line it had (its `not_before`, as `take_back` keeps it). The lease must be unexpired but
+    `not_before`, or `after` this unit found it held, by the database's clock (sooner if it
+    was resubmitted meanwhile); when neither is given, at once, in the place in line it had
+    (its `not_before`, as `take_back` keeps it). The lease must be unexpired but
     without `live`, which is for an item whose Worker has stopped (the gate giving it back as it
     stops). A command's item whose owner asked to cancel it ends `CANCELLED` instead, as it
     would have at its next claim. False when the lease is no longer held."""
@@ -523,6 +529,8 @@ async def again(
         )
         await _notify(unit, item.kind)
         return True
+    if after is not None:
+        not_before = held["at"] + after
     wanted = "LEAST(not_before, now())" if not_before is None else _WANTED
     await unit.execute(
         f"UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
