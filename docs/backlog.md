@@ -32,7 +32,10 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 - **Shutdown waits on a blocked journal write.** `Gateway._journalled` (`llm/gateway.py`) waits through every
   cancellation with no bound, so a write blocked inside Postgres (on a lock another transaction holds) holds up
   `serve`'s shutdown until that lock is released. Bound each attempt and the whole drain, then log any write left
-  unfinished.
+  unfinished. Since the bookkeeping bound (2026-11-30), a database lost just after a wide batch settles makes it
+  worse: its ~1,100 settling writes go through 5 connections at a time, each waiting the 30 s pool timeout, so a
+  shutdown can wait about two hours instead of one. Fail the queued writes together once every admitted one has
+  timed out with no progress.
 - **A batch's provider id can go unwritten at shutdown.** The provider accepts a batch, the first write of its id
   (`Batcher._sent`, `CallJournal.batched`, `llm/batches.py`) fails, and the gate closes during the retry backoff: the
   row keeps a null batch id and cost, startup recovers nothing (`ModelGate.recover`), and the same request is sent and
