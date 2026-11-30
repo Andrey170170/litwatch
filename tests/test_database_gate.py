@@ -191,6 +191,12 @@ async def test_a_unit_speaks_the_connections_language(db, conn: Session, probe):
     assert await count(conn) == 3
 
 
+async def test_a_unit_runs_with_jit_off(db):
+    # A short query the planner overestimates would compile for longer than it runs (2026-11-30).
+    async with db.read("reader") as unit:
+        assert (await (await unit.execute("SHOW jit")).fetchone())["jit"] == "off"
+
+
 async def test_a_closed_unit_runs_nothing(db):
     async with db.read("reader") as unit:
         pass

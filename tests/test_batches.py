@@ -2762,3 +2762,26 @@ async def test_a_batch_whose_deadline_passes_while_its_status_is_read_is_cancell
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
+
+
+async def test_the_batch_lookup_reads_by_its_index(conn: Session, db):
+    """`in_batch` runs before every call of a batching step, so it must find its rows by request,
+    not walk every batched row: on 2026-11-30 a walk took ~570 ms a call and exhausted the pool.
+    Planned with sequential scans off, so the plan says which index its predicates allow."""
+    asked: list[tuple[object, object]] = []
+
+    class Capturing(CallJournal):
+        async def _one(self, name, query, params=None):
+            asked.append((query, params))
+            return await super()._one(name, query, params)
+
+    await Capturing(db).in_batch("some request", 7, [1, 2])
+    (query, params) = asked[-1]
+    async with db.read("plan") as unit:
+        await unit.execute("SET LOCAL enable_seqscan = off")
+        plan = [
+            r["QUERY PLAN"]
+            for r in await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+        ]
+    scans = [line for line in plan if "on inference_calls c" in line]
+    assert scans and "inference_calls_unanswered_idx" in scans[0], plan

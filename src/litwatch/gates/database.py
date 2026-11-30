@@ -392,7 +392,8 @@ class DatabaseGate:
     open it before use and close it at the end (`async with DatabaseGate(dsn) as db`).
 
     `schema` puts every connection's search path on that schema (tests' throwaway ones). A unit
-    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`.
+    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. Every
+    connection runs with JIT off (`_configure`).
     """
 
     def __init__(
@@ -412,15 +413,21 @@ class DatabaseGate:
             min_size=min_size,
             max_size=max_size,
             open=False,
-            configure=self._configure if schema else None,
+            configure=self._configure,
             # A connection the server dropped (a restart) is replaced when it is asked for.
             check=AsyncConnectionPool[Connection].check_connection,
             name="litwatch",
         )
 
     async def _configure(self, conn: Connection) -> None:
-        assert self._schema is not None
-        await conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(self._schema)))
+        """A new connection's settings. JIT off: litwatch's queries are short, and a query whose
+        cost the planner overestimates (a subquery per row) would otherwise spend far longer
+        compiling than running, on every call (2026-11-30: ~500 ms of a 570 ms lookup)."""
+        await conn.execute("SET jit = off")
+        if self._schema:
+            await conn.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(self._schema))
+            )
 
     async def open(self) -> None:
         """Open the pool, waiting until its first connections are made; `PoolTimeoutError` when
@@ -564,8 +571,7 @@ class DatabaseGate:
             self._dsn, row_factory=dict_row, autocommit=True
         )
         try:
-            if self._schema:
-                await self._configure(conn)
+            await self._configure(conn)
             if wait:
                 await conn.execute(_statement("pg_advisory_lock", lock), params)
             else:
