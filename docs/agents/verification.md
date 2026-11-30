@@ -16,6 +16,22 @@ The commands below assume the dev setup in [dev-host.md](dev-host.md).
 - How: `uv run pytest --strict-markers tests/<file>`; on the sandbox, `litwatch <job> …` with the papers or window
   named in the claim, then the result read back through the API or the run record.
 
+### Hot paths (per-call, per-paper and per-item queries; a step's fan-out; gate bookkeeping)
+- Works means: what runs once per call, paper or item stays fast on production's tables, and a step's widest fan-out
+  (a batching nightly sends all of a step's calls at once) leaves the Database gate's pool for everything else.
+- Evidence: for a new or changed query on such a path, its `EXPLAIN (ANALYZE)` on a copy of production, with the
+  change's migrations applied, in the PR; and a test that plans it with sequential scans off and names the index it
+  reads (`test_the_batch_lookup_reads_by_its_index`). For a change to the Model gate's call path, a step's width or
+  the pool: one batching nightly on the sandbox with no `--limit`, over a weekday's papers, its run record read back
+  and the logs searched for pool timeouts. `--limit 25` on a small sandbox hides both the table size and the
+  fan-out: that is how 2026-11-30's night failed after every sandbox run passed. The two stand for production
+  together, size by the copy and width by the nightly: a copy of production cannot run a fresh night, its papers
+  already done.
+- How: `scripts/refresh-sandbox.sh --production --db <scratch>` and `psql` on it (drop it after the merge); the
+  nightly on a sandbox built with `--since D --until D` from the archive, under a strict `serve` whose `litwatch.toml`
+  sets a batch
+  `deadline` (about $3 to $8 by the week's nights, nothing caps it; and the batch's hours).
+
 ### What the models write or decide (prompts, request shapes, roles, models, thresholds)
 - Works means: quality holds or improves on the gold set at a known cost.
 - Evidence: the quality harness before and after on the same gold set; for classification,
