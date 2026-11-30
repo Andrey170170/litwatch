@@ -9,12 +9,14 @@ on it then saves only its output or why that could not be used, on that row. A r
 not settled again, so a batch read twice is accounted for once.
 
 Every unit is the Model gate's bookkeeping (`gates.context.bookkeeping`), not fenced: a call's
-charge stands whatever becomes of its item's lease. A run's cost and calls by role are derived
-from its rows under its `retally` lock (`tally`), by its close and by each batch settlement that
-reaches it alike, so whichever writes last has seen every row. A batch settlement commits its
-calls' outcomes, what the provider said with them and the totals of the runs it reached in one
-unit, which takes those runs' `retally` locks (in the gate's order) as it opens, before it
-touches a row (`_settling`)."""
+charge stands whatever becomes of its item's lease; and bounded (`DatabaseGate.read`): a
+batching step has every call in flight at once, and their units queue for half the pool rather
+than take it all. A run's cost and calls by role are derived from its rows under its `retally`
+lock (`tally`), by its close and by each batch settlement that reaches it alike, so whichever
+writes last has seen every row. A batch settlement commits its calls' outcomes, what the
+provider said with them and the totals of the runs it reached in one unit, which takes those
+runs' `retally` locks (in the gate's order) as it opens, before it touches a row
+(`_settling`)."""
 
 from __future__ import annotations
 
@@ -109,7 +111,9 @@ def _settled(outcomes: Iterable[tuple[Any, CallOutcome]], name: str) -> Jsonb:
 class CallJournal:
     """The calls of run `run_id`, or with none the Model gate's own journal, which opens and
     settles the calls of every run's batches. Each read and write is a short unit of its own on
-    `db`: calls finish while the job works, and no model call runs inside a unit. Without
+    `db`: calls finish while the job works, and no model call runs inside a unit. Its units are
+    bounded (`DatabaseGate.read`): every journal of the process shares the gate's one bound, so
+    however many calls are in flight, their bookkeeping holds at most half the pool. Without
     `observes` (an evaluation run, which writes its own tables only) it keeps no provider
     observations, and its calls neither batch nor wait on a batch. A run that observes reuses no
     evaluation run's answer, nor counts its refusals (`cached`, `refused`); without `reuses` (a
@@ -127,20 +131,20 @@ class CallJournal:
         self.db, self.run_id, self.observes, self.reuses = db, run_id, observes, reuses
 
     async def _one(self, name: str, query: Query, params: Any = None) -> dict[str, Any] | None:
-        """The first row of a read, in a read unit of its own."""
+        """The first row of a read, in a bounded read unit of its own."""
         with bookkeeping(GATE):
-            async with self.db.read(f"journal: {name}") as unit:
+            async with self.db.read(f"journal: {name}", bounded=True) as unit:
                 return await (await unit.execute(query, params)).fetchone()
 
     async def _all(self, name: str, query: Query, params: Any = None) -> list[dict[str, Any]]:
         with bookkeeping(GATE):
-            async with self.db.read(f"journal: {name}") as unit:
+            async with self.db.read(f"journal: {name}", bounded=True) as unit:
                 return await (await unit.execute(query, params)).fetchall()
 
     @asynccontextmanager
     async def _writing(self, name: str, locks: Iterable[Any] = ()) -> AsyncGenerator[WriteUnit]:
         with bookkeeping(GATE):
-            async with self.db.write(f"journal: {name}", locks=locks) as unit:
+            async with self.db.write(f"journal: {name}", locks=locks, bounded=True) as unit:
                 yield unit
 
     async def _write(self, name: str, query: Query, params: Any = None) -> list[dict[str, Any]]:

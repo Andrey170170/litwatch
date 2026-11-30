@@ -20,6 +20,12 @@ network calls (`HELD_ACROSS_CALLS`) are not units: `db.held` keeps each on a con
 own, outside the pool; so does `db.startup` the migration lock, and `db.listen` the Work gate's
 LISTEN.
 
+A unit opened `bounded` is one of a class that can come many at once (the Model gate's call
+journal, one per model call however wide a step fans out): it first waits its turn among at most
+half the pool's such units (at least one), so they never hold the rest, which the API, the
+Work gate's leases and every other unit keep. Waiting for its turn is load, not a lost database:
+it does not count toward the unit's wait for a connection (`timeout`).
+
 A write unit opened under a work context (`gates.context.working`, set by the Work gate for a
 work item's task) is fenced: before its locks, it takes the item's row `FOR KEY SHARE`, then
 checks that the item's lease is the task's and unexpired by the clock, or fails with
@@ -33,6 +39,7 @@ units are not fenced.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -45,7 +52,7 @@ from collections.abc import (
     Iterable,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, LiteralString, Self
@@ -392,9 +399,9 @@ class DatabaseGate:
     open it before use and close it at the end (`async with DatabaseGate(dsn) as db`).
 
     `schema` puts every connection's search path on that schema (tests' throwaway ones). A unit
-    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. The pool's
-    connections and the session locks' run with JIT off (`_configure`); the listener only
-    listens.
+    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. Units opened
+    `bounded` are open at most half the pool at once, at least one. The pool's connections and
+    the session locks' run with JIT off (`_configure`); the listener only listens.
     """
 
     def __init__(
@@ -407,6 +414,7 @@ class DatabaseGate:
         timeout: float = 30.0,
     ) -> None:
         self._dsn, self._schema, self.timeout = dsn, schema, timeout
+        self._turns = asyncio.Semaphore(max(1, max_size // 2))
         self._pool = AsyncConnectionPool[Connection](
             dsn,
             connection_class=psycopg.AsyncConnection[dict[str, Any]],
@@ -451,6 +459,11 @@ class DatabaseGate:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    def _turn(self, bounded: bool) -> AbstractAsyncContextManager[Any]:
+        """A bounded unit's turn among the others, held until its connection is back; waited
+        for untimed. Nothing for an unbounded one."""
+        return self._turns if bounded else nullcontext()
+
     @asynccontextmanager
     async def _connection(self, name: str) -> AsyncIterator[Connection]:
         """A connection from the pool for the unit `name`."""
@@ -468,12 +481,13 @@ class DatabaseGate:
             await self._pool.putconn(conn)
 
     @asynccontextmanager
-    async def read(self, name: str) -> AsyncIterator[ReadUnit]:
+    async def read(self, name: str, *, bounded: bool = False) -> AsyncIterator[ReadUnit]:
         """A read unit: a repeatable-read, read-only transaction, so every read in it sees one
-        snapshot and Postgres refuses a write. It takes no advisory lock."""
+        snapshot and Postgres refuses a write. It takes no advisory lock. `bounded`: it waits
+        its turn among the bounded units first (the module's docstring)."""
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
-        async with self._connection(name) as conn:
+        async with self._turn(bounded), self._connection(name) as conn:
             unit = ReadUnit(name, conn)
             async with _entered(unit), conn.transaction():
                 await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -487,6 +501,7 @@ class DatabaseGate:
         taxonomy: TaxonomyLock | None = None,
         papers: Iterable[str] = (),
         locks: Iterable[Named] = (),
+        bounded: bool = False,
     ) -> AsyncIterator[WriteUnit]:
         """A write unit: a transaction that takes the locks named here as it opens, in the
         gate's order whatever order they are named in, commits at the end of the block and
@@ -495,7 +510,8 @@ class DatabaseGate:
         `papers` are locked under the taxonomy lock, so naming any needs `taxonomy` too:
         `"shared"` for a write that settles them, `"exclusive"` for a taxonomy edit, which may
         lock more as it finds them (`WriteUnit.lock_papers`). `locks` are the others, by name,
-        or name and argument (`("rerun", topic)`)."""
+        or name and argument (`("rerun", topic)`). `bounded`: it waits its turn among the bounded
+        units first (the module's docstring)."""
         if taxonomy not in (None, "shared", "exclusive"):
             raise ValueError(f"the taxonomy lock is shared or exclusive, not {taxonomy!r}")
         if isinstance(papers, str):
@@ -507,7 +523,7 @@ class DatabaseGate:
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
         work = current_work()
-        async with self._connection(name) as conn:
+        async with self._turn(bounded), self._connection(name) as conn:
             unit = WriteUnit(name, conn, taxonomy)
             async with _entered(unit), conn.transaction():
                 if work is not None:

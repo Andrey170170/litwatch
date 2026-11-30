@@ -732,6 +732,48 @@ class Together(CallJournal):
         return row
 
 
+class Slow(Together):
+    """`Together`, each lookup first holding a unit of its journal for `seconds`, as a slow
+    `in_batch` did in production; `slept` counts those done."""
+
+    def __init__(self, db, run_id: int, n: int, seconds: float) -> None:
+        super().__init__(db, run_id, n)
+        self.seconds, self.slept = seconds, 0
+
+    async def in_batch(self, key: str, work_id: int | None, owned: list[int] | None = None):
+        await self._one("slow", "SELECT pg_sleep(%s)", (self.seconds,))
+        self.slept += 1
+        return await super().in_batch(key, work_id, owned)
+
+
+async def test_a_step_wider_than_the_pool_queues_its_bookkeeping_and_leaves_the_rest(
+    conn: Session,
+):
+    """A batching step has every call in flight (`Gateway.width`), each with its journal's
+    units: they queue for their share of the pool, untimed, so none fails for want of a
+    connection, all join one batch, and another unit (a lease's heartbeat) still gets one."""
+    n = 200
+    async with DatabaseGate(conn.test_dsn, conn.test_schema, max_size=4, timeout=0.5) as small:
+        # Unbounded, n units of 20 ms on 4 connections queue for 1 s, past the 0.5 s timeout.
+        journal = Slow(small, await started(conn, "nightly"), n, seconds=0.02)
+        gw, anthropic, _, _ = batching(journal)
+        asked = [asyncio.create_task(gw.ask("brief", ask(i))) for i in range(n)]
+        try:
+            await until(lambda: journal.slept >= 20)
+            async with small.write("lease heartbeat") as unit:
+                await unit.execute("SELECT 1")
+            assert journal.slept < n  # the step's bookkeeping was still queued meanwhile
+            answers = await asyncio.wait_for(asyncio.gather(*asked), 30)
+        finally:  # a failure leaves no call holding the schema the fixture drops
+            for task in asked:
+                task.cancel()
+            await asyncio.gather(*asked, return_exceptions=True)
+            await gw.close()
+        assert {a.usage.service_tier for a in answers} == {"batch"}
+        assert [len(keys) for keys in anthropic.submitted] == [n]
+        assert anthropic.calls == []
+
+
 async def test_a_run_started_again_waits_on_the_batch_a_dead_run_sent(conn: Session, db):
     dead = await started(conn, "nightly")
     gw, anthropic, _, clock = batching(Together(db, dead, 2), hold=True)

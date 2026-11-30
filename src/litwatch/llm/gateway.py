@@ -353,7 +353,8 @@ class Gateway:
 
     def width(self, limit: int) -> int:
         """A step's calls in flight: all of them while batching, so a step is one batch (normal
-        calls stay bounded per provider); else `limit`."""
+        calls stay bounded per provider, and the journal's units queue for their share of the
+        pool, `store.calls.CallJournal`); else `limit`."""
         return MAX_REQUESTS if self.batching else limit
 
     async def settle(self) -> None:
