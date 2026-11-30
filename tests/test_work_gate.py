@@ -17,8 +17,25 @@ from psycopg.abc import Params
 
 from litwatch.core.work import ItemState, Outcome, WorkItem
 from litwatch.gates.context import Attribution, Work, attribution, current_work, working
-from litwatch.gates.database import Cursor, DatabaseGate, LeaseLostError, Query, WriteUnit
-from litwatch.gates.work import SYSTEM, Done, Later, TerminalError, Worker, WorkGate
+from litwatch.gates.database import (
+    Cursor,
+    DatabaseGate,
+    LeaseLostError,
+    PoolTimeoutError,
+    Query,
+    WriteUnit,
+)
+from litwatch.gates.work import (
+    RETRY_ALARM,
+    RETRY_MOST,
+    SYSTEM,
+    Done,
+    Later,
+    TerminalError,
+    Worker,
+    WorkGate,
+    backoff,
+)
 from litwatch.store import work as queue
 from tests.sessions import Session, in_read, sibling, staged
 from tests.working import WAIT, serving, until
@@ -841,6 +858,57 @@ async def test_only_a_lost_database_or_a_lost_conflict_tries_an_item_again(
         assert (found.outcome, found.attempts) == (Outcome.DONE, 2)
     else:
         assert (found.outcome, found.attempts) == (outcome, 1)
+
+
+async def test_an_item_tried_again_in_a_row_waits_longer_each_time_and_says_so(
+    conn: Session, db, caplog
+):
+    """Tried again after a lost database, an item waits `backoff` of its retries in a row,
+    doubling up to the cap, and is never failed for it; from the third retry in a row it is
+    logged as an error. Settled any other way (here, `Later`), its count starts over. Each wait
+    is cut short by a resubmission, the owner's "run it now"."""
+    tries = 10  # the last two at the cap
+    assert backoff(tries - 1) == RETRY_MOST > backoff(tries - 2)
+
+    async def worker(item: WorkItem) -> Done | Later:
+        if item.attempts == tries + 1:
+            return Later(datetime.now(UTC))
+        if item.attempts == tries + 3:
+            return Done()
+        raise PoolTimeoutError("no connection from the pool")
+
+    async def waits(attempts: int) -> timedelta:
+        """How long the item waits once it is pending after `attempts`, by the database's
+        clock; then brought forward."""
+
+        async def pending() -> bool:
+            found = await item(conn, submitted.id)
+            return found.state == ItemState.PENDING and found.attempts == attempts
+
+        await until(pending, f"the item pending after attempt {attempts}")
+        row = await (
+            await conn.execute(
+                "SELECT not_before - clock_timestamp() AS wait FROM work_items WHERE id = %s",
+                (submitted.id,),
+            )
+        ).fetchone()
+        await submit(db, "fulltext", "1")
+        return row["wait"]
+
+    caplog.set_level("WARNING", logger="litwatch.gates.work")
+    submitted = await submit(db, "fulltext", "1")
+    async with serving(WorkGate(db, poll=60), {"fulltext": worker}):
+        for attempt in [*range(1, tries + 1), tries + 2]:  # attempt tries + 1 waits (`Later`)
+            retry = attempt if attempt <= tries else 1
+            wait = await waits(attempt)
+            assert backoff(retry) - timedelta(seconds=1) < wait <= backoff(retry), attempt
+        await until(state_is(conn, submitted.id, ItemState.ENDED), "the item done")
+    found = await item(conn, submitted.id)
+    assert (found.outcome, found.attempts) == (Outcome.DONE, tries + 3)
+
+    levels = [r.levelname for r in caplog.records if "is tried again" in r.getMessage()]
+    calm = RETRY_ALARM - 1
+    assert levels == ["WARNING"] * calm + ["ERROR"] * (tries - calm) + ["WARNING"]
 
 
 async def test_a_worker_that_exits_while_its_last_write_fails_leaves_its_item(

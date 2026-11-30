@@ -21,7 +21,9 @@ A Worker returns how the item ended: `Done` (or None), or `Later` to have it wai
 One that raises fails the item, with the cost a `TerminalError` carries, unless the database was
 lost under it, or a statement lost a deadlock or a serialization conflict to another transaction
 (`conflicted`): then the item is given back to be tried again, so a turn or a pass is never left
-with no item to run it.
+with no item to run it, after a delay that doubles with each such retry in a row (`backoff`),
+logged as an error from the third on, so a database that stays away is neither hammered nor
+retried in silence.
 Settling needs the lease still live. A failed settling (the database lost) is logged, and the
 item is left to its lease, so it is taken back once that lapses.
 
@@ -47,7 +49,7 @@ import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -75,6 +77,21 @@ RETRY_SECONDS = 1.0
 RETIRE_WAIT = timedelta(seconds=5)
 # The gate's own bookkeeping.
 SYSTEM = Attribution.system("work gate")
+# An item given back after a lost database or a lost conflict (`retryable`) waits before it is
+# tried again: `RETRY_FIRST` the first time, double that each retry in a row, at most
+# `RETRY_MOST`. A lost deadlock's rival has committed within the first wait, and a dropped
+# connection is replaced; a database that stays away, or a pool that stays exhausted, is tried
+# a dozen times an hour at most, not every minute (2026-11-30: 292 tries in 5.5 hours).
+RETRY_FIRST = timedelta(seconds=2)
+RETRY_MOST = timedelta(minutes=5)
+# From this retry in a row on, an item tried again is logged as an error: something is wrong
+# for longer than a blip.
+RETRY_ALARM = 3
+
+
+def backoff(retries: int) -> timedelta:
+    """How long an item waits before its `retries`th retry in a row (1 for the first)."""
+    return min(RETRY_FIRST * 2 ** min(retries - 1, 16), RETRY_MOST)
 
 
 @dataclass(frozen=True)
@@ -119,8 +136,8 @@ def _describe(exc: BaseException) -> str:
 def database_lost(exc: BaseException) -> bool:
     """Whether `exc` says the database went away under the work (its connection dropped, the
     server shut down or ended the session, the pool had none to give), not that a statement
-    failed: such an item is tried again, not failed. A group of errors says so when each of
-    them does."""
+    failed: such an item is tried again after a delay (`backoff`), not failed. A group of
+    errors says so when each of them does."""
     if isinstance(exc, BaseExceptionGroup):
         return all(database_lost(e) for e in exc.exceptions)
     if isinstance(exc, PoolTimeoutError):
@@ -147,9 +164,11 @@ def conflicted(exc: BaseException) -> bool:
 
 
 def retryable(exc: BaseException) -> bool:
-    """Whether the item `exc` ended is tried again rather than failed: the database was lost
-    under it, or a statement lost a conflict (`database_lost`, `conflicted`); a group of errors
-    when each of them is one or the other (a task group's, the digests')."""
+    """Whether the item `exc` ended is tried again, after a delay that grows with each retry
+    in a row (`backoff`), rather than failed: the database was lost under it, or a statement
+    lost a conflict (`database_lost`, `conflicted`); a group of errors when each of them is one
+    or the other (a task group's, the digests'). A command's item fails instead
+    (`store.work.once`)."""
     if isinstance(exc, BaseExceptionGroup):
         return all(retryable(e) for e in exc.exceptions)
     return database_lost(exc) or conflicted(exc)
@@ -208,6 +227,10 @@ class WorkGate:
         self._keys: Mapping[str, Collection[str]] | None = None  # as `run` was given them
         # The items running here, each with what is set when its owner asks to cancel it.
         self._running: dict[int, asyncio.Event] = {}
+        # How many times in a row each item was tried again (`retryable`), until it is claimed
+        # here once more. Kept in memory: under D4 one `serve` runs them, and a restart only
+        # starts the count over.
+        self._retries: dict[int, int] = {}
         self._retire: Callable[[], Awaitable[None]] | None = None  # while `run` serves
 
     @property
@@ -351,7 +374,9 @@ class WorkGate:
 
     async def _supervise(self, item: WorkItem, worker: Worker, since: float) -> None:
         """Own one committed claim to its settling: run its Worker under its lease, unless the
-        lease ran out before it could start, or its owner cancelled it before."""
+        lease ran out before it could start, or its owner cancelled it before. Its count of
+        retries in a row goes with the claim: only `_settle` trying it again puts it back."""
+        retries = self._retries.pop(item.id, 0)
         if item.cancel_asked is not None:
             await self._change("cancel", lambda unit: _cancelled(unit, item))
             return
@@ -360,10 +385,11 @@ class WorkGate:
             log.warning("work: %s %s (item %s) leased too late to start", *_name(item))
             await self._give_back(item)
             return
-        await self._run(item, worker, since)
+        await self._run(item, worker, since, retries)
 
-    async def _run(self, item: WorkItem, worker: Worker, since: float) -> None:
-        """Run `item` by `worker` under its lease and settle it. The Worker is cancelled once at
+    async def _run(self, item: WorkItem, worker: Worker, since: float, retries: int) -> None:
+        """Run `item` by `worker` under its lease and settle it, `retries` the times it was
+        tried again in a row before this run (`_settle`). The Worker is cancelled once at
         most, so its cleanup runs to its end under the claim: by the gate stopping, its lease
         lost, or (a command's) its owner's cancel, after which the item ends failed."""
         lost, cancelling = asyncio.Event(), asyncio.Event()
@@ -397,7 +423,7 @@ class WorkGate:
             if handler.cancelled():  # by no one here: it stopped, so it is given back
                 await self._give_back(item)
                 return
-            await self._settle(item, handler)
+            await self._settle(item, handler, retries)
         finally:
             self._running.pop(item.id, None)
             if stopper is not None:
@@ -414,8 +440,11 @@ class WorkGate:
         with working(Work(item)), attributed(Attribution.work(item.id)):
             return await worker(item)
 
-    async def _settle(self, item: WorkItem, handler: asyncio.Task[Result | None]) -> None:
-        """Record how the Worker's run ended."""
+    async def _settle(
+        self, item: WorkItem, handler: asyncio.Task[Result | None], retries: int
+    ) -> None:
+        """Record how the Worker's run ended. Tried again (`retryable`), it waits `backoff`
+        of its retries in a row, `retries` before this one, and counts this one."""
         error = handler.exception()
         if isinstance(error, LeaseLostError):
             log.warning("work: %s %s (item %s) lost its lease", *_name(item))
@@ -426,8 +455,20 @@ class WorkGate:
                 "fail", lambda unit: queue.end(unit, item, Outcome.FAILED, error=lost_db)
             )
         elif error is not None and retryable(error):
-            log.warning("work: %s %s (item %s) is tried again: %s", *_name(item), error)
-            await self._change("try again", lambda unit: queue.again(unit, item))
+            retries += 1
+            wait = backoff(retries)
+            log.log(
+                logging.ERROR if retries >= RETRY_ALARM else logging.WARNING,
+                "work: %s %s (item %s) is tried again in %ss (retry %s in a row, attempt %s): %s",
+                *_name(item),
+                f"{wait.total_seconds():g}",
+                retries,
+                item.attempts,
+                error,
+            )
+            self._retries[item.id] = retries
+            at = datetime.now(UTC) + wait
+            await self._change("try again", lambda unit: queue.again(unit, item, at))
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
             failure, spent = (

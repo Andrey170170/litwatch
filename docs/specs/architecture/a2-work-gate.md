@@ -85,7 +85,8 @@ back, ending it. Every write unit opened for an item checks, in its own transact
 item's current, unexpired one, and holds the item's row so that a takeover waits for the unit to end; so no write
 under a lost lease commits after a peer takes the item. A failed heartbeat also cancels the item's task, so the work
 stops rather than running on to the end of its block. A pooled connection lost in the middle of an item leaves the
-item to be tried again rather than ending it failed. This closes the backlog's cases except the run lock's, which
+item to be tried again rather than ending it failed, after a delay that grows with each retry in a row, so a database
+that stays away is neither hammered nor retried in silence. This closes the backlog's cases except the run lock's, which
 stays open through A3.
 
 ## The Model gate
