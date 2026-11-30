@@ -49,7 +49,7 @@ import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -79,9 +79,8 @@ RETIRE_WAIT = timedelta(seconds=5)
 SYSTEM = Attribution.system("work gate")
 # An item given back after a lost database or a lost conflict (`retryable`) waits before it is
 # tried again: `RETRY_FIRST` the first time, double that each retry in a row, at most
-# `RETRY_MOST`. A lost deadlock's rival has committed within the first wait, and a dropped
-# connection is replaced; a database that stays away, or a pool that stays exhausted, is tried
-# a dozen times an hour at most, not every minute (2026-11-30: 292 tries in 5.5 hours).
+# `RETRY_MOST`, so a database that stays away, or a pool that stays exhausted, is not tried
+# every minute (2026-11-30: 292 tries in 5.5 hours). The wait runs from the give-back's commit.
 RETRY_FIRST = timedelta(seconds=2)
 RETRY_MOST = timedelta(minutes=5)
 # From this retry in a row on, an item tried again is logged as an error: something is wrong
@@ -457,18 +456,19 @@ class WorkGate:
         elif error is not None and retryable(error):
             retries += 1
             wait = backoff(retries)
+            alarm = retries >= RETRY_ALARM
             log.log(
-                logging.ERROR if retries >= RETRY_ALARM else logging.WARNING,
+                logging.ERROR if alarm else logging.WARNING,
                 "work: %s %s (item %s) is tried again in %ss (retry %s in a row, attempt %s): %s",
                 *_name(item),
                 f"{wait.total_seconds():g}",
                 retries,
                 item.attempts,
                 error,
+                exc_info=error if alarm else None,  # a group's message hides its cause
             )
             self._retries[item.id] = retries
-            at = datetime.now(UTC) + wait
-            await self._change("try again", lambda unit: queue.again(unit, item, at))
+            await self._change("try again", lambda unit: queue.again(unit, item, after=wait))
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
             failure, spent = (
