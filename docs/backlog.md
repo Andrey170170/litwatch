@@ -12,7 +12,9 @@ it are merged. A note leaves `docs/notes/` once every item it holds is merged.
 ## Now
 
 The rework's A2 is built ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); one weekday night after its last deploy
-checks it (V9). A3, below, is next: shape first.
+checks it (V9). Its first night, 2026-11-30, failed: the analyse step's journal lookups exhausted the pool until the
+batch deadline (`notes/v9-pool-exhaustion-2026-11-30.md`). The fixes (an index and JIT off, the Model gate's
+bookkeeping bounded, retries backed off) go out first; then V9 again. A3, below, is next: shape first.
 
 ## The rework
 
@@ -57,6 +59,11 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   interval plus the status and results reads' budgets (`POLL_SECONDS`, `OPERATION_SECONDS`).
 - **A replay can spend past its confirmed estimate.** A replay run by `serve` (`jobs/commands.py`) regrades papers
   whose text changed after its estimate was confirmed, without asking again (found in #190's review).
+- **One lookup for a step's calls.** Each batched call still asks `CallJournal.in_batch` and `cached` on its own:
+  since 2026-11-30 they read by an index and queue behind the bookkeeping bound, so a step of ~1,100 calls costs
+  ~1,100 short units. Merging a step's lookups into one query by key is the next step if that volume ever shows
+  (the slow-unit warning, A4's pool telemetry). The per-call parameters differ (the asking item, the owned
+  batches), so it fits the one-owner cleanup below better than a change on its own.
 - **The cleanup that removes this class.** Several places decide whether a batched request's answer is already known
   or paid for: `CallJournal.in_batch`, `Gateway._batched` and its cache recheck in `_ask`, and `Batcher.attach` and
   `_taken`. One owner per batch in the gate, holding its waiters and its final result in one map, would take that
@@ -66,6 +73,12 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 Shape, blueprint, drive.
 
+- **Lanes in the pool.** One pool of 10 serves every Worker, the API, the Work gate's lease heartbeats and the
+  Model gate's bookkeeping. Since 2026-11-30 the bookkeeping takes at most a share of it, but nothing keeps
+  connections for heartbeats and requests: a step that holds many units at once can still make a heartbeat or a
+  page wait toward the 30 s pool timeout. Reserve a share for each, as the Work gate's lanes share work; the
+  download worker's process (A6) gets its own pool, within Postgres's connection limit
+  (`notes/v9-pool-exhaustion-2026-11-30.md`).
 - **Background Deep work beside a due nightly.** Since A2's P3, background Deep work (an automatic pass, a re-run's)
   waits for the nightly once its fire is an item, but not in the moment between the fire falling due and the
   scheduler submitting it (a retried submission widens it). A Deep pass started then holds the one `deep` admission,
@@ -103,6 +116,10 @@ Shape (with sketches), blueprint, drive.
 - **Evals as checks** (review, project 6): maintained inputs in `evals/` apart from historical reports, then a
   performance evaluation CI can run (API latency on the main pages and search, bundle size, render counts).
 - **The evaluation harnesses resume past a half-written last line** (review, project 8).
+- **A queue for connections and a looping item show.** The slow-unit warning times a unit once it has its
+  connection, so on 2026-11-30 a queue of ~1,100 units waiting for one showed nothing until `PoolTimeoutError`.
+  Log the pool's waiters and wait times (psycopg_pool's stats), and mark an item tried many times on the Jobs page
+  and in `/status`, so a night that keeps failing is seen before its digests are late.
 - **Release links' waits and host requests are logged:** a find's wait for the archive's text, and a re-check's host
   request, log nothing today. They show only as `attempts` and the link's `checked_at`.
 
@@ -110,6 +127,10 @@ Shape (with sketches), blueprint, drive.
 
 Blueprint each; shape for Files.
 
+- **A pass awaiting text the archive keeps failing for is asked again without end.** Full-text pass 841
+  (2610.36449) has waited for its text since 2026-11-24 while the archive answers HTTP 500: its item had been tried
+  15,857 times by 2026-11-30, every `TEXT_WAIT`. The Fetch gate's retries should back off on a failing source and
+  say so, and a source failing for days should end the wait as a failure the owner sees.
 - **Zotero's five GETs per unchanged item** go, with its client moving onto the Fetch gate (review, project 8),
   unless "Save to Zotero" (below) replaces the integration first.
 
@@ -195,6 +216,10 @@ Built between milestones, on whatever structure exists then.
   - deep caps an answer at 12 links: LoopTitan's (2611.34821) 18 weight repositories became 12. The finder's note
     naming the rest stays in deep's job, and nothing in litwatch shows that more exist;
   - Hugging Face datasets are stored as kind "code" (AliceAI, 2611.34529): the contract has only code and weights.
+  - a find that failed on a passing provider error (OpenAI 503 `subscription_sharing_user_unavailable`, three on
+    2026-11-30) is not asked again until the next trigger (a new version, the owner's action); two of that night's
+    were found later only because the nightly analysed their papers again. A transient failure could be asked
+    again once, later.
 
   *Needs shaping.*
 
