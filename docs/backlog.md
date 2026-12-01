@@ -11,10 +11,10 @@ it are merged. A note leaves `docs/notes/` once every item it holds is merged.
 
 ## Now
 
-The rework's A2 is built ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); one weekday night after its last deploy
-checks it (V9). Its first night, 2026-11-30, failed: the analyse step's journal lookups exhausted the pool until the
-batch deadline (`notes/v9-pool-exhaustion-2026-11-30.md`). The fixes (an index and JIT off, the Model gate's
-bookkeeping bounded, retries backed off) go out first; then V9 again. A3, below, is next: shape first.
+The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)): V9 failed on its first
+night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
+(`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3, below,
+is next: shape first.
 
 ## The rework
 
@@ -22,8 +22,9 @@ The backend brought to the roles and gates of [`specs/architecture.md`](specs/ar
 time. A0, the role checks and the baseline, was merged on 2026-11-10
 ([`plans/a0-rules-baseline.md`](plans/a0-rules-baseline.md)). A1, the Database gate, was built and deployed by
 2026-11-21 ([`plans/a1-database-gate.md`](plans/a1-database-gate.md)). A2, the Work gate, was built by 2026-11-27
-([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); what it deferred is below, under "Model gate hardening", "Work
-with more than one writer" and A4. Each milestone's shape goes in `specs/architecture/`, its plan in `plans/`.
+and checked on 2026-12-01 ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); what it deferred is below, under
+"Model gate hardening", "Work with more than one writer" and A4. Each milestone's shape goes in
+`specs/architecture/`, its plan in `plans/`.
 
 ### Model gate hardening
 
@@ -47,6 +48,11 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 - **A reservation outlives a cancelled call.** A call cancelled after its row commits and before it is sent
   (`Gateway._complete`, `opened`) leaves that row's reservation (`inference_calls.reserved`) counted, so the job's
   ceiling is overcounted by that one reservation: a conservative error.
+- **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops or a cancel lands
+  is cancelled inside `Gateway._complete` (`llm/gateway.py`); `_ask` settles its row only on a `CallError`, so the
+  row `opened` started keeps no output, no error and no cost, and the next item asks the same request again. The
+  provider may have billed the first. P5's sandbox left 11 such rows (up to about $0.003). Settle such a row, through
+  `_journalled`, as an unknown charge at its reservation, as a timeout is.
 - **A failed tally undoes a failed job's close.** P4 tallies a run in its close unit (`jobs/context.py`, `_finish`),
   so a tally that fails once the job has failed rolls back `runs.finish`: the run keeps no finish time and no error,
   and the nightly retries its fire through `UnclosedError`. Close again without the tally in a fresh unit,
@@ -192,6 +198,18 @@ Built between milestones, on whatever structure exists then.
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").
 
+- **`litwatch ping` fails on a decisions role.** `_ping` (`src/litwatch/jobs/commands.py`) asks every role through
+  `ask`, OpenRouter's chat-completions endpoint, so `litwatch ping classify` fails: OpenRouter rejects the
+  classifier's decisions model (`typesafe/jev-1.13`) there. Classification itself goes through `decide`
+  (`OpenRouterProvider.decide`, `DECISIONS_URL`), so only the check is wrong. Found on P5's sandbox (2026-11-27);
+  `main`'s `ping` built the same request before. Ping a role with `decisions` set through `decide`.
+- **OpenRouter's error text keeps the account's `user_id`.** `OpenRouterProvider._call` (`llm/openrouter.py`) words
+  an API error it does not read as a refusal `f"{type(exc).__name__}: {exc}"`, and the SDK's message carries
+  OpenRouter's response body, whose metadata names the account's `user_id`. That text is stored: the `ping classify`
+  failure above kept it in its item's error, and a journalled call keeps it as `provider: …` in
+  `inference_calls.error` (`Gateway`, `journal.reject`). Keep the status and the error's message, and leave out the
+  body's identifying fields.
+
 - **Deep reads back on**, once models write well enough without the agent's heavy tooling. The Deep read
   ([`specs/deep-read.md`](specs/deep-read.md)) is built (P1 to P6) and off since 2026-11-15: the owner's read of P6
   found it still not well written. Needs shaping first: what to try (a newer model, a lighter setup) and how to
@@ -200,6 +218,26 @@ Built between milestones, on whatever structure exists then.
   Since A2, the deep service also runs the release-link finder, and automatic reads have a switch of their own
   (`[integrations.deep] automatic`, `false` in production; A2's spec, "Release links"), which switching on sets too. Then: a Deep quality harness (`litwatch eval deep`, a judge from another lab), and the
   prose rules shared between `writing.py` and the deep prompt instead of copied.
+
+- **Deep's small follow-ups from A2's T1** (V8's real read, and CodeRabbit on #185); each predates A2:
+  - **A Deep read's effort is not recorded.** A job's `model` is `openai/<model>` (`processPaper`,
+    `deep/src/agent.ts`); the effort lives only in the service's configuration (`DEEP_EFFORT`), which `/healthz`
+    reports for the running service (`model@effort`, `deep/src/main.ts`). So a past read's effort cannot be recovered
+    from what litwatch stores. Put the effort in the job's `model` string or a field of its own, and have
+    `litwatch deep trace` print it.
+  - **`refs()` drops each entry's bibkey.** It splits the bibliography on `\bibitem{key}` and discards the key
+    (`deep/src/prelude.js`), so a writer filtering `refs()` by citation key gets nothing: in V8's read it spent three
+    cells regexing `\bibitem` out of `paper` instead. Return each entry with its key. Unchanged since 17fea26e; T1
+    only moved where the bibliography is found.
+  - **An error with an empty message ends a job `done`.** `processPaper`'s catch keeps `e.message` as the failure,
+    and an empty string passes the `failure ?? …` that would name one, so the outcome has no result and an empty
+    error; `JobQueue.run` (`deep/src/jobs.ts`) sets `status` by the error's truthiness, so the job reads `done`.
+    litwatch counts a `done` job with no result as a failed attempt, never a stored read, so only deep's own record
+    is wrong. Test the error against `undefined`, or give an empty message a name.
+  - **`NOTHING_RAN` lists the contract's usage fields by hand.** `src/litwatch/fulltext/deep.py` writes a submission
+    deep rejected with zero usage, naming the eight fields of deep's `Stats` (`deep/src/contracts.ts`, generated as
+    `core/contracts/deep.py`). A field added to the contract would be missing from it. Derive it from the generated
+    `Stats` (its `model_fields`), or build it as a `Stats` of zeros.
 
 - **Release links in the digests and the Notion export,** once A2's finder has run long enough to show how often
   links are found (A2's spec, "Not in A2"). The Notion export's contract changes with it, so the PI's view is
@@ -249,6 +287,11 @@ Built between milestones, on whatever structure exists then.
 - **A cleared publication record reaches the exports.** Clearing a paper's record emits no event, so Notion's Venue
   and Zotero's "Published" line keep the old record until the paper's next event or Notion's reconcile. A write that
   lands while an export reads the paper is missed the same way (A1 P5's review). An event on clearing closes both.
+- **The Python suite's time in CI.** CI's pytest step ran 1,051 tests in 14 min before A2 (17fea26e) and 1,460 in
+  21 min 43 s at e2a6cd56, against the test job's 30-minute limit (raised from 15 in A2's T2, when a run went past
+  it). Runners differ by about twice in speed (1,092 tests took 7 min 19 s at P1's merge), but some files slowed far
+  more than that (`test_calibrate.py`'s 17 tests: 22 s before A2, 86 s at e2a6cd56), so look at the cost every test
+  shares (schema setup, the gates' start and stop) before single tests (`pytest --durations`).
 - **A0's small fixes left three follow-ups:**
   - `mcp_types`, `starlette` and `pymupdf` are imported but not declared; they arrive through other packages;
   - two more tests in `tests/test_batches.py` share the race #154 fixed (the batched night, the digest batch count):

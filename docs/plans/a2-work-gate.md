@@ -431,4 +431,113 @@ Found while building, owned by the stage named.
 
 ## Evidence
 
-Filled in as stages land.
+Times are UTC; the nightly fires at 02:00 America/Denver, 09:00 UTC. Each deploy was made in a Vergil maintenance
+window, after a `pg_dump`. Each stage's PR holds its evidence in full; what follows is its summary.
+
+- **P1** (V1), #184, merged 2026-11-24 as 22943688: `tests/test_work_gate.py`, 37 tests covering every sentence of
+  V1; each fix's test went red with its fix reverted. Nothing used the gate, so it had no deploy of its own: it went
+  out with T1's images, migration 0047 included.
+- **T1** (V8), #185, merged as 09a7466a, deployed 2026-11-24 20:40 as the pair `litwatch:1.0.0-dev-09a7466a` and
+  `litwatch-deep:1.0.0-dev-09a7466a`.
+  - A stale contract failed CI's `contracts` job, shown with one commit (dc65f289) dropped before merge.
+  - Python's outline matched all 41 snapshots deep's own parser made before they were deleted.
+  - One real Deep read on a production copy (2611.31015, LaTeX, 7 figures): `openai/gpt-6.2-sol` at high effort,
+    sections looked up by Python's numbers, $1.17 at list prices. Its reviews scored 3 on clarity and followability,
+    the verdict of 2026-11-15, so Deep reads stayed off.
+- **T2** (V4, the adapter), #186, merged as d4843bdb, deployed 2026-11-24 23:00 as `litwatch:1.0.0-dev-d4843bdb`,
+  with no role on OpenAI. On `gpt-6-luna` at low effort: one normal call, `{"total": 5}` in 2.3 s for $0.0000111;
+  one Batch of 2, answered in 2 h 10 min at $0.00000555 a call, half the normal price. The shared batcher and journal
+  fixes reach every provider; five rarer batch cases went to P4. CI's test job limit went from 15 to 30 minutes here.
+- **P2** (V2: passes and deliveries), #187, merged as 3876c304, deployed 2026-11-25 03:20 as
+  `litwatch:1.0.0-dev-3876c304`. On a production copy ($0.77): a Process job's Brief and Deep passes ran as items,
+  each run linked to its item; a Settings retry ran on the same `serve`; the owner's Deep request took over the
+  automatic pass; a test webhook got all 76 events once each, in order, backing off 30 s then 60 s while it answered
+  500. The rollback rehearsal with live work (P2 killed, `main` at d4843bdb, P2 again) worked nothing twice and lost
+  nothing.
+- **P3** (V2, V3), #188, merged as 89e98456, deployed 2026-11-26 02:20 as `litwatch:1.0.0-dev-89e98456`. D4 set here.
+  - V2 on the sandbox ($1.14): the nightly ran as its fire's item and was not submitted again across two restarts;
+    a re-run's chunk holding the run lock kept the fire pending through three attempts; Process, re-run, replay and
+    Write again ran as chunk items; a re-run under $0.50 spent $0.154 over two chunks; `fulltext --deep` waited
+    27 minutes for the `deep` admission with no row; a killed `serve`'s run read alive until its lease lapsed.
+  - V3: the same 41-paper nightly at `main` (CLI) and at P3 (a scheduled item under a strict `serve`): 41
+    classified, 41 analysed and 4 Briefs each; graded 64 and 62, a second `main` run 63, the classifier's spread.
+  - The rollback rehearsal passed, with its manual step for `command` items.
+- **P4** (V4, V3), #189, merged as fbe187c1, deployed 2026-11-26 23:53 as `litwatch:1.0.0-dev-fbe187c1`.
+  - `tests/test_model_gate.py`, through `serve`'s real entry point: one gate's limits shared by concurrent items;
+    a shared batch settling after the first item's lease is lost; a killed item's batch recovered once and credited
+    to its original call and item; a ceiling across a job's chunks.
+  - V3 on the 41-paper build ($2.15 in all): counts as `main`'s, and 171 of 171 calls carrying `work_id`. Batched,
+    the calls of one provider and deadline shared three batches across roles and models, and the run's $0.314 is the
+    sum of its calls.
+  - Real OpenAI calls through the gate inside one command item: the normal call's $0.0000111 journalled on its run
+    and item. The Batch of 2 outlived its script, was taken over by a recovery as `serve` makes at startup, and was
+    settled once when OpenAI completed it on 2026-11-27: $0.00000555 a call, on the original run and item
+    ([#189's comment](https://github.com/Andrey170170/litwatch/pull/189#issuecomment-7211945791)).
+  - The `test_batches.py` flake CI hit since T2 was a test helper reading twice; it is now `batched(conn, n)`.
+- **P5** (V5, V6, V3), #190, merged as adec81e9, deployed 2026-11-27 03:40 as `litwatch:1.0.0-dev-adec81e9`. On the
+  sandbox, `serve` strict on its own port ($2.03):
+  - V6: `nightly --limit 5`, with `serve` stopped after 5 classifications and 1 analysis committed, ended `serve
+    stopped while it ran`, was resubmitted, and classified and analysed no paper twice. `eval classify` on 10
+    labels, detached and rerun through two stops, ended with 10 lines, each once. `ping` answered. With `serve`
+    stopped, `nightly`, `eval classify`, `ping` and `fulltext` were refused and wrote nothing. A cancel ended its
+    item and closed its run.
+  - V3 from the CLI: graded 61, then 63, against `main`'s 63; 4 Briefs each time.
+  - V5: no attribution or nesting error in any strict log; the suite runs strict (1,375 passed).
+- **P6** (V7), #191, merged as 1ac688b7, deployed 2026-11-27 21:59 with deep's image (`litwatch:1.0.0-dev-1ac688b7`,
+  `litwatch-deep:1.0.0-dev-1ac688b7`): deep back on in production, with automatic Deep reads off.
+  - On the sandbox through a dev deep ($2.27): 14 finds on 13 papers, 12 by the owner and 2 automatic, covering
+    public, gated, placeholder, missing and none found, each recorded once with one deep job. All 39 links show in
+    the API, on the page and in MCP, and every GitHub and Hugging Face state matched the host's API. The owner looked
+    them over; the one judgement miss is in the backlog.
+  - A real README-only repository was re-checked four times, with no fifth; a placeholder that gained code moved to
+    public.
+  - With automatic reads off, two Focus must reads queued no Deep read, and the owner's request stored a card. The
+    page was walked at 390 and 1440 px, dark and light.
+- **P7**, #192, merged as ee4a2602, deployed 2026-11-28 00:46 as `litwatch:1.0.0-dev-ee4a2602` and its deep image.
+  Migrations 0053 and 0054 applied; the pending turns of deep, webdav and zotero ended "no delivery worker for this
+  integration", and the `workers` row lists archive and notion. The reviewer rehearsed the rollback from P7.
+- **V9, first night: failed.** Monday 2026-11-30
+  ([`notes/v9-pool-exhaustion-2026-11-30.md`](../notes/v9-pool-exhaustion-2026-11-30.md)).
+  - Item 4873 classified 1,128 papers, then its analyse step failed at 09:03 with `PoolTimeoutError`: each batched
+    call's `CallJournal.in_batch` lookup missed its partial index since P4 and took ~570 ms with JIT, and ~1,128 of
+    them at once waited on the pool of 10.
+  - The gate counted a pool timeout as a lost database and gave the item back at once: 293 attempts (runs 137–429),
+    the first 292 failing about 70 s apart, at `warning`. Past the 14:30 batch deadline the last ran as normal calls.
+  - $12.47 for the night with no batch discount, against $3–6 on the week's weekdays; digests written 15:01, 5.5 h
+    late.
+  - The rest held: no attribution, nesting, fence, lease-lost or take-back error; integrations caught up; 165 finds
+    ended with an outcome and 5 failed.
+- **The fixes,** deployed 2026-11-30:
+  - #194 (45db467e, deployed 18:55): migration 0055, an index holding both of the lookup's branches, and JIT off on
+    the Database gate's connections. The lookup went from 570 ms to 0.15 ms on a production copy, 0.13 ms on
+    production after the deploy.
+  - #195 (f33964a6): the Model gate's journal units take at most half the pool, so leases, requests and the other
+    Workers keep the rest.
+  - #196 (e6eb96af): an item given back after a lost database waits 2 s, doubling to at most 5 min, and is logged as
+    an error from the third retry in a row.
+  - #193 (e2a6cd56): the note, verification's "Hot paths", pitfall P26 and the backlog. All four went out at 19:27
+    as e2a6cd56.
+- **V9, second night: passed.** Tuesday 2026-12-01, checked read-only.
+  - Item 11001 (key 2026-12-01T09:00:00+00:00): one attempt, 09:00:00 to 09:56:15, exactly one run (431).
+  - Run 431: 1,494 classified, 1,555 graded, 83 Briefs, 5 digests, $6.85. It was the week's largest announcement;
+    the comparable Tuesday 2026-11-24 (run 125) cost $6.39 for 1,294 classified, and the other weekday runs $2.96 to
+    $3.89 (runs 123, 127, 129).
+  - Batched as normal: analyse 1,494 of 1,495 calls, field_grade 1,093 of 1,093, judge 462 of 462, brief 82 of 83,
+    writer 5 of 5 (classify, check and area_check are not batched). Two ordinary call failures: a Brief the model
+    refused, and an analysis whose Gist was 47 words.
+  - Digests written at 09:56:14, as the writer batch ended (normal nights 09:22–09:46; the failed night 15:01).
+  - Logs from the e2a6cd56 deploy to the check: no attribution, nesting, fence, lease-lost, take-back, pool,
+    `PoolTimeoutError`, "is tried again", deadlock or serialization line, and no slow `journal:` unit. One slow unit,
+    `monitor`, open 6.2 s at 09:03:17 during classify. Two errors, both `FindError: the finder stopped without
+    answering` (2504.14128v5 and 2611.41434v1).
+  - No stuck items: open are full-text item 841 (the archive's HTTP 500 for one paper, 18,615 attempts, in the
+    backlog under A5), the `schedule` item, and 24 weekly `link check` re-checks due from 2026-12-07.
+  - Integrations: the archive's and Notion's cursors at the outbox's highest xid (952764), so every event of the
+    night was delivered, their turns ended done at 09:56:15. deep, webdav and zotero are not served, by design.
+  - Release links: of the 1,494 papers analysed on their current text, 196 were eligible (code or weights
+    released), and all 196 have an ended find. 218 finds ran that night, retries of earlier failures and new versions
+    included: 121 found links, 95 found none, 2 failed (the `FindError`s above, which the next night's sweep retries).
+    147 took 2 attempts and 2 took 3, the first waiting (`Later`) while the archive fetched the new paper's text, as
+    designed. Finds cost $7.06 on deep that night (218 finds), $4.75 the night before (170).
+
+A2 is done: built by 2026-11-27, deployed by 2026-11-30, and checked on production's night of 2026-12-01 (V9).
