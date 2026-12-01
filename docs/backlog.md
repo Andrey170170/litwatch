@@ -21,7 +21,7 @@ is next: shape first.
 The backend brought to the roles and gates of [`specs/architecture.md`](specs/architecture.md), one milestone at a
 time. A0, the role checks and the baseline, was merged on 2026-11-10
 ([`plans/a0-rules-baseline.md`](plans/a0-rules-baseline.md)). A1, the Database gate, was built and deployed by
-2026-11-21 ([`plans/a1-database-gate.md`](plans/a1-database-gate.md)). A2, the Work gate, was built by 2026-11-27
+2026-11-21 ([`plans/a1-database-gate.md`](plans/a1-database-gate.md)). A2, the Work gate, was built by 2026-11-28
 and checked on 2026-12-01 ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); what it deferred is below, under
 "Model gate hardening", "Work with more than one writer" and A4. Each milestone's shape goes in
 `specs/architecture/`, its plan in `plans/`.

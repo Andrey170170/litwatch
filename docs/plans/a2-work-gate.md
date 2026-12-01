@@ -540,4 +540,5 @@ window, after a `pg_dump`. Each stage's PR holds its evidence in full; what foll
     147 took 2 attempts and 2 took 3, the first waiting (`Later`) while the archive fetched the new paper's text, as
     designed. Finds cost $7.06 on deep that night (218 finds), $4.75 the night before (170).
 
-A2 is done: built by 2026-11-27, deployed by 2026-11-30, and checked on production's night of 2026-12-01 (V9).
+A2 is done: built and deployed by 2026-11-28, its fixes deployed on 2026-11-30, and checked on production's night of
+2026-12-01 (V9).
