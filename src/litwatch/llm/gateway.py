@@ -211,7 +211,9 @@ class Flight:
         """Out of `flights` on every path, a task cancelled before it ran included; a failure
         no starter raises is logged."""
         self.leave()
-        if not task.cancelled() and (exc := task.exception()) is not None and self.left:
+        exc = None if task.cancelled() else task.exception()
+        unsent = isinstance(exc, CallError) and exc.detail == UNWANTED  # nothing sent, nothing lost
+        if exc is not None and self.left and not unsent:
             log.warning("model gate: a call its caller left failed: %r", exc)
         self.done.set_result(None)
 
