@@ -539,14 +539,14 @@ async def test_a_call_on_a_provider_without_batches_looks_for_no_batch(
     journal, looked = CallJournal(db, await started(conn, "nightly")), []
     lookup = journal.lookup
 
-    async def counted(keys, me, *, batches=True):
-        looked.append(batches)
-        return await lookup(keys, me, batches=batches)
+    async def counted(keys, me, *, batched=()):
+        looked.append(list(batched))
+        return await lookup(keys, me, batched=batched)
 
     monkeypatch.setattr(journal, "lookup", counted)
     with spending(deadline=tonight()):
         assert (await gate.on(journal).ask("brief", ask(1))).value.yes
-    assert looked == [False] and len(openrouter.calls) == 1
+    assert looked == [[]] and len(openrouter.calls) == 1
     await gate.close()
 
 

@@ -36,7 +36,7 @@ import hashlib
 import json
 import logging
 from asyncio import FIRST_COMPLETED
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self, cast
@@ -155,7 +155,7 @@ class Journal(Protocol):
     ) -> None: ...
     async def refused(self, key: str, paper_id: str | None) -> bool: ...
     async def lookup(
-        self, keys: list[str], me: int | None, *, batches: bool = True
+        self, keys: list[str], me: int | None, *, batched: Sequence[str] = ()
     ) -> dict[str, Found]: ...
 
 
@@ -709,7 +709,7 @@ class Gateway:
         if not self.journal or not models:
             return None
         keyed = [(m, self.request_key(m, request)) for m in models]
-        found = await self.journal.lookup([k for _, k in keyed], None, batches=False)
+        found = await self.journal.lookup([k for _, k in keyed], None)
         return _first_saved(found, keyed, request)
 
     async def _ask[T: BaseModel](
@@ -798,18 +798,21 @@ class Gateway:
         or this deadline's), or as a normal call."""
         journal = self.journal
         batchable = batched and self._batchable(role, send)
-        keyed = [(m, self.request_key(m, request)) for m in reuse]
+        keyed: list[tuple[RoleConfig, str]] = []
         found: dict[str, Found] = {}
-        if journal is not None and (keyed or batchable):
-            keys = list(dict.fromkeys([*(k for _, k in keyed), *([key] if batchable else [])]))
-            found = await journal.lookup(keys, _me() if batchable else None, batches=batchable)
+        if journal is not None:
+            keyed = [(m, key if m is role else self.request_key(m, request)) for m in reuse]
+            if keyed or batchable:  # every saved answer; batch rows of its own key only
+                batched_keys = [key] if batchable else []
+                me = _me() if batchable else None
+                found = await journal.lookup([k for _, k in keyed], me, batched=batched_keys)
         if answer := _first_saved(found, keyed, request):
             return answer
         # A batch's reply comes on its row, settled by its batcher but for the output.
         call_id, reply, attached = None, None, False
         if batchable:
             call_id, reply, attached = await self._batched(
-                role_name, role, key, request, paper_id, flight, found.get(key, Found())
+                role_name, role, key, request, paper_id, flight, found[key]
             )
             if flight is not None and reply is None:
                 if flight.left:  # a batch owned the request and gave no answer: no normal call

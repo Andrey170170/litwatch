@@ -20,7 +20,7 @@ runs' `retally` locks (in the gate's order) as it opens, before it touches a row
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, LiteralString
@@ -230,11 +230,12 @@ class CallJournal:
         )
 
     async def lookup(
-        self, keys: list[str], me: int | None, *, batches: bool = True
+        self, keys: list[str], me: int | None, *, batched: Sequence[str] = ()
     ) -> dict[str, Found]:
-        """What the journal holds for each of `keys`, asked by work item `me`, in one read
-        (`Found`): its saved, validated answer (as `cached` gives it; none without `reuses`);
-        with `batches`, the refusal or truncation a batch gave a call of it that `me` sent (the
+        """What the journal holds for each of `keys` and `batched`, asked by work item `me`, in
+        one read (`Found`): for `keys`, its saved, validated answer (as `cached` gives it; none
+        without `reuses`); for `batched` (the key a flight may batch), the refusal or truncation a
+        batch gave a call of it that `me` sent (the
         row's item, or a P3 row's run's: its calls name no item; its attempt before was killed,
         or taken back), which `me` consumes rather than asking the same model again; and every
         row of it in a batch not yet settled, newest first, so a run started again waits on a
@@ -245,8 +246,9 @@ class CallJournal:
         the saved answer by `inference_calls_cache_idx`, the batch rows by
         `inference_calls_unanswered_idx`, their batch's identity and live claims by
         `inference_calls_batch_first_idx`."""
-        if not keys or not (self.reuses or batches):
-            return {key: Found() for key in keys}
+        every = list(dict.fromkeys([*keys, *batched]))
+        if not every or not (self.reuses and keys or batched):
+            return {key: Found() for key in every}
         claims = _CLAIMS.format(batch="c.batch_id")
         first = _FIRST.format(batch="c.batch_id")
         rows = await self._all(
@@ -259,9 +261,9 @@ class CallJournal:
             f"AND {_READ} ORDER BY id LIMIT 1) h WHERE %(reuses)s "
             "UNION ALL "
             "SELECT CASE WHEN c.error IS NULL THEN 'batch' ELSE 'stop' END, c.request_key, c.id, "
-            f"NULL, c.usage, c.error, c.batch_id, {first}, "
+            f"NULL, c.usage, c.error, c.batch_id, CASE WHEN c.error IS NULL THEN {first} END, "
             f"CASE WHEN c.error IS NULL THEN EXISTS (SELECT 1 {claims}) ELSE false END "
-            "FROM inference_calls c WHERE %(batches)s AND c.request_key = ANY(%(keys)s::text[]) "
+            "FROM inference_calls c WHERE c.request_key = ANY(%(batched)s::text[]) "
             "AND c.batch_id IS NOT NULL AND c.output IS NULL "
             "AND c.started_at > now() - %(kept)s "
             f"AND (c.error IS NULL OR {_ITEM} = %(me)s AND {_STOPPED}) ORDER BY id DESC",
@@ -269,14 +271,14 @@ class CallJournal:
                 "keys": keys,
                 "reuses": self.reuses,
                 "any": not self.observes,
-                "batches": batches,
+                "batched": list(batched),
                 "kept": RESULTS_KEPT,
                 "me": me,
             },
         )
         cached: dict[str, dict[str, Any]] = {}
         stops: dict[str, dict[str, Any]] = {}
-        candidates: dict[str, list[dict[str, Any]]] = {key: [] for key in keys}
+        candidates: dict[str, list[dict[str, Any]]] = {key: [] for key in every}
         for row in rows:  # newest first
             key, kind = row.pop("request_key"), row.pop("kind")
             if kind == "cached":
@@ -285,7 +287,7 @@ class CallJournal:
                 stops.setdefault(key, row)
             else:
                 candidates[key].append(row)
-        return {key: Found(cached.get(key), stops.get(key), candidates[key]) for key in keys}
+        return {key: Found(cached.get(key), stops.get(key), candidates[key]) for key in every}
 
     async def batch_rows(self, batch: int) -> dict[str, Any]:
         """The rows of the batch of identity `batch`, summed up: the name the batch goes by now

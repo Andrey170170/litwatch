@@ -12,7 +12,7 @@ import asyncio
 import hashlib
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import yaml
@@ -177,9 +177,9 @@ class _Spent:
         return False
 
     async def lookup(
-        self, keys: list[str], me: int | None, *, batches: bool = True
+        self, keys: list[str], me: int | None, *, batched: Sequence[str] = ()
     ) -> dict[str, Found]:
-        return {key: Found() for key in keys}
+        return {key: Found() for key in [*keys, *batched]}
 
 
 def _usage(usage: Usage | None) -> dict:

@@ -144,8 +144,9 @@ class Silent:
     async def refused(self, key: str, paper_id: str | None) -> bool:
         return False
 
-    async def lookup(self, keys: list[str], me: int | None, *, batches: bool = True):
-        return {key: Found(cached=await self.cached(key)) for key in keys}
+    async def lookup(self, keys: list[str], me: int | None, *, batched=()):
+        every = dict.fromkeys([*keys, *batched])
+        return {key: Found(cached=await self.cached(key)) for key in every}
 
 
 class Tonight:
@@ -740,8 +741,8 @@ class Together(CallJournal):
         super().__init__(db, run_id)
         self._together, self._left = asyncio.Barrier(n), n
 
-    async def lookup(self, keys: list[str], me: int | None, *, batches: bool = True):
-        row = await super().lookup(keys, me, batches=batches)
+    async def lookup(self, keys: list[str], me: int | None, *, batched=()):
+        row = await super().lookup(keys, me, batched=batched)
         if self._left > 0:
             self._left -= 1
             await self._together.wait()
@@ -756,10 +757,10 @@ class Slow(Together):
         super().__init__(db, run_id, n)
         self.seconds, self.slept = seconds, 0
 
-    async def lookup(self, keys: list[str], me: int | None, *, batches: bool = True):
+    async def lookup(self, keys: list[str], me: int | None, *, batched=()):
         await self._one("slow", "SELECT pg_sleep(%s)", (self.seconds,))
         self.slept += 1
-        return await super().lookup(keys, me, batches=batches)
+        return await super().lookup(keys, me, batched=batched)
 
 
 async def test_a_step_wider_than_the_pool_queues_its_bookkeeping_and_leaves_the_rest(
@@ -1549,7 +1550,7 @@ async def test_an_openai_batch_the_api_refused_to_make_sends_its_calls_normally_
     assert (normal["batch_id"], normal["answered"]) == (None, True)
     # Its reference settled, no identical call attaches to it.
     key = gw.request_key(SOL, ask(1))
-    assert (await journal.lookup([key], None))[key].batches == []
+    assert (await journal.lookup([], None, batched=[key]))[key].batches == []
     await gw.close()
 
 
@@ -2138,7 +2139,7 @@ async def test_an_item_asking_again_takes_the_refusal_its_dead_attempts_batch_ga
     assert answer.model == OTHER.label and len(anthropic.batches) == 1  # not asked again
     # Another item's (an explicit retry) is not given it.
     key = gw.request_key(BRIEF, ask("refuse"))
-    assert (await CallJournal(db).lookup([key], None))[key] == Found()
+    assert (await CallJournal(db).lookup([key], None, batched=[key]))[key] == Found()
     await gw.close()
 
 
@@ -2762,10 +2763,11 @@ async def test_the_batch_lookup_reads_by_its_index(conn: Session, db):
         "FROM generate_series(1, 2000) n",
         (run,),
     )
+    item = await item_of(conn, run)
     starts = [
         CallStart(
             run_id=run,
-            work_id=await item_of(conn, run),
+            work_id=item,
             operation="brief",
             model=BRIEF.model,
             key=f"key {n}",
@@ -2782,7 +2784,7 @@ async def test_the_batch_lookup_reads_by_its_index(conn: Session, db):
             asked.append((query, params))
             return []
 
-    await Capturing(db).lookup(["key 1", "key 2"], 7)
+    await Capturing(db).lookup(["key 1", "key 2"], 7, batched=["key 1"])
     (query, params) = asked[-1]
     async with db.read("plan") as unit:
         await unit.execute("SET LOCAL enable_seqscan = off")
@@ -3479,6 +3481,40 @@ async def test_a_call_waits_on_an_older_batch_when_the_newest_is_a_live_claims_n
     answer = await asyncio.wait_for(asking, 3)
     assert answer.usage.service_tier == "batch" and answer.value.yes
     assert (list(anthropic.batches), anthropic.calls) == (["msgbatch_1"], [])
+    await later.close()
+
+
+async def test_a_call_waits_on_a_batch_followed_here_before_adopting_a_newer_one(
+    conn: Session, db, monkeypatch
+):
+    """A dead run's batch holds the request and is followed here (recovered); a newer row of it
+    is in another dead run's batch, not followed. The call waits on the batch followed here,
+    which needs no provider read, rather than adopting the newer one."""
+    gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
+    asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    await until(batch_recorded(conn))
+    asked.cancel()  # the run dies with its batch open
+    await asyncio.gather(asked, return_exceptions=True)
+    await gw.close()
+    later, _, _, _ = batching(CallJournal(db), provider=anthropic, clock=clock)
+    assert await later.recover() == 1
+    dead = await started(conn, "nightly")
+    key = gw.request_key(BRIEF, ask(1))
+    await opened(db, dead, await item_of(conn, dead), key, "msgbatch_9")
+    status, read = anthropic.status, []
+
+    async def reading(batch_id):
+        read.append(batch_id)
+        return await status(batch_id)
+
+    monkeypatch.setattr(anthropic, "status", reading)
+    again = Tonight(later.gate, CallJournal(db, await started(conn, "nightly")))
+    asking = asyncio.create_task(again.ask("brief", ask(1)))
+    await until(lambda: later.gate.flights.get(key) and later.gate.flights[key].at is not None)
+    anthropic.end("msgbatch_1")
+    answer = await asyncio.wait_for(asking, 3)
+    assert answer.usage.service_tier == "batch" and answer.value.yes
+    assert "msgbatch_9" not in read and anthropic.calls == []
     await later.close()
 
 
