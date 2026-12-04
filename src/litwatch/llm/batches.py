@@ -184,9 +184,10 @@ def _size(request: Request) -> int:
 class Held:
     """A request handed to a batcher, from then to its batch's creation: its future, the calls
     waiting on it, each as whether it still wants the answer (`askers`: a flight, whether it
-    still has a caller), the batcher holding it (`holder`, which takes it out), and the batch it
-    was taken into (`batch`). The pre-create check: a request no call waits on is not sent, a
-    batch none of whose requests is wanted is not made."""
+    still has a caller), the batcher holding it (`holder`, which takes it out), and who is told
+    of the batch it is taken into (`where`: its flight, as the batch's contents are fixed). The
+    pre-create check: a request no call waits on is not sent, a batch none of whose requests is
+    wanted is not made."""
 
     key: str
     role: RoleConfig
@@ -195,8 +196,8 @@ class Held:
     size: int
     future: asyncio.Future[Answered]
     holder: Batcher
+    where: Callable[[Held | Batch], None] | None = None
     askers: list[Callable[[], bool]] = field(default_factory=list)
-    batch: Batch | None = None
 
     def wanted(self) -> bool:
         return any(asks() for asks in self.askers)
@@ -257,13 +258,12 @@ async def joined(
 
 
 async def looked[T](at: Held | Batch, answer: Awaitable[T]) -> T | None:
-    """`answer` if the next look of the batch `at` is in (a request held is in its batch once
-    taken) ends it; None when it does not, at once when no look can end it (held, or being
-    made). For a call without a deadline that waits on another's request."""
-    batch = at.batch if isinstance(at, Held) else at
-    if batch is None or not batch.lookable():
+    """`answer` if the next look of the batch `at` ends it; None when it does not, at once when
+    no look can end it (a request held, or a batch being made). For a call without a deadline
+    that waits on another's request."""
+    if isinstance(at, Held) or not at.lookable():
         return None
-    return await _once(batch, answer)
+    return await _once(at, answer)
 
 
 async def _wanted(
@@ -374,13 +374,15 @@ class Batcher:
     ) -> Answered:
         """The reply from a batch, its account error, or None: send it as a normal call. Its
         journal row opens as `start` says as its batch is sent. `where` is told where the
-        request waits, before any wait. A request every call stopped waiting on while it was
+        request waits, before any wait, and again, with no wait between, as a batch takes it
+        (`_take`). A request every call stopped waiting on while it was
         held is not sent, and one counts as wanted while its batch is made as `wanted` says
         (its flight: while it has a caller)."""
         if not self.open():
             return None
         future = asyncio.get_running_loop().create_future()
-        held = self._held[key] = Held(key, role, request, start, _size(request), future, self)
+        held = Held(key, role, request, start, _size(request), future, self, where)
+        self._held[key] = held
         self._joined = time.monotonic()
         if self._flusher is None or self._flusher.done():
             self._flusher = asyncio.create_task(
@@ -525,8 +527,9 @@ class Batcher:
                 waiting={h.key: h.future for h in held},
                 held={h.key: h for h in held},
             )
-            for h in held:
-                h.batch = batch
+            for h in held:  # no wait since `_take`: the batch owns them from now
+                if h.where is not None:
+                    h.where(batch)
             self._supervised(batch, self._sent(batch, held))
 
     def _take(self) -> list[Held]:

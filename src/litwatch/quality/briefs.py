@@ -145,16 +145,14 @@ class _Spent:
     async def cached(self, key: str) -> None:
         return None
 
-    async def start(self, call: CallStart, *, retally: bool = False) -> int:
-        call_id = (
-            await self.journal.start(call, retally=retally) if self.journal else len(self.calls)
-        )
+    async def start(self, call: CallStart) -> int:
+        call_id = await self.journal.start(call) if self.journal else len(self.calls)
         self.calls[call_id] = (call.paper_id, None)
         return call_id
 
-    async def record(self, call_id: int, usage: Usage, *, retally: bool = False) -> None:
+    async def record(self, call_id: int, usage: Usage) -> None:
         if self.journal:
-            await self.journal.record(call_id, usage, retally=retally)
+            await self.journal.record(call_id, usage)
         self.calls[call_id] = (self.calls[call_id][0], usage.cost)
 
     async def accept(self, call_id: int, output: dict) -> None:
@@ -169,12 +167,9 @@ class _Spent:
         *,
         account: str | None = None,
         usage: Usage | None = None,
-        retally: bool = False,
     ) -> None:
         if self.journal:
-            await self.journal.reject(
-                call_id, error, reply, account=account, usage=usage, retally=retally
-            )
+            await self.journal.reject(call_id, error, reply, account=account, usage=usage)
         if usage is not None:
             self.calls[call_id] = (self.calls[call_id][0], usage.cost)
 

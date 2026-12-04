@@ -459,10 +459,13 @@ async def test_a_call_cancelled_waiting_for_its_providers_limit_releases_its_res
     await gate.close()
 
 
-async def test_a_flight_left_by_its_caller_does_not_reserve_for_a_retry(conn: Session, db):
-    """Under a ceiling, a call's first attempt fails, worth another, after its only caller was
-    cancelled: its flight, with no caller left, starts no retry, so it reserves nothing for one,
-    and the ceiling, nearly spent, is not marked reached for the live calls after it."""
+async def test_a_cancelled_calls_normal_send_is_cancelled_with_it_and_reserves_no_retry(
+    conn: Session, db
+):
+    """Under a nearly spent ceiling, a call is cancelled while its normal call is sent: its
+    flight's send is cancelled with it, and the call returns once the flight has ended; no
+    retry is reserved for, so the ceiling is not marked reached for the live calls after it, and
+    no row is opened after the cancellation."""
     sent, failing = [], asyncio.Event()
 
     class Failing(ScriptedProvider):
@@ -483,16 +486,15 @@ async def test_a_flight_left_by_its_caller_does_not_reserve_for_a_retry(conn: Se
         return bool(sent)
 
     await until(flying, "its first attempt sent")
+    (flight,) = gate.flights.values()
     room.left = -1.0  # nothing left for another attempt
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
+    assert flight.task.done() and not gate.flights
     failing.set()
-
-    async def ended() -> bool:
-        return not gate.flights
-
-    await until(ended, "its flight ended")
     assert len(sent) == 1 and not room.reached and room.in_flight == 0
+    (opened,) = await rows(conn, "SELECT count(*) AS n FROM inference_calls")
+    assert opened["n"] == 1  # the cancelled send's, left open as on main
     await gate.close()
 
 
@@ -506,7 +508,7 @@ async def test_a_call_whose_row_could_not_be_opened_gives_its_reservation_back(
     gate = ModelGate(Models(brief=HAIKU), {"anthropic": held}, retry_delays=())
     journal = CallJournal(db, await started(conn, "job"))
 
-    async def down(call, **_):
+    async def down(call):
         raise OSError("the database went away")
 
     monkeypatch.setattr(journal, "start", down)

@@ -13,15 +13,16 @@ One task at a time asks each request in the process, its flight (`Flight`, the g
 started by the first call for it before any read, in a copy of that call's context: it reads,
 decides, sends, validates and saves alone, and every call for the request waits on it. Its starter
 gets its outcome as it is; any other call only a validated answer, as reuse would give it. A flight
-with no caller left starts nothing new, and what it started runs to its end and is saved; its writes
-after its starter stopped waiting retally the starter's run. Closing the gate cancels the flights
-still running. A call whose request a batch not yet settled holds waits on that batch, a dead run's
-included, as its deadline says, unless a live claim other than its item's sent it and this gate does
-not follow it (`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch followed is in
-the gate's one map by its identity (`llm.batches.Batch`), with its own deadline; each caller keeps
-its own wait. `recover`, once as the process starts, takes over the batches no live claim will read,
-so each is accounted for on its calls' own rows, their run and item kept; one a live claim sent is
-taken over once that claim's lease lapses unrenewed (a process killed with its lease still live)."""
+lasts as long as its starter waits, unless a batch owns its request: then it lives to the batch's
+outcome and saves its reply, and makes no normal call after it; any other is cancelled with its
+starter, which waits for it to end. Closing the gate cancels the flights still running. A call whose
+request a batch not yet settled holds waits on that batch, a dead run's included, as its deadline
+says, unless a live claim other than its item's sent it and this gate does not follow it
+(`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch followed is in the gate's one
+map by its identity (`llm.batches.Batch`), with its own deadline; each caller keeps its own wait.
+`recover`, once as the process starts, takes over the batches no live claim will read, so each is
+accounted for on its calls' own rows, their run and item kept; one a live claim sent is taken over
+once that claim's lease lapses unrenewed (a process killed with its lease still live)."""
 
 from __future__ import annotations
 
@@ -137,8 +138,8 @@ class Journal(Protocol):
     reuses: bool
 
     async def cached(self, key: str) -> dict[str, Any] | None: ...
-    async def start(self, call: CallStart, *, retally: bool = False) -> int: ...
-    async def record(self, call_id: int, usage: Usage, *, retally: bool = False) -> None: ...
+    async def start(self, call: CallStart) -> int: ...
+    async def record(self, call_id: int, usage: Usage) -> None: ...
     async def accept(self, call_id: int, output: dict[str, Any]) -> None: ...
     async def reject(
         self,
@@ -148,7 +149,6 @@ class Journal(Protocol):
         *,
         account: str | None = None,
         usage: Usage | None = None,
-        retally: bool = False,
     ) -> None: ...
     async def refused(self, key: str, paper_id: str | None) -> bool: ...
     async def in_batch(self, key: str, work_id: int | None) -> dict[str, Any] | None: ...
@@ -169,24 +169,24 @@ class Answer[T: BaseModel]:
     model: str  # `provider:model@effort`, for the record of who said it
 
 
-# Why a flight with no caller left starts nothing new: nothing is sent, nothing charged.
+# Why a flight whose starter left ends when the batch that owned its request gave no answer: no
+# call waits on a normal call.
 UNWANTED = "not sent: no call waits on it"
 
 
 @dataclass(eq=False)
 class Flight:
     """The one task that asks a request in the process now (`task`, in its starter's context:
-    its item, run, deadline and ceiling), in the gate's `flights` by its key until its journal
-    writes have committed: it reads the journal, decides, sends, validates and saves alone, and
-    its callers only wait on it (`callers`). Where it waits (`at`): None while it reads or makes
-    a normal call, its request held (`Held`), or the batch its request is in (`Batch`); `moved`
-    is done as `at` changes, for a waiter without a deadline, which waits differently on each.
+    its item, run, deadline and ceiling), in the gate's `flights` by its key until it ends: it
+    reads the journal, decides, sends, validates and saves alone, and its callers only wait on
+    it (`callers`, the starter included). Where it waits (`at`): None while it reads or makes a
+    normal call, its request held (`Held`), or the batch that owns its request (`Batch`), from
+    the batch's contents being fixed or from finding it by its row; `moved` is done as `at`
+    changes, for a waiter without a deadline, which waits differently on each.
 
-    With no caller left it starts nothing new (`go`): no reservation, row, send, retry, batch
-    or normal call after a batch; what it started runs to its end and is saved, its request in a
-    batch included. Its last caller to stop waiting while its request is still held takes the
-    request out and cancels it. Once its starter has stopped waiting (`abandoned`), each journal
-    write it makes retallies the starter's run (`writing`), whose close may have come first."""
+    It lasts as long as its starter waits, unless a batch owns its request (`starter_left`):
+    then it lives to the batch's outcome, saves a reply, and makes no normal call after it
+    (`left`). Its other callers' leaving changes nothing."""
 
     key: str
     model: str  # its role's label: only an answer of this model is shared
@@ -200,16 +200,19 @@ class Flight:
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
     callers: int = 0
-    abandoned: bool = False
-    writes: set[asyncio.Future[None]] = field(default_factory=set)  # its journal writes under way
+    left: bool = False  # its starter stopped waiting
+    closing: bool = False  # cancelled as the gate closes, not with its starter
 
     def start(self, work: Coroutine[Any, Any, Answer[Any]]) -> None:
         self.task = asyncio.create_task(work)  # in a copy of this context, its starter's
         self.task.add_done_callback(self._ended)
 
     def _ended(self, task: asyncio.Task[Answer[Any]]) -> None:
-        if not task.cancelled():
-            task.exception()  # seen: one that outlived its callers has its outcome in the journal
+        """Out of `flights` on every path, a task cancelled before it ran included; a failure
+        no starter raises is logged."""
+        self.leave()
+        if not task.cancelled() and (exc := task.exception()) is not None and self.left:
+            log.warning("model gate: a call its caller left failed: %r", exc)
         self.done.set_result(None)
 
     def move(self, at: Held | Batch | None) -> None:
@@ -223,43 +226,29 @@ class Flight:
 
     @contextlib.contextmanager
     def waited_on(self) -> Generator[None]:
-        """A caller's wait: the last to stop waiting while the request is still held takes it
-        out, at once, before any batch can take it, and cancels the flight."""
         self.callers += 1
         try:
             yield
         finally:
             self.callers -= 1
-            if not self.callers and isinstance(held := self.at, Held) and held.holder.unhold(held):
-                self.leave()
-                self.task.cancel()
 
-    def go(self, role: RoleConfig) -> None:
-        """Before it starts anything new: with no caller left, it ends, nothing charged."""
-        if not self.callers:
-            unbilled = Usage(model=role.model, via=role.provider, effort=role.effort, cost=0.0)
-            raise CallError("provider", UNWANTED, unbilled)
+    def starter_left(self) -> bool:
+        """Its starter stopped waiting: whether the starter waits for it to end. A batch owns
+        its request: it lives on, and the starter does not wait. Else it is cancelled, its
+        request, still held, taken out at once (never sent), and the starter waits."""
+        self.left = True
+        if isinstance(at := self.at, Batch):
+            return False
+        if isinstance(at, Held):
+            at.holder.unhold(at)
+        self.task.cancel()
+        return True
 
-    @contextlib.contextmanager
-    def writing(self) -> Generator[bool]:
-        """One of its journal writes, under way for the block: whether it retallies its
-        starter's run (`abandoned` as it begins)."""
-        under = asyncio.get_running_loop().create_future()
-        self.writes.add(under)
-        try:
-            yield self.abandoned
-        finally:
-            self.writes.discard(under)
-            under.set_result(None)
-
-    async def abandon(self) -> None:
-        """Its starter stops waiting: the writes it makes from now retally the starter's run,
-        and those under way are waited for, however often the starter is cancelled meanwhile,
-        so the run's close comes after them."""
-        self.abandoned = True
-        while self.writes:
+    async def ended(self) -> None:
+        """Wait for it to end, however often the waiter is cancelled meanwhile."""
+        while not self.done.done():
             with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait(set(self.writes))
+                await asyncio.shield(self.done)
 
     def leave(self) -> None:
         """Out of `flights`: the next call starts a flight of its own."""
@@ -268,17 +257,16 @@ class Flight:
 
     def shared(self) -> Answer[Any] | None:
         """What it gives a caller other than its starter: its validated answer, of its model;
-        else None (not shared). Cancelled, only as the gate closes, it is raised."""
+        else None (not shared), cancelled with its starter included. Cancelled as the gate
+        closes, it is raised."""
         if self.task.cancelled():
-            raise asyncio.CancelledError("the Model gate closed")
+            if self.closing:
+                raise asyncio.CancelledError("the Model gate closed")
+            return None
         if self.task.exception() is not None:
             return None
         answer = self.task.result()
         return answer if answer.model == self.model else None
-
-
-def _writing(flight: Flight | None) -> contextlib.AbstractContextManager[bool]:
-    return flight.writing() if flight is not None else contextlib.nullcontext(False)
 
 
 class DecisionProvider(Provider, Protocol):
@@ -427,12 +415,14 @@ class ModelGate:
 
     async def close(self) -> None:
         """Cancel the flights still running, and wait for them (their callers' waits raise the
-        cancellation); then stop recovering and batching: a call without a flight still waiting
-        on a batch goes as a normal call, and a batch still open is left on its rows for the next
-        process."""
-        flown = [flight.task for flight in self.flights.values()]
-        for task in flown:
-            task.cancel()
+        cancellation, `Flight.closing`); then stop recovering and batching: a call without a
+        flight still waiting on a batch goes as a normal call, and a batch still open is left on
+        its rows for the next process."""
+        flown = []
+        for flight in self.flights.values():
+            flight.closing = True
+            flight.task.cancel()
+            flown.append(flight.task)
         await asyncio.gather(*flown, return_exceptions=True)
         if self._recovering is not None:
             self._recovering.cancel()
@@ -537,20 +527,16 @@ class Gateway:
         send: Callable[..., Awaitable[Reply]] | None = None,
         opened: Callable[[float | None], Awaitable[None]] | None = None,
         failed: Callable[[ProviderError, Usage | None], Awaitable[None]] | None = None,
-        go: Callable[[], None] | None = None,
     ) -> Reply:
         """`complete`, for a caller that checked the nesting itself (`ask`), which keeps a
         journal row per send: `opened` before each attempt is sent, once the ceiling admits
         it, with what it reserved, and `failed` told of each attempt that failed and is tried
         again, with what it was charged (`_failure_usage`), as the last one's `CallError`
-        carries it. `go`, before each attempt's reservation and again once its row is open, ends
-        the call when nothing waits on it any more (`Flight.go`)."""
+        carries it."""
         provider = self._provider(role)
         bound = self.ceiling  # the work context's, for every attempt of this call
         role, limits = self._limits(bound, role, request)
         for delay in (*self.retry_delays, None):
-            if go is not None:
-                go()
             reserved = await self._reserve(bound, role, request)
             cost: float | None = None  # what the attempt was charged, when known
             # Whether it went out: an attempt stopped before (cancelled waiting for the
@@ -560,9 +546,7 @@ class Gateway:
                 async with self.gate.limits[role.provider]:
                     if opened is not None:
                         await opened(reserved)
-                    if go is not None:
-                        go()
-                    sent = True  # no wait between this and the send
+                    sent = True
                     async with asyncio.timeout(role.timeout_seconds):
                         if send:
                             reply = await send(provider, role, **limits)
@@ -753,12 +737,15 @@ class Gateway:
         while True:
             if (flight := flights.get(key)) is None:  # no await since the get: no other started it
                 flight = flights[key] = Flight(key, role.label, flights)
-                flight.start(self._flown(flight, role_name, role, request, paper_id, send, reuse))
+                flight.start(
+                    self._asked(role_name, role, key, request, paper_id, send, reuse, flight)
+                )
                 try:
                     with flight.waited_on():
                         await asyncio.shield(flight.done)
                 except asyncio.CancelledError:
-                    await flight.abandon()
+                    if flight.starter_left():
+                        await flight.ended()  # its journal writes under way commit first
                     raise
                 return cast(Answer[T], flight.task.result())  # its answer or its error, as it is
             with flight.waited_on():
@@ -772,25 +759,6 @@ class Gateway:
                 )
             if waited is not None:
                 return _shared(waited)
-
-    async def _flown[T: BaseModel](
-        self,
-        flight: Flight,
-        role_name: str,
-        role: RoleConfig,
-        request: Request,
-        paper_id: str | None,
-        send: Callable[..., Awaitable[Reply]] | None,
-        reuse: list[RoleConfig],
-    ) -> Answer[T]:
-        """`flight`'s task: `_asked`, alone for its request, out of `flights` once its journal
-        writes have committed (or it is cancelled)."""
-        try:
-            return await self._asked(
-                role_name, role, flight.key, request, paper_id, send, reuse, flight
-            )
-        finally:
-            flight.leave()
 
     async def _waited(self, flight: Flight) -> Answer[Any] | Literal["alone"] | None:
         """What a call that finds `flight` is given: its validated answer, or None (not shared).
@@ -836,8 +804,11 @@ class Gateway:
             call_id, reply, attached = await self._batched(
                 role_name, role, key, request, paper_id, send, flight
             )
-            if flight is not None and flight.at is not None:
-                flight.move(None)
+            if flight is not None and reply is None:
+                if flight.left:  # a batch owned the request and gave no answer: no normal call
+                    raise CallError("provider", UNWANTED)
+                if flight.at is not None:
+                    flight.move(None)
         if attached and reply is None and (answer := await self._reused(role, request)):
             return answer  # its batch's answer, saved meanwhile (another call validated it)
         in_batch = isinstance(reply, Reply)
@@ -846,8 +817,7 @@ class Gateway:
         async def opened(reserved: float | None) -> None:
             """Each normal send on a row of its own, with what it reserved."""
             nonlocal call_id
-            with _writing(flight) as late:
-                call_id = await self._start(role_name, role, key, paper_id, reserved, late)
+            call_id = await self._start(role_name, role, key, paper_id, reserved)
 
         async def failed(exc: ProviderError, usage: Usage | None) -> None:
             """A send that failed and is tried again, settled with its charge where known, and
@@ -855,21 +825,17 @@ class Gateway:
             nonlocal call_id
             if journal and (failed_id := call_id) is not None:
                 error = f"provider: {exc}"
-                with _writing(flight) as late:
-                    await self._journalled(
-                        "reject",
-                        lambda: journal.reject(failed_id, error, usage=usage, retally=late),
-                    )
+                await self._journalled(
+                    "reject", lambda: journal.reject(failed_id, error, usage=usage)
+                )
             call_id = None
-
-        go = None if flight is None else lambda: flight.go(role)
 
         try:
             if isinstance(reply, ProviderError):  # the account kept the batch from answering
                 raise CallError("account", str(reply))
             if reply is None:
                 try:
-                    reply = await self._complete(role_name, role, request, send, opened, failed, go)
+                    reply = await self._complete(role_name, role, request, send, opened, failed)
                 except CallError as exc:
                     charged = exc.usage  # the last attempt's charge; a failure, not a reply
                     raise
@@ -877,10 +843,7 @@ class Gateway:
                 reply.usage.source_call_id = call_id
             if journal and (recorded := call_id) is not None and not in_batch:
                 usage = reply.usage
-                with _writing(flight) as late:
-                    await self._journalled(
-                        "record", lambda: journal.record(recorded, usage, retally=late)
-                    )
+                await self._journalled("record", lambda: journal.record(recorded, usage))
             log.info("inference role=%s usage=%s", role_name, reply.usage.model_dump_json())
             if reply.stop == Stop.REFUSED:
                 log.warning(
@@ -916,23 +879,20 @@ class Gateway:
                 # A normal call's account error is observed with it; a batch's by its batcher.
                 normal = exc.kind == "account" and not isinstance(reply, ProviderError)
                 error = str(exc)
-                with _writing(flight) as late:
-                    await self._journalled(
-                        "reject",
-                        lambda: journal.reject(
-                            rejected,
-                            error,
-                            kept,
-                            account=role.provider if normal else None,
-                            usage=charged,
-                            retally=late,
-                        ),
-                    )
+                await self._journalled(
+                    "reject",
+                    lambda: journal.reject(
+                        rejected,
+                        error,
+                        kept,
+                        account=role.provider if normal else None,
+                        usage=charged,
+                    ),
+                )
             raise
         if journal and (accepted := call_id) is not None:
             output = value.model_dump(mode="json")
-            with _writing(flight):
-                await self._journalled("accept", lambda: journal.accept(accepted, output))
+            await self._journalled("accept", lambda: journal.accept(accepted, output))
         return Answer(value, reply.usage, role.label)
 
     async def _journalled(self, what: str, write: Callable[[], Awaitable[None]]) -> None:
@@ -991,13 +951,12 @@ class Gateway:
         key: str,
         paper_id: str | None,
         reserved: float | None,
-        retally: bool = False,
     ) -> int | None:
-        """A send's journal row, before any reply; with `retally`, its run retallied with it."""
+        """A send's journal row, before any reply."""
         if not self.journal:
             return None
         call = self._call(role_name, role, key, paper_id, reserved)
-        return await self.journal.start(call, retally=retally)
+        return await self.journal.start(call)
 
     async def _batched(
         self,
@@ -1044,6 +1003,9 @@ class Gateway:
                     flight.move(batch)
                 wanted = flight.wanted if flight is not None else None
                 reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
+                if reply is None and deadline is None and flight is not None and flight.left:
+                    # Its starter left during the look: no one pays for a normal call after it.
+                    reply = await joined(batch, key, row["id"], once=False, wanted=wanted)
                 return self._reply(reply, role, attached=True)
         if (until := self.batching_until()) and (
             batcher := self.gate.batcher(role.provider, until)
@@ -1052,7 +1014,6 @@ class Gateway:
             if flight is None:
                 reply = await batcher.ask(key, role, request, start)
                 return self._reply(reply, role, attached=False)
-            flight.go(role)
             reply = await batcher.ask(key, role, request, start, flight.move, flight.wanted)
             return self._reply(reply, role, attached=False)
         return None, None, False
