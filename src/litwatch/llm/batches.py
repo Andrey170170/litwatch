@@ -19,6 +19,12 @@ out, the gate closed) may still answer: its rows are left for the next process t
 (`ModelGate.recover`). The batcher's tasks serve many items, so they run outside any item's
 context, and the journal's units under the gate's own attribution.
 
+Every batch followed in the process is in one map by its identity (`Batch`, the Model gate's
+`batches`), shared by every batcher, from its rows' opening (or its adoption) to its end, with
+its requests' futures by key; nothing of it is kept after. A batch found on its rows and not
+followed is adopted (`Batcher.adopt`), which reads its rows first: one settled as may have been
+made is not followed again, as its reply would go on no row.
+
 A batch is known by its id, or before it has one by the reference its provider staged
 (`STAGED`), on its rows: a submission whose outcome is unknown (a timeout, a lost connection, a
 5xx), and a dead run's staged rows alike, are looked for at once, for a while from when the
@@ -32,17 +38,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
 import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from litwatch.config import RoleConfig
-from litwatch.core.budget import CallOutcome, CallStart
+from litwatch.core.budget import MAY_HAVE_BEEN_MADE, CallOutcome, CallStart
 from litwatch.gates.work import retryable
 from litwatch.llm.types import ProviderError, Reply, Request, Stop, Usage
 
@@ -111,7 +116,7 @@ class BatchJournal(Protocol):
         self, batch_id: str, answers: dict[str, CallOutcome], *, rest: str | None = None
     ) -> None: ...
     async def adopted(self, reference: str, batch_id: str) -> None: ...
-    async def named(self, batch: int) -> str | None: ...
+    async def batch_rows(self, batch: int) -> dict[str, Any]: ...
     async def unsent(
         self, call_ids: list[int], outcome: CallOutcome, *, account: str | None = None
     ) -> None: ...
@@ -119,12 +124,17 @@ class BatchJournal(Protocol):
 
 
 _EXPIRED = "provider: the batch was not made: its deadline passed"
+_UNWANTED = "provider: the batch was not made: no call waits on it"
 _GONE = "the batch is gone"
-_MAY_HAVE_BEEN_MADE = "provider: the batch may have been made"
 
 
-class _ExpiredError(Exception):
-    """The deadline passed before the batch was created: its calls go as normal calls."""
+class _NotMadeError(Exception):
+    """The batch is not created (`_EXPIRED`, `_UNWANTED`): its calls go as normal calls, its
+    rows, if opened, settled unbilled with that."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(why)
+        self.why = why
 
 
 def _unknown(exc: BaseException) -> bool:
@@ -170,53 +180,149 @@ def _size(request: Request) -> int:
     return len(json.dumps(parts, ensure_ascii=False).encode()) + 1_000
 
 
-@dataclass
-class _Held:
+@dataclass(eq=False)
+class Held:
+    """A request handed to a batcher, from then to its batch's creation: its future, the calls
+    waiting on it, each as whether it still wants the answer (`askers`: a flight, whether it
+    still has a caller), the batcher holding it (`holder`, which takes it out), and who is told
+    of the batch it is taken into (`where`: its flight, as the batch's contents are fixed). The
+    pre-create check: a batch none of whose requests is wanted is not made. A request is spared
+    on its own only while held (its flight's starter leaving takes it out); once its batch's
+    contents are fixed, it is sent with them whenever another of them is wanted."""
+
     key: str
     role: RoleConfig
     request: Request
     start: CallStart  # its row, opened as its batch is created
     size: int
-    waiters: int = 0  # the calls waiting on it: the last to stop waiting takes it out
+    future: asyncio.Future[Answered]
+    holder: Batcher
+    where: Callable[[Held | Batch], None] | None = None
+    askers: list[Callable[[], bool]] = field(default_factory=list)
+
+    def wanted(self) -> bool:
+        return any(asks() for asks in self.askers)
 
 
-@dataclass
-class _Batch:
-    """A batch's one owner record in the process: the batcher that follows it, in a task of its
-    own, from its creation or adoption to its settlement. The futures awaiting its answers and
-    the journal rows its requests are on, by request key; its identity, its first call's id,
-    which never changes from its rows' opening on (`store.calls.CallJournal.in_batch`), and the
-    name it goes by now (its staged reference, then its provider's id). Its own `deadline`, at
-    which it is cancelled and from which its drain runs: its sender's, or the latest of the
-    calls that wait on it with one (a nightly started after its own). A call without a deadline
-    keeps its own limit, one look: it waits on the batch's next look (`lookers`), which it wakes
-    it for (`woken`), and is given None when that look does not end it, at once while the batch
-    is being created (`sending`)."""
+@dataclass(eq=False)
+class Batch:
+    """A batch followed in the process, by the batcher that sent or adopted it, in a task of
+    its own, to its end. The futures awaiting its answers and the journal rows its requests are
+    on, by request key; the requests it was made of while it is being made (`held`); its
+    identity, its first call's id, which never changes from its rows' opening on
+    (`store.calls.CallJournal.in_batch`), and the name it goes by now (its staged reference,
+    then its provider's id). Its `deadline`, at which it is cancelled and from which its drain
+    runs: its sender's, or for one adopted, its adopter's. A call without a deadline waits on its
+    next look (`lookers`), which it wakes it for (`woken`), and is given None when that look does
+    not end it, at once while it is being created (`sending`)."""
 
     deadline: datetime
     waiting: dict[str, asyncio.Future[Answered]] = field(default_factory=dict)
     rows: dict[str, int] = field(default_factory=dict)
+    held: dict[str, Held] = field(default_factory=dict)
     identity: int | None = None
     name: str | None = None
     lookers: list[asyncio.Future[None]] = field(default_factory=list)
     woken: asyncio.Event = field(default_factory=asyncio.Event)
     sending: bool = False
+    # Its creation asked for (past the pre-create check): from then it may be made.
+    creating: bool = False
     cancelled: bool = False
     # Known by its staged reference: when looking for it ends (monotonic), from when its
-    # creation's outcome was known to be unknown, or its name was read again here.
+    # creation's outcome was known to be unknown, or its rows were read here.
     find_until: float | None = None
+
+    def lookable(self) -> bool:
+        """Whether a look can end it: it is made, or looked for, not being created."""
+        return self.identity is not None and not self.sending
+
+
+async def joined(
+    batch: Batch,
+    key: str,
+    call_id: int,
+    *,
+    once: bool,
+    wanted: Callable[[], bool] | None = None,
+) -> Answered:
+    """What `batch` gives the request `key`, on its row `call_id`: awaited until the batch ends
+    (as its own deadline says), or, `once`, until its next look; None when that look does not end
+    it, at once while it is being created. While the batch is being made, the request counts as
+    wanted as `wanted` says. The answer survives its caller's cancellation."""
+    if once and not batch.lookable():
+        return None
+    if (future := batch.waiting.get(key)) is None:
+        future = batch.waiting[key] = asyncio.get_running_loop().create_future()
+    batch.rows[key] = call_id
+    answer = _wanted(batch.held.get(key), asyncio.shield(future), wanted=wanted)
+    return await (_once(batch, answer) if once else answer)
+
+
+async def looked[T](at: Held | Batch, answer: Awaitable[T]) -> T | None:
+    """`answer` if the next look of the batch `at` ends it; None when it does not, at once when
+    no look can end it (a request held, or a batch being made). For a call without a deadline
+    that waits on another's request."""
+    if isinstance(at, Held) or not at.lookable():
+        return None
+    return await _once(at, answer)
+
+
+async def _wanted(
+    held: Held | None,
+    answer: Awaitable[Answered],
+    gone: Callable[[Held], object] | None = None,
+    *,
+    wanted: Callable[[], bool] | None = None,
+) -> Answered:
+    """`answer`, awaited by a call that waits on `held`'s request while it is made, which counts
+    as wanted while `wanted` says so (always, by default): the last to stop waiting tells
+    `gone`."""
+    asks = wanted or _always
+    if held is not None:
+        held.askers.append(asks)
+    try:
+        return await answer
+    finally:
+        if held is not None:
+            held.askers.remove(asks)
+            if not held.askers and gone is not None:
+                gone(held)
+
+
+def _always() -> bool:
+    return True
+
+
+async def _once[T](batch: Batch, answer: Awaitable[T]) -> T | None:
+    """`answer` if `batch`'s next look, which it is woken for, ends it; else None. The batch's
+    task goes on as it would have: its answer still settles the row."""
+    looked = asyncio.get_running_loop().create_future()
+    batch.lookers.append(looked)
+    batch.woken.set()
+    answering = asyncio.ensure_future(answer)
+    try:
+        await asyncio.wait({answering, looked}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        answering.cancel()
+        raise
+    finally:
+        looked.cancel()
+    if answering.done():
+        return answering.result()
+    answering.cancel()
+    return None
 
 
 class Batcher:
     """One provider's batches until `deadline` (UTC), for every call with that deadline: one
-    task collects the calls handed to it, and each batch it sends, or is handed to follow, is
-    owned by a task of its own (`_supervised`) through its settlement, so no batch's lookups,
-    reads or failures hold up or fail another's. The batches are known here by their identity
-    (`_Batch`), so a call that finds one by either of its names joins its one task. Each batch
-    keeps its own deadline (`_Batch.deadline`), this batcher's for those it sends. A journal
-    write after the provider has answered is tried again while the database is briefly away
-    (`JOURNAL_DELAYS`), the answer kept. In `debug` mode a batched refusal's or truncation's
-    text is kept on its row."""
+    task collects the calls handed to it, and each batch it sends, or adopts, is owned by a task
+    of its own (`_supervised`) through its end, so no batch's lookups, reads or failures hold up
+    or fail another's. The batches followed are in `batches`, by identity, a map the Model gate
+    shares among its batchers, so a call that finds one by either of its names waits on its one
+    task. Each batch keeps its own deadline (`Batch.deadline`), this batcher's for those it
+    sends. A journal write after the provider has answered is tried again while the database is
+    briefly away (`JOURNAL_DELAYS`), the answer kept. In `debug` mode a batched refusal's or
+    truncation's text is kept on its row."""
 
     def __init__(
         self,
@@ -224,6 +330,7 @@ class Batcher:
         journal: BatchJournal | None,
         deadline: datetime,
         *,
+        batches: dict[int, Batch] | None = None,
         quiet: float = QUIET_SECONDS,
         poll: float = POLL_SECONDS,
         max_requests: int = MAX_REQUESTS,
@@ -237,155 +344,92 @@ class Batcher:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.provider, self.journal, self.deadline = provider, journal, deadline
+        self.batches = {} if batches is None else batches
         self.quiet, self.poll, self.drain, self.now = quiet, poll, drain, now
         self.max_requests, self.max_bytes, self.operation = max_requests, max_bytes, operation
         self.find_seconds, self.find_delays, self.debug = find_seconds, find_delays, debug
         self.journal_delays = journal_delays
-        self._held: dict[str, _Held] = {}  # in the order they joined
-        self._futures: dict[str, asyncio.Future[Answered]] = {}  # held or sent, by key
-        self._batches: dict[int, _Batch] = {}  # by identity
-        self._tasks: set[asyncio.Task[None]] = set()  # one per batch, to its settlement
+        self._held: dict[str, Held] = {}  # in the order they joined
+        self._tasks: dict[asyncio.Task[None], Batch] = {}  # each batch's, to its end
         self._joined = 0.0  # when the last call joined the held ones (monotonic)
         self._flusher: asyncio.Task[None] | None = None
 
     def open(self) -> bool:
         return self.now() < self.deadline
 
-    def holds(self, batch: int) -> bool:
-        """Whether this batcher follows the batch of identity `batch`."""
-        return batch in self._batches
-
-    def followed(self) -> list[int]:
-        """The identities of the batches this batcher follows."""
-        return list(self._batches)
-
     def idle(self) -> bool:
         """Whether it holds, follows and runs nothing, past its deadline's drain: done for
         good."""
         collecting = self._flusher is not None and not self._flusher.done()
         late = self.now() >= self.deadline + self.drain
-        return late and not (self._held or self._tasks or self._futures or collecting)
+        return late and not (self._held or self._tasks or collecting)
 
-    async def ask(self, key: str, role: RoleConfig, request: Request, start: CallStart) -> Answered:
+    async def ask(
+        self,
+        key: str,
+        role: RoleConfig,
+        request: Request,
+        start: CallStart,
+        where: Callable[[Held | Batch], None] | None = None,
+        wanted: Callable[[], bool] | None = None,
+    ) -> Answered:
         """The reply from a batch, its account error, or None: send it as a normal call. Its
-        journal row opens as `start` says as its batch is sent. An identical call held or sent
-        already shares its request, and what it is given, a reply at no cost. A request every
-        call stopped waiting on while it was held is not sent."""
+        journal row opens as `start` says as its batch is sent. `where` is told where the
+        request waits, before any wait, and again, with no wait between, as a batch takes it
+        (`_take`). A request every call stopped waiting on while it was
+        held is not sent, and one counts as wanted while its batch is made as `wanted` says
+        (its flight: while it has a caller)."""
         if not self.open():
             return None
-        if (future := self._futures.get(key)) is not None:
-            return await self._interested(key, self._shared(future))
         future = asyncio.get_running_loop().create_future()
-        self._futures[key] = future
-        self._held[key] = _Held(key, role, request, start, _size(request))
+        held = Held(key, role, request, start, _size(request), future, self, where)
+        self._held[key] = held
         self._joined = time.monotonic()
         if self._flusher is None or self._flusher.done():
             self._flusher = asyncio.create_task(
                 self._flush_when_quiet(), context=contextvars.Context()
             )
             self._flusher.add_done_callback(self._collecting_ended)
-        return await self._interested(key, asyncio.shield(future))
+        if where is not None:
+            where(held)
+        return await _wanted(held, asyncio.shield(future), self.unhold, wanted=wanted)
 
-    async def _interested(self, key: str, answer: Awaitable[Answered]) -> Answered:
-        """`answer`, awaited by one of the calls that want `key`'s: while it is still held, the
-        last of them to stop waiting (its lease lost, say) takes it out, so it is never sent."""
-        held = self._held.get(key)
-        if held is not None:
-            held.waiters += 1
-        try:
-            return await answer
-        finally:
-            if held is not None and self._held.get(key) is held:
-                held.waiters -= 1
-                if held.waiters == 0:
-                    del self._held[key]
-                    if (future := self._futures.pop(key, None)) and not future.done():
-                        future.cancel()
+    def unhold(self, held: Held) -> bool:
+        """`held` taken out, never sent, if it is still held (not yet taken into a batch): whether
+        it was. At once, so no batch takes it meanwhile."""
+        if self._held.get(held.key) is not held:
+            return False
+        del self._held[held.key]
+        held.future.cancel()
+        return True
 
-    async def attach(
-        self, batch: int, name: str, key: str, call_id: int, *, until: datetime | None
-    ) -> Answered:
-        """The reply of a call sent in the batch of identity `batch`, going by `name` (an id,
-        or a `STAGED` reference), on journal row `call_id`, waited for as the caller's deadline
-        `until` says: the batch is followed until it, or its own if later, and its drain (a
-        nightly started after its deadline has one past); without one, None (a normal call)
-        unless the batch's next look, which comes at once, ends it, the batch followed on as
-        it was, or, followed by no one before, as at a deadline: cancelled at once, then
-        drained."""
-        followed = self._followed(batch, name, until or self.now())
-        if until is not None:
-            followed.deadline = max(followed.deadline, until)
-        elif followed.sending:  # being created: no look of it can end it
-            return None
-        if (future := self._futures.get(key)) is not None:
-            answer = self._interested(key, self._shared(future))
-        else:
-            future = asyncio.get_running_loop().create_future()
-            self._futures[key] = future
-            followed.waiting[key], followed.rows[key] = future, call_id
-            answer = asyncio.shield(future)
-        return await (answer if until is not None else self._once(followed, answer))
-
-    @staticmethod
-    async def _once(batch: _Batch, answer: Awaitable[Answered]) -> Answered:
-        """`answer` if `batch`'s next look, which it is woken for, ends it; else None. The
-        batch's task goes on as it would have: its answer still settles the row."""
-        looked = asyncio.get_running_loop().create_future()
-        batch.lookers.append(looked)
-        batch.woken.set()
-        answering = asyncio.ensure_future(answer)
-        try:
-            await asyncio.wait({answering, looked}, return_when=asyncio.FIRST_COMPLETED)
-        except BaseException:
-            answering.cancel()
-            raise
-        finally:
-            looked.cancel()
-        if answering.done():
-            return answering.result()
-        answering.cancel()
-        return None
-
-    def watch(self, batch: int, name: str) -> None:
-        """Read the batch of identity `batch`, going by `name`, once it ends, so the charges of
-        its answers no call awaits are journalled (a dead run's batch): under this batcher's
-        deadline."""
-        self._followed(batch, name, self.deadline)
-
-    def _followed(self, identity: int, name: str, deadline: datetime) -> _Batch:
-        """The batch of `identity` as this batcher follows it: when it is new here, under
-        `deadline`, in a task of its own from now (`_taken`)."""
-        if (batch := self._batches.get(identity)) is None:
-            batch = _Batch(deadline=deadline, identity=identity, name=name)
-            self._batches[identity] = batch
-            self._supervised(batch, self._taken(batch))
+    def adopt(self, identity: int, name: str, deadline: datetime) -> Batch:
+        """Follow the batch of identity `identity`, going by `name` as its row was read, found
+        on its rows and followed by no one here (a dead run's, or one whose task here ended),
+        under `deadline`, in a task of its own from now (`_adopted`): in `batches` at once, so a
+        call that finds it meanwhile waits on it."""
+        batch = Batch(deadline=deadline, identity=identity, name=name)
+        self.batches[identity] = batch
+        self._supervised(batch, self._adopted(batch))
         return batch
 
-    async def _taken(self, batch: _Batch) -> None:
-        """A batch followed from its rows (a dead run's, or one whose task here ended as a call
-        read them), its identity claimed here, so a call that attaches meanwhile joins: the name
-        it goes by is read again first, before any provider request, so it is followed by its id
-        when its rows have one now, not looked for by the reference read before (its task here
-        may have found and settled it meanwhile, and a lookup may miss it). Known still by its
-        staged reference, it is looked for from then, for the whole window."""
+    async def _adopted(self, batch: Batch) -> None:
+        """An adopted batch's task: its rows are read first, before any provider request. One
+        settled as may have been made is not followed, its calls given None (a normal call), as
+        its reply would go on no row. Else it is followed by the name its rows have now, by its
+        id when it has one since it was read, not looked for by the reference read before (its
+        task here may have found and settled it meanwhile, and a lookup may miss it); known still
+        by its staged reference, it is looked for from then, for the whole window."""
         if (journal := self.journal) is not None and (identity := batch.identity) is not None:
-            name = await self._journalled("batch named", lambda: journal.named(identity))
-            batch.name = name or batch.name
+            rows = await self._journalled("batch rows", lambda: journal.batch_rows(identity))
+            if rows["batch_id"] is None or rows["given_up"]:
+                log.info("batch %s was given up on; not followed again", batch.name)
+                self._answer(batch, {})
+                return
+            batch.name = rows["batch_id"]
         if batch.name is not None and batch.name.startswith(STAGED):
             batch.find_until = time.monotonic() + self.find_seconds
         await self._follow(batch)
-
-    @staticmethod
-    async def _shared(future: asyncio.Future[Answered]) -> Answered:
-        """What an identical call shares: what its first call is given, a reply at no cost and
-        on its first call's row (`source_call_id`)."""
-        reply = await asyncio.shield(future)
-        if not isinstance(reply, Reply):
-            return reply
-        usage = reply.usage.model_copy(
-            update={"cost": 0.0, "reused": True, "original_cost": reply.usage.cost}
-        )
-        return dataclasses.replace(reply, usage=usage)
 
     async def settle(self) -> None:
         """Wait until every batch is read, or given up on after the deadline's drain; one that
@@ -399,30 +443,31 @@ class Batcher:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._held, self._batches, self._tasks = {}, {}, set()
-        for key, future in list(self._futures.items()):
-            self._resolve(key, future, None)
+        held, self._held = self._held, {}
+        for h in held.values():
+            _resolve(h.future, None)
 
-    def _supervised(self, batch: _Batch, work: Coroutine[None, None, None]) -> None:
-        """The task that owns `batch` to its settlement. Its failure (the journal's, past its
-        retries) fails the calls waiting on that batch, and on no other, rather than leaving
-        them waiting for good. It serves every item with this deadline, so it runs in a context
-        of its own, outside the item whose call started it."""
+    def _supervised(self, batch: Batch, work: Coroutine[None, None, None]) -> None:
+        """The task that owns `batch` to its end, when it leaves `batches`. Its failure (the
+        journal's, past its retries) fails the calls waiting on that batch, and on no other,
+        rather than leaving them waiting for good; cancelled (the gate closing), they go as
+        normal calls. It serves every item with this deadline, so it runs in a context of its
+        own, outside the item whose call started it."""
 
         def ended(task: asyncio.Task[None]) -> None:
-            self._tasks.discard(task)
+            self._tasks.pop(task, None)
             self._let_go(batch)
-            if task.cancelled() or (exc := task.exception()) is None:
-                return
-            log.error("batch %s stopped: %r", batch.name or "unmade", exc)
-            for key, future in batch.waiting.items():
-                if self._futures.get(key) is future:
-                    del self._futures[key]
-                if not future.done():
+            exc = None if task.cancelled() else task.exception()
+            if exc is not None:
+                log.error("batch %s stopped: %r", batch.name or "unmade", exc)
+            for future in batch.waiting.values():
+                if exc is None:
+                    _resolve(future, None)
+                elif not future.done():
                     future.set_exception(exc)
 
         task = asyncio.create_task(work, context=contextvars.Context())
-        self._tasks.add(task)
+        self._tasks[task] = batch
         task.add_done_callback(ended)
 
     def _collecting_ended(self, task: asyncio.Task[None]) -> None:
@@ -432,39 +477,33 @@ class Batcher:
             return
         log.error("batch collecting stopped: %r", task.exception())
         held, self._held = self._held, {}
-        for key in held:
-            self._resolve(key, self._futures[key], None)
+        for h in held.values():
+            _resolve(h.future, None)
 
-    def _let_go(self, batch: _Batch) -> None:
-        """`batch` is no longer followed here: a call attached after is a new task's."""
-        if batch.identity is not None and self._batches.get(batch.identity) is batch:
-            del self._batches[batch.identity]
+    def _let_go(self, batch: Batch) -> None:
+        """`batch` has ended: a call that finds its rows after adopts it again."""
+        if batch.identity is not None and self.batches.get(batch.identity) is batch:
+            del self.batches[batch.identity]
 
-    def _answer(self, batch: _Batch, replies: Mapping[str, Answered]) -> None:
+    def _answer(self, batch: Batch, replies: Mapping[str, Answered]) -> None:
         """Let `batch` go and give each call waiting on it what it is given of its answer, on
         its row (`source_call_id`); None (a normal call) for a request `replies` lacks. Called
-        once its settlement has committed, with no wait between the two, so a call attached
-        after is a new task's."""
+        once its settlement has committed, with no wait between the two, so a call that finds
+        its rows after adopts it again."""
         self._let_go(batch)
         for key, future in batch.waiting.items():
             reply = replies.get(key)
-            if isinstance(reply, Reply) and key in batch.rows:  # on that row, shared or not
+            if isinstance(reply, Reply) and key in batch.rows:
                 reply.usage.source_call_id = batch.rows[key]
-            self._resolve(key, future, _given(reply))
+            _resolve(future, _given(reply))
 
     @staticmethod
-    def _looked(batch: _Batch) -> None:
+    def _looked(batch: Batch) -> None:
         """A look that did not end `batch`: the calls that look once are let go."""
         lookers, batch.lookers = batch.lookers, []
         for looked in lookers:
             if not looked.done():
                 looked.set_result(None)
-
-    def _resolve(self, key: str, future: asyncio.Future[Answered], reply: Answered) -> None:
-        if self._futures.get(key) is future:
-            del self._futures[key]
-        if not future.done():
-            future.set_result(reply)
 
     async def _journalled[T](self, what: str, write: Callable[[], Awaitable[T]]) -> T:
         return await journalled(what, write, self.journal_delays)
@@ -484,14 +523,21 @@ class Batcher:
                 await asyncio.sleep(min(left, 1.0))
                 continue
             held = self._take()
-            batch = _Batch(self.deadline, waiting={h.key: self._futures[h.key] for h in held})
+            batch = Batch(
+                self.deadline,
+                waiting={h.key: h.future for h in held},
+                held={h.key: h for h in held},
+            )
+            for h in held:  # no wait since `_take`: the batch owns them from now
+                if h.where is not None:
+                    h.where(batch)
             self._supervised(batch, self._sent(batch, held))
 
-    def _take(self) -> list[_Held]:
+    def _take(self) -> list[Held]:
         """The next batch, taken from the held calls in order: within both ceilings, of one call
         at least, and of the first call's model where a batch holds one model only."""
         first = next(iter(self._held.values())).role.model
-        take: list[_Held] = []
+        take: list[Held] = []
         size = 0
         for h in self._held.values():
             if self.provider.one_model and h.role.model != first:
@@ -506,29 +552,34 @@ class Batcher:
 
     # -- a batch, from its creation to its settlement --------------------------------------------
 
-    async def _sent(self, batch: _Batch, held: list[_Held]) -> None:
+    async def _sent(self, batch: Batch, held: list[Held]) -> None:
         """`batch`'s task from its creation: made of `held`, or, when its creation's outcome is
         unknown, looked for from then; then followed to its settlement (`_follow`). Its rows
-        open together just before it is made, and it is known here by its identity before they
-        are committed, so a call that reads them finds it here, and from then until the
-        provider has answered its creation it is being sent (`sending`)."""
+        open together just before it is made, and it is in `batches` by its identity before
+        they are committed, so a call that reads them waits on it, and from then until the
+        provider has answered its creation it is being sent (`sending`). It is not made past
+        its deadline, nor once none of its requests is wanted (`Held.wanted`)."""
         rows: list[int] = []
         handle: str | None = None  # the batch's staged reference, as its rows name it
-        creating = False  # whether its creation was asked for: before that, none can be made
 
         def opened(ids: list[int]) -> None:
-            """Its rows inserted, not yet committed: it is known here by its identity."""
+            """Its rows inserted, not yet committed: it is in `batches` by its identity."""
             batch.rows = dict(zip((h.key for h in held), ids, strict=True))
             batch.identity, batch.name, batch.sending = min(ids), handle, True
-            self._batches[batch.identity] = batch
+            self.batches[batch.identity] = batch
+
+        def made() -> None:
+            if not self.open():
+                raise _NotMadeError(_EXPIRED)
+            if not any(h.wanted() for h in held):
+                raise _NotMadeError(_UNWANTED)
 
         async def staged(reference: str | None) -> None:
-            """Just before the batch is created: past the deadline it is not; else its calls'
-            rows are opened, together, naming its reference, and the deadline looked at again,
-            as opening them takes time."""
-            nonlocal handle, creating
-            if not self.open():
-                raise _ExpiredError
+            """Just before the batch is created: past the deadline, or wanted by no call, it is
+            not; else its calls' rows are opened, together, naming its reference, and both looked
+            at again, as opening them takes time."""
+            nonlocal handle
+            made()
             handle = None if reference is None else STAGED + reference
             if self.journal:
                 try:
@@ -537,24 +588,28 @@ class Batcher:
                     self._let_go(batch)
                     raise
             batch.name = handle
-            if not self.open():
-                await self._unsent(rows, CallOutcome(usage=UNBILLED, error=_EXPIRED))
-                raise _ExpiredError
-            creating = True
+            try:
+                made()
+            except _NotMadeError as exc:
+                await self._unsent(rows, CallOutcome(usage=UNBILLED, error=exc.why))
+                raise
+            batch.creating = True
 
         requests = [(h.key, h.role, h.request) for h in held]
         try:
             if not self.open():
-                raise _ExpiredError
+                raise _NotMadeError(_EXPIRED)
             try:
                 batch_id = await self._bounded(self.provider.submit(requests, staged))
             finally:
                 batch.sending = False
-        except _ExpiredError:
+        except _NotMadeError as exc:
+            if exc.why == _UNWANTED:
+                log.info("a batch of %d calls was not made: no call waits on it", len(held))
             self._answer(batch, {})
             return
         except Exception as exc:
-            unknown = creating and _unknown(exc)
+            unknown = batch.creating and _unknown(exc)
             if not (unknown and handle and self.provider.find):
                 await self._not_sent(batch, rows, handle, exc, unknown=unknown)
                 return
@@ -584,7 +639,7 @@ class Batcher:
 
     async def _not_sent(
         self,
-        batch: _Batch,
+        batch: Batch,
         rows: list[int],
         handle: str | None,
         exc: Exception,
@@ -612,14 +667,14 @@ class Batcher:
                 len(batch.waiting),
                 exc,
             )
-            await self._unsent(rows, CallOutcome(error=f"{_MAY_HAVE_BEEN_MADE}: {exc}"))
+            await self._unsent(rows, CallOutcome(error=f"{MAY_HAVE_BEEN_MADE}: {exc}"))
         else:
             log.warning("batch %s was not made; its calls go as normal calls: %r", identity, exc)
             outcome = CallOutcome(usage=UNBILLED, error=f"provider: the batch was not made: {exc}")
             await self._unsent(rows, outcome)
         self._answer(batch, dict.fromkeys(batch.waiting, account))
 
-    async def _follow(self, batch: _Batch) -> None:
+    async def _follow(self, batch: Batch) -> None:
         """Follow `batch` to its settlement: known by its staged reference, it is looked for
         first (`_adopt`); then looked at every `poll`, or at once for a call that looks once,
         until it ends, cancelled at its deadline, and given up on once its deadline's drain is
@@ -638,7 +693,7 @@ class Batcher:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(batch.woken.wait(), self.poll)
 
-    async def _find(self, batch: _Batch, reference: str, end: float) -> str | None:
+    async def _find(self, batch: Batch, reference: str, end: float) -> str | None:
         """The id of `batch`, made with `reference`, looked for until `end` (monotonic), lookups
         and the waits between them included; None when not found by then, at once for a
         provider that cannot find one. An account error is raised. Each lookup that does not
@@ -672,10 +727,10 @@ class Batcher:
                 due = time.monotonic() + delay
         return None
 
-    async def _adopt(self, batch: _Batch, handle: str) -> bool:
+    async def _adopt(self, batch: Batch, handle: str) -> bool:
         """Whether the batch known by its staged reference `handle` was found, its id then on
-        its rows (it is known here by its identity already, so a call that reads the id joins
-        this task) before it is polled by it; when not, it is done with: not found, its calls
+        its rows (it is in `batches` by its identity already, so a call that reads the id waits
+        on this task) before it is polled by it; when not, it is done with: not found, its calls
         go as normal calls; an account error fails them, its rows left to recover."""
         assert batch.find_until is not None
         try:
@@ -695,7 +750,7 @@ class Batcher:
             if journal is not None:
                 await self._journalled(
                     "settle batch",
-                    lambda: journal.settle_batch(handle, {}, rest=_MAY_HAVE_BEEN_MADE),
+                    lambda: journal.settle_batch(handle, {}, rest=MAY_HAVE_BEEN_MADE),
                 )
             self._answer(batch, {})
             return False
@@ -705,7 +760,7 @@ class Batcher:
             await self._journalled("batch adopted", lambda: journal.adopted(handle, batch_id))
         return True
 
-    async def _check(self, batch: _Batch) -> bool:
+    async def _check(self, batch: Batch) -> bool:
         """Look at the batch once: True when it is done with, settled or failed on the account
         (its calls answered); False while it runs (cancelled at the deadline, as the clock
         stands once its status is read) or could not be read."""
@@ -748,6 +803,11 @@ class Batcher:
     async def _bounded[T](self, operation: Coroutine[None, None, T]) -> T:
         """A provider operation, failing (as the provider's own errors do) past `operation`."""
         return await asyncio.wait_for(operation, self.operation)
+
+
+def _resolve(future: asyncio.Future[Answered], reply: Answered) -> None:
+    if not future.done():
+        future.set_result(reply)
 
 
 async def journalled[T](

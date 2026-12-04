@@ -127,10 +127,11 @@ class _Spent:
     """The calls' journal (`journal`, an evaluation run's, when given), which adds up each
     paper's charges as it goes, so a refusal the fallback answered counts in what its paper
     cost; a call with no known charge (none reported, or none recorded, as after a timeout)
-    makes the total unknown. Nothing is reused: an evaluation asks afresh, and nothing batches
-    (`observes`)."""
+    makes the total unknown. Nothing is reused: an evaluation asks afresh (`reuses`), and nothing
+    batches (`observes`)."""
 
     observes: bool = False
+    reuses: bool = False
 
     def __init__(self, journal: Journal | None = None) -> None:
         self.journal = journal
@@ -175,7 +176,7 @@ class _Spent:
     async def refused(self, key: str, paper_id: str | None) -> bool:
         return False
 
-    async def in_batch(self, key: str, work_id: int | None, owned: list[int]) -> None:
+    async def in_batch(self, key: str, work_id: int | None) -> None:
         return None
 
 

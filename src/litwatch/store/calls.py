@@ -27,7 +27,7 @@ from typing import Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
-from litwatch.core.budget import CallOutcome, CallStart, Usage
+from litwatch.core.budget import MAY_HAVE_BEEN_MADE, CallOutcome, CallStart, Usage
 from litwatch.gates.context import bookkeeping
 from litwatch.gates.database import DatabaseGate, Query, ReadUnit, WriteUnit
 from litwatch.store.text import stored
@@ -221,40 +221,45 @@ class CallJournal:
             (batch_id, reference),
         )
 
-    async def in_batch(
-        self, key: str, work_id: int | None, owned: list[int] | None = None
-    ) -> dict[str, Any] | None:
+    async def in_batch(self, key: str, work_id: int | None) -> dict[str, Any] | None:
         """The newest call sent in a batch with this request whose answer is still to come or
-        is the asking item's to consume: not yet settled, in a batch the asking gate follows
-        (of the identities `owned`) or no live claim but the asking item's (`work_id`) sent, so
-        a run started again waits on the batch instead of paying again, and another process's
-        live item's batch is left to it; or settled with a refusal or a truncation, sent by the
+        is the asking item's to consume: not yet settled, so a run started again waits on the
+        batch instead of paying again; or settled with a refusal or a truncation, sent by the
         asking item (the row's, or a P3 row's run's: its calls name no item; its attempt before
-        was killed, or taken back), so it takes that answer's
-        path rather than asking the same model again. With its batch's identity (`batch`) and
-        the name it goes by now (`batch_id`), its `error` and `usage`. Anthropic keeps a
-        batch's results for 29 days; `RESULTS_KEPT` stays inside that."""
+        was killed, or taken back), so it takes that answer's path rather than asking the same
+        model again. With its batch's identity (`batch`) and the name it goes by now
+        (`batch_id`), its `error` and `usage`, and, for one not settled, whether a live claim
+        but the asking item's (`work_id`) sent it (`live`): the Model gate leaves another
+        process's live item's batch to it unless it follows it (`llm.gateway.Gateway._batched`).
+        Anthropic keeps a batch's results for 29 days; `RESULTS_KEPT` stays inside that."""
         claims = _CLAIMS.format(batch="c.batch_id")
         first = _FIRST.format(batch="c.batch_id")
         return await self._one(
             "in batch",
-            f"SELECT c.id, c.batch_id, {first} AS batch, c.error, "
-            "c.usage FROM inference_calls c WHERE c.request_key = %(key)s "
+            f"SELECT c.id, c.batch_id, {first} AS batch, c.error, c.usage, "
+            f"CASE WHEN c.error IS NULL THEN EXISTS (SELECT 1 {claims}) ELSE false END AS live "
+            "FROM inference_calls c WHERE c.request_key = %(key)s "
             "AND c.batch_id IS NOT NULL AND c.output IS NULL "
             "AND c.started_at > now() - %(kept)s "
-            f"AND (c.error IS NULL AND ({first} = ANY(%(owned)s) "
-            f"OR NOT EXISTS (SELECT 1 {claims})) "
-            f"OR {_ITEM} = %(me)s AND {_STOPPED}) ORDER BY c.id DESC LIMIT 1",
-            {"key": key, "kept": RESULTS_KEPT, "me": work_id, "owned": owned or []},
+            f"AND (c.error IS NULL OR {_ITEM} = %(me)s AND {_STOPPED}) ORDER BY c.id DESC LIMIT 1",
+            {"key": key, "kept": RESULTS_KEPT, "me": work_id},
         )
 
-    async def named(self, batch: int) -> str | None:
-        """The name the batch of identity `batch` goes by now (its staged reference, or its id):
-        its first call's row has it, as all its rows do."""
-        row = await self._one(
-            "batch named", "SELECT batch_id FROM inference_calls WHERE id = %s", (batch,)
+    async def batch_rows(self, batch: int) -> dict[str, Any]:
+        """The rows of the batch of identity `batch`, summed up: the name the batch goes by now
+        (`batch_id`: its staged reference, or its id; None when it has no rows) and whether any
+        was settled as may have been made (`given_up`: looked for and not found, or its
+        creation's outcome unknown and no way to find it). Read once, as the batch is adopted
+        (`llm.batches.Batcher.adopt`)."""
+        (row,) = await self._all(
+            "batch rows",
+            "SELECT min(c.batch_id) AS batch_id, "
+            "coalesce(bool_or(c.error LIKE %(gone)s), false) AS given_up "
+            "FROM inference_calls c "
+            "WHERE c.batch_id = (SELECT f.batch_id FROM inference_calls f WHERE f.id = %(batch)s)",
+            {"gone": f"{MAY_HAVE_BEEN_MADE}%", "batch": batch},
         )
-        return None if row is None else row["batch_id"]
+        return row
 
     async def open_batches(self, batches: list[int] | None = None) -> list[dict[str, Any]]:
         """The batches with calls not yet settled (of the identities `batches`, else all): each

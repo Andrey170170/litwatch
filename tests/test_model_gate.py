@@ -18,7 +18,7 @@ from litwatch.config import Config, Models, RoleConfig
 from litwatch.core import FAILED_RUNS, Cause, Fit, Verdict
 from litwatch.gates import work as work_gate
 from litwatch.jobs.context import model_run
-from litwatch.llm import ModelGate, Request
+from litwatch.llm import ModelGate, ProviderError, Request
 from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
 from litwatch.llm.openai import OpenAIProvider
@@ -273,7 +273,8 @@ async def test_items_with_one_deadline_share_a_batch_whose_calls_settle_after_a_
 ):
     """Two items' calls under one deadline go in one batch; the first item's lease is lost
     while it waits (another process took its item), which stops its Worker; the batch then ends,
-    and still settles both calls' rows, each on its own run and item, and answers the second."""
+    and still settles both calls' rows, each on its own run and item, and answers the second.
+    The first's flight, its batch made, runs on to saving its answer on its row."""
     monkeypatch.setattr(work_gate, "LEASE", timedelta(seconds=0.6))  # renewed every 0.2 s
     anthropic = BatchingProvider("anthropic", respond, hold=True)
     gate = gate_over(db, anthropic, quiet=0.5)
@@ -295,6 +296,11 @@ async def test_items_with_one_deadline_share_a_batch_whose_calls_settle_after_a_
     assert not second.done()
     anthropic.end("msgbatch_1")
     assert (await asyncio.wait_for(second, 5)).value.yes
+
+    async def landed() -> bool:
+        return not gate.flights
+
+    await until(landed, "the first's flight ended")
     found = await rows(
         conn,
         "SELECT c.work_id, r.work_id AS run_work, w.key, (c.usage->>'cost')::float AS cost, "
@@ -304,7 +310,7 @@ async def test_items_with_one_deadline_share_a_batch_whose_calls_settle_after_a_
     assert [c["key"].split(":")[0] for c in found] == ["first", "second"]  # as they joined
     assert all(c["work_id"] == c["run_work"] for c in found)  # each on its own item's run
     assert [c["cost"] for c in found] == [0.0005, 0.0005] and anthropic.calls == []
-    assert [c["answered"] for c in found] == [False, True]
+    assert [c["answered"] for c in found] == [True, True]
     await gate.close()
 
 
@@ -453,6 +459,46 @@ async def test_a_call_cancelled_waiting_for_its_providers_limit_releases_its_res
     await gate.close()
 
 
+async def test_a_cancelled_calls_normal_send_is_cancelled_with_it_and_reserves_no_retry(
+    conn: Session, db
+):
+    """Under a nearly spent ceiling, a call is cancelled while its normal call is sent: its
+    flight's send is cancelled with it, and the call returns once the flight has ended; no
+    retry is reserved for, so the ceiling is not marked reached for the live calls after it, and
+    no row is opened after the cancellation."""
+    sent, failing = [], asyncio.Event()
+
+    class Failing(ScriptedProvider):
+        async def complete(self, role, request):
+            sent.append(request)
+            await failing.wait()
+            raise ProviderError("overloaded", transient=True)
+
+    gate = ModelGate(
+        Models(brief=HAIKU), {"anthropic": Failing("anthropic", respond)}, retry_delays=(0.0,)
+    )
+    door = gate.on(CallJournal(db, await started(conn, "job")))
+    room = ceilings.Ceiling(1.0, {})
+    with spending(ceiling=room):
+        asked = asyncio.create_task(door.ask("brief", ask(1)))
+
+    async def flying() -> bool:
+        return bool(sent)
+
+    await until(flying, "its first attempt sent")
+    (flight,) = gate.flights.values()
+    room.left = -1.0  # nothing left for another attempt
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    assert flight.task.done() and not gate.flights
+    failing.set()
+    assert len(sent) == 1 and not room.reached and room.in_flight == 0
+    (opened,) = await rows(conn, "SELECT output, error, usage FROM inference_calls")
+    # the cancelled send's, left open as on main; no retry opened another
+    assert opened["output"] is None and opened["error"] is None and opened["usage"]["cost"] is None
+    await gate.close()
+
+
 async def test_a_call_whose_row_could_not_be_opened_gives_its_reservation_back(
     conn: Session, db, monkeypatch
 ):
@@ -492,7 +538,7 @@ async def test_a_call_on_a_provider_without_batches_looks_for_no_batch(
     gate = ModelGate(Models(brief=role), {"openrouter": openrouter}, CallJournal(db))
     journal, looked = CallJournal(db, await started(conn, "nightly")), []
 
-    async def in_batch(key, work_id, owned):
+    async def in_batch(key, work_id):
         looked.append(key)
 
     monkeypatch.setattr(journal, "in_batch", in_batch)

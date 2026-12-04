@@ -42,41 +42,28 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   row keeps a null batch id and cost, startup recovers nothing (`ModelGate.recover`), and the same request is sent and
   paid for again. Let post-send batch writes finish within the bounded drain above, while provider polling stays
   cancellable (`Batcher.close`).
-- **Cancelling the only waiter during an upload still creates the batch.** A call cancelled while the batch it waits
-  on is being uploaded (`llm/batches.py`) leaves the upload to finish: the batch is created and paid for with no one
-  left to read its replies. Cancel the creation, or mark the batch for recovery, when its last waiter goes.
 - **A reservation outlives a cancelled call.** A call cancelled after its row commits and before it is sent
   (`Gateway._complete`, `opened`) leaves that row's reservation (`inference_calls.reserved`) counted, so the job's
   ceiling is overcounted by that one reservation: a conservative error.
-- **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops or a cancel lands
-  is cancelled inside `Gateway._complete` (`llm/gateway.py`); `_ask` settles its row only on a `CallError`, so the
-  row `opened` started keeps no output, no error and no cost, and the next item asks the same request again. The
+- **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops (the Model gate's
+  close cancels its flight, as its starter's cancellation does) is cancelled inside
+  `Gateway._complete` (`llm/gateway.py`); `_asked` settles its row only on a `CallError`, so the row `opened` started
+  keeps no output, no error and no cost, and the next item asks the same request again. The
   provider may have billed the first. P5's sandbox left 11 such rows (up to about $0.003). Settle such a row, through
   `_journalled`, as an unknown charge at its reservation, as a timeout is.
 - **A failed tally undoes a failed job's close.** P4 tallies a run in its close unit (`jobs/context.py`, `_finish`),
   so a tally that fails once the job has failed rolls back `runs.finish`: the run keeps no finish time and no error,
   and the nightly retries its fire through `UnclosedError`. Close again without the tally in a fresh unit,
   and retally later.
-- **A found batch's reply is skipped on rows settled as may-have-been-made.** A caller paused on a staged name adopts
-  it after its owner gave up and settled its rows with `provider: the batch may have been made`; `settle_batch`
-  (`store/calls.py`) then skips those rows, so the reply's charge is missing from the run's totals and its output is
-  not saved.
-- **A batch registered during the lookup is missed.** `Gateway._batched` (`llm/gateway.py`) takes the gate's
-  `owned` identities before `in_batch` awaits, so a batch another item registers meanwhile is missed, and a call with
-  no deadline sends a second paid request.
 - **A nightly's call can be released past its drain** (`Batcher._follow`, `llm/batches.py`), by up to one poll
   interval plus the status and results reads' budgets (`POLL_SECONDS`, `OPERATION_SECONDS`).
 - **A replay can spend past its confirmed estimate.** A replay run by `serve` (`jobs/commands.py`) regrades papers
   whose text changed after its estimate was confirmed, without asking again (found in #190's review).
 - **One lookup for a step's calls.** Each batched call still asks `CallJournal.in_batch` and `cached` on its own:
   since 2026-11-30 they read by an index and queue behind the bookkeeping bound, so a step of ~1,100 calls costs
-  ~1,100 short units. Merging a step's lookups into one query by key is the next step if that volume ever shows
-  (the slow-unit warning, A4's pool telemetry). The per-call parameters differ (the asking item, the owned
-  batches), so it fits the one-owner cleanup below better than a change on its own.
-- **The cleanup that removes this class.** Several places decide whether a batched request's answer is already known
-  or paid for: `CallJournal.in_batch`, `Gateway._batched` and its cache recheck in `_ask`, and `Batcher.attach` and
-  `_taken`. One owner per batch in the gate, holding its waiters and its final result in one map, would take that
-  decision in one place.
+  ~1,100 short units. Stage S2 of [`plans/model-gate-one-owner.md`](plans/model-gate-one-owner.md) merges a call's
+  reads into one query first; merging a whole step's lookups into one waits until that volume shows (the slow-unit
+  warning, A4's pool telemetry).
 
 ### A3. Lanes and the Orchestrator
 

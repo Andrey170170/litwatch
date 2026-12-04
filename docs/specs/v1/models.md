@@ -55,7 +55,23 @@ starts from the model that gave it, so an unchanged question costs nothing after
 Carried from the first v1: `Gateway.ask(role, request, *, paper_id)` resolves the role to its list of models (above),
 each a provider, model and effort; for each it applies retries and the timeout, journals the call with its cost, and
 reuses an identical earlier call (identical includes the resolved provider, model, effort and routing, so `judge` and
-`check` never share a reply).
+`check` never share a reply). One task at a time asks a request in the process, the request's flight: the first call
+starts it, in its own item, run, deadline and ceiling, and it reads the journal, decides (a saved answer, a batch, a
+normal call), sends, validates and saves alone, while every call for the request, the first included, waits on it,
+normal calls included, so two items asking one question at once pay once. The first call gets the flight's outcome
+as it is (its answer at its cost, or its error); every other is given only a validated answer, at no cost and on the
+flight's row, as a reused one, and on anything else (a refusal, a truncation, an invalid reply, an account error)
+asks again, reading the journal afresh. A flight lasts as long as the call that started it waits, unless a batch owns
+its request (from the batch's contents being fixed, or once the flight waits on a batch it found by its row). When that
+call stops waiting (its lease lost, `serve` stopping): a request still held is taken out, never sent, and the flight
+cancelled; a flight a batch owns lives to the batch's outcome and saves its reply (the next call joins it or reads it),
+and given none, ends with no normal call; any other flight (reading the journal, waiting for the ceiling or a provider's
+slot, making a normal call) is cancelled with it, and the call waits for it to end, so the journal writes under way
+commit before its run closes. A charge is thus written while its caller waits, or by a batch's settlement, which tallies
+the runs it reaches. Another caller's leaving changes nothing; the other callers of a flight cancelled with its starter
+ask again, in their own item. A batch is not created if none of its requests' flights still has a caller (below). The
+service's stop cancels the flights still running, and their callers' waits raise. A call without a deadline waits no
+longer than one look would (batches, below). An evaluation's calls take no flight.
 Providers: `anthropic` (prompt caching, cost from a price table), `openrouter`, and `openai` (OpenAI's own API on the
 owner's credit: the Responses API with a strict schema, the system prompt cached, cost from a price table; no role is
 on it by default). Its explicit cache controls need GPT-5.6 or later, and the price table lists the GPT-6 and GPT-6.x
@@ -101,8 +117,8 @@ job decides**: a nightly run started between the schedule's nightly time and its
 service's workers, the CLI's other commands and a nightly started outside that window use a gateway without batching.
 
 - **Collecting.** A batching gateway holds each call it cannot reuse and sends the held calls as one batch once none
-  has joined for 10 seconds, or once they reach 10,000 requests or 200 MB. Identical calls held together share one
-  request. A step queues all its calls at once in batch mode, so a step is one batch, not many. Normal calls stay
+  has joined for 10 seconds, or once they reach 10,000 requests or 200 MB. Identical calls share one request (the
+  flight, above). A step queues all its calls at once in batch mode, so a step is one batch, not many. Normal calls stay
   bounded: the gateway keeps a limit of normal calls in flight per provider (what the steps' own limits did), so a
   step whose calls are not batched, a deadline's leftovers or a burst of fallbacks never go out all at once.
 - **Answers.** Open batches are polled every minute. Every answer of a batch is journalled with its own usage at half
@@ -113,26 +129,31 @@ service's workers, the CLI's other commands and a nightly started outside that w
   request the batch could not answer (errored, expired, cancelled) is sent again as a normal call when it is asked.
   A batch the provider no longer has (deleted, or the key is another workspace's) never answers: its calls are
   settled as unanswered, and those still asked go as normal calls.
-- **Once a batch is recorded, a request is paid twice only in the cases named here.** A batched call's journal row is written before the batch is
-  sent and given the batch id once the provider accepts it; its request key is its id in the batch. A run that asks a
-  key already in an open batch waits on that batch, so a run started again after a crash attaches to its batches
-  instead of resubmitting, and takes a refusal or truncation its batch already gave the item's attempt before rather
-  than asking the same model again. A run's wait follows its deadline: under the nightly's, until it (cancelled at it,
-  then the drain); a nightly started after its deadline has its own start for one, so it cancels at once and drains; a
-  call with no deadline (a worker's, a job's) looks once, the batch's next look or lookup, and is sent as a normal call
-  if that does not end it (at once while the batch is being created), the batch followed on by whoever owns it, or,
-  followed by no one before, settled as at a deadline: cancelled at once, then drained. That one look is the caller's
-  limit, not the batch's: a batch keeps its own deadline, its sender's or the latest of the calls waiting on it with
-  one. A call in the same process looks at a batch its process follows, a live item's included. A batch is one batch
-  from its rows' opening on, whatever it is known by (the reference its provider staged, then its id): one task in the
-  process follows it, from before its rows can be read; a call that finds no task following it reads its name again
-  before following it. A call whose batch was sent with neither its id nor a reference to find it by recorded (the
-  process died in between) is sent again: that one batch may be paid twice. So may a request in three more cases,
-  each sent as a normal call while its batch may still answer it: a call with no deadline whose one look did not end
-  its batch; a cancelled batch's request still unanswered when the drain ends (the deadline, below); and a batch
-  whose creation's outcome was unknown and that was not found in its window (above). Once a provider has answered,
-  what its answer costs is written whatever becomes of the call's item (its lease lost), tried again while the
-  database is briefly away.
+- **Once a batch is recorded, a request is paid twice only in the cases named here.** A batched call's journal row is
+  written before the batch is sent and given the batch id once the provider accepts it; its request key is its id in
+  the batch. A run that asks a key already in an open batch waits on that batch, so a run started again after a crash
+  attaches to its batches instead of resubmitting, and takes a refusal or truncation its batch already gave the item's
+  attempt before rather than asking the same model again. A run's wait follows its deadline: under the nightly's,
+  until it (cancelled at it, then the drain); a nightly started after its deadline has its own start for one, so it
+  cancels at once and drains; a call with no deadline (a worker's, a job's) looks once, the batch's next look or
+  lookup, and is sent as a normal call if that does not end it (at once while the batch is being created, or its
+  request is still held), the batch followed on by whoever follows it, or, followed by no one before, settled as at a
+  deadline: cancelled at once, then drained. Waiting on another call's request, it does the same, and rechecks the
+  saved answers before it pays. That one look is the caller's limit, not the batch's: a batch keeps its own deadline,
+  its sender's, or for one taken over, its taker's. A call in the same process looks at a batch its process follows, a
+  live item's included. A batch is one batch from its rows' opening on, whatever it is known by (the reference its
+  provider staged, then its id): the process keeps one map of the batches it follows, by identity, from before their
+  rows can be read until they end, and nothing of a batch after; a call decides on it after reading the journal, with
+  no wait between. A call that finds a batch no one follows takes it over, reading its rows first: a batch settled as
+  may have been made (below) is not followed again, and its calls go as normal calls. A batch none of whose calls
+  still waits on it as it is about to be created (a request counts while its flight has a caller) is not created (an
+  upload already started finishes), and rows opened for it are settled unbilled. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
+  in between) is sent again: that one batch may be paid twice. So may a request in three more cases, each sent as a
+  normal call while its batch may still answer it: a call with no deadline whose one look did not end its batch; a
+  cancelled batch's request still unanswered when the drain ends (the deadline, below); and a batch whose creation's
+  outcome was unknown and that was not found in its window (above). Once a provider has answered, what its answer
+  costs is written whatever becomes of the call's item (its lease lost), tried again while the database is briefly
+  away.
 - **The deadline.** `[schedule] deadline` (07:30 in the schedule's zone) is the nightly's: the first after the
   schedule's nightly time that the run belongs to, kept by a run started again the same night. At the deadline the
   run sends no more batches (calls held but not yet sent go as normal calls), cancels its open batches and waits for them to end (cancelling takes minutes; requests in flight may still be

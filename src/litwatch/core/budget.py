@@ -59,6 +59,11 @@ class CallOutcome(BaseModel):
     reply: str | None = None
 
 
+# How the rows of a batch whose creation's outcome was unknown, and that was not found, are
+# settled (`llm.batches`): such a batch is never followed again (`store.calls.CallJournal`).
+MAY_HAVE_BEEN_MADE = "provider: the batch may have been made"
+
+
 # A projection from the first hours of a month says little; spend is spread over at least a day.
 MIN_ELAPSED = timedelta(days=1)
 
