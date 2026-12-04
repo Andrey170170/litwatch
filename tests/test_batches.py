@@ -3093,10 +3093,29 @@ async def test_a_starter_cancelled_while_its_request_is_held_cancels_its_flight(
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     assert flight.task.done() and flight.task.cancelled()  # the starter waited for it
-    assert gw.batchers["anthropic"]._held.get(key) is not flight.at  # taken out
+    assert key not in gw.batchers["anthropic"]._held  # taken out
     answer = await asyncio.wait_for(other, 3)
     assert answer.usage.service_tier == "batch" and not answer.usage.reused
     assert anthropic.submitted == [[key]] and anthropic.calls == []
+    await gw.close()
+
+
+async def test_calls_without_a_deadline_on_a_cancelled_held_request_pay_once(conn: Session, db):
+    """A nightly's call is cancelled while its request is held, and two jobs' calls, with no
+    deadline, find its flight before it has ended: neither takes the request, taken out, for one
+    still held; they wait for the flight to end, and one normal call answers both."""
+    gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")))
+    gw.batchers["anthropic"].quiet = 0.3
+    asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    key = gw.request_key(BRIEF, ask(1))
+    await until(lambda: getattr(gw.gate.flights.get(key), "at", None))  # its request held
+    jobs = [Tonight(gw.gate, CallJournal(db, await started(conn, "job")), None) for _ in "ab"]
+    asked.cancel()
+    calls = [asyncio.create_task(job.ask("brief", ask(1))) for job in jobs]
+    await asyncio.gather(asked, return_exceptions=True)
+    answers = await asyncio.wait_for(asyncio.gather(*calls), 3)
+    assert sorted(a.usage.reused for a in answers) == [False, True]
+    assert anthropic.submitted == [] and len(anthropic.calls) == 1
     await gw.close()
 
 

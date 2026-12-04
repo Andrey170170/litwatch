@@ -243,6 +243,7 @@ class Flight:
             return False
         if isinstance(at, Held):
             at.holder.unhold(at)
+            self.move(None)  # no longer held: a waiter waits for it to end, not for a batch
         self.task.cancel()
         return True
 

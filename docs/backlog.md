@@ -46,7 +46,7 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   (`Gateway._complete`, `opened`) leaves that row's reservation (`inference_calls.reserved`) counted, so the job's
   ceiling is overcounted by that one reservation: a conservative error.
 - **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops (the Model gate's
-  close cancels its flight; a caller's own cancellation no longer reaches a flight that has sent) is cancelled inside
+  close cancels its flight, as its starter's cancellation does) is cancelled inside
   `Gateway._complete` (`llm/gateway.py`); `_asked` settles its row only on a `CallError`, so the row `opened` started
   keeps no output, no error and no cost, and the next item asks the same request again. The
   provider may have billed the first. P5's sandbox left 11 such rows (up to about $0.003). Settle such a row, through
