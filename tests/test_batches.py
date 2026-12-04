@@ -3106,10 +3106,10 @@ async def test_calls_without_a_deadline_on_a_cancelled_held_request_pay_once(con
     still held; they wait for the flight to end, and one normal call answers both."""
     gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")))
     gw.batchers["anthropic"].quiet = 0.3
+    jobs = [Tonight(gw.gate, CallJournal(db, await started(conn, "job")), None) for _ in "ab"]
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
     key = gw.request_key(BRIEF, ask(1))
     await until(lambda: getattr(gw.gate.flights.get(key), "at", None))  # its request held
-    jobs = [Tonight(gw.gate, CallJournal(db, await started(conn, "job")), None) for _ in "ab"]
     asked.cancel()
     calls = [asyncio.create_task(job.ask("brief", ask(1))) for job in jobs]
     await asyncio.gather(asked, return_exceptions=True)
