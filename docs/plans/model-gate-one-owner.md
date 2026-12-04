@@ -167,3 +167,12 @@ Beyond it, deferred under "Work with more than one writer": a second process ask
 ## Evidence
 
 Filled in as stages land.
+
+- **S1** (branch `refactor/model-gate-flights`, 2026-12-04). Five review rounds and a fix check, the last converged.
+  Tests red before: R1 (red on main), R2, R6, two items' normal calls paying once, a lost lease's retry joining the
+  flight, a starter's normal call cancelled with it, a held request taken out with its starter, a batch-owned flight
+  making no normal call after its batch gave none, a flight without a deadline whose starter left waiting for its
+  batch's end, calls without a deadline on a cancelled held request paying once. The full suite passes (1479).
+  Batching sandbox nightly with no `--limit` (archive day 2026-11-26, 369 papers): one run, $1.39, the run's tally
+  equal to its calls' sum; 803 batched calls in 3 batches (analyse, judge, field_grade, brief), 483 normal; no error,
+  no open row, no key answered or paid twice; no pool timeout, no slow `journal:` unit, no gate warning.
