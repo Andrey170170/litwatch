@@ -2544,6 +2544,26 @@ async def test_a_normal_calls_charge_is_recorded_though_its_item_is_cancelled_me
     await gw.close()
 
 
+async def test_a_charge_recorded_after_its_run_closed_reaches_the_runs_cost(conn: Session, db):
+    """Two normal calls' rows are open as their run closes (their calls outlived their item):
+    the one's reply, then the other's charged failure, written after, each retally the run, so
+    its cost is its rows'."""
+    run = await started(conn, "job")
+    journal = CallJournal(db, run)
+    start = CallStart(run_id=run, work_id=None, operation="brief", model="m", key="k")
+    replied, failed = await journal.start(start), await journal.start(start)
+    async with db.write("close run", locks=[("retally", run)]) as unit:
+        await runs.finish(unit, run)
+        await calls_store.tally(unit, run)
+    await journal.record(replied, Usage(model="m", via="anthropic", cost=0.002))
+    await journal.reject(
+        failed, "provider: lost", usage=Usage(model="m", via="anthropic", cost=0.001)
+    )
+    found = await in_read(conn, runs.get, run)
+    assert found is not None and float(found["cost"]) == 0.003
+    assert found["counts"]["calls"]["brief"] == {"calls": 2, "cost": 0.003}
+
+
 async def test_a_call_that_read_a_batchs_staged_name_follows_it_by_the_id_it_has_since(
     conn: Session, db, monkeypatch
 ):

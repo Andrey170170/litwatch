@@ -21,7 +21,7 @@ from litwatch.gates.database import WriteUnit
 from litwatch.jobs import context as job_context
 from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run, run_record
-from litwatch.llm import ModelGate, ProviderError, Usage
+from litwatch.llm import Gateway, ModelGate, ProviderError, Usage
 from litwatch.store import classifications as classifications_store
 from litwatch.store import failures, runs
 from litwatch.store import papers as papers_store
@@ -331,22 +331,20 @@ async def test_a_retry_that_did_not_count_still_comes_after_new_papers(conn: Ses
     ]
 
 
-async def test_a_failing_record_stops_every_call_before_the_run_closes(
+async def test_a_failing_record_closes_the_run_while_a_sent_call_runs_on_to_its_charge(
     conn: Session, db, models, monkeypatch
 ):
-    """B's call never returns; recording A fails. The run must not end with B still asking."""
-    stalled, cancelled = asyncio.Event(), []
+    """B's call is sent and does not return yet; recording A fails. The run closes with the
+    job's error, and B's flight, which has paid, runs on: once B's answer comes, its charge is
+    on its row and in the run's total."""
+    stalled, answer = asyncio.Event(), asyncio.Event()
 
     class Stalling(ScriptedProvider):
         async def complete(self, role, request):
-            if B.title not in request.user:
-                return await super().complete(role, request)
-            stalled.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancelled.append(B.id)
-                raise
+            if B.title in request.user:
+                stalled.set()
+                await answer.wait()
+            return await super().complete(role, request)
 
     providers = {n: Stalling(n, models.respond) for n in ("anthropic", "openrouter")}
     gate = ModelGate(CONFIG.models, dict(providers), retry_delays=(0.0,))
@@ -358,9 +356,59 @@ async def test_a_failing_record_stops_every_call_before_the_run_closes(
     monkeypatch.setattr(classification, "record", boom)
     with pytest.raises(RuntimeError):
         await nightly.run(db, CONFIG, fetch=False, models=gate)
-    assert cancelled == [B.id]
     (run,) = await rows(conn, "SELECT error, finished_at FROM runs")
     assert run["finished_at"] and "the database went away" in run["error"]
+    assert gate.flights  # B's, still running
+    answer.set()
+    while gate.flights:
+        await asyncio.sleep(0.01)
+    (b,) = await rows(
+        conn,
+        "SELECT (usage->>'cost')::float AS cost FROM inference_calls WHERE paper_id = %s",
+        B.id,
+    )
+    (run,) = await rows(conn, "SELECT cost::float AS cost FROM runs")
+    (spent,) = await rows(
+        conn, "SELECT sum((usage->>'cost')::numeric)::float AS cost FROM inference_calls"
+    )
+    assert b["cost"] and run["cost"] == spent["cost"]
+    await gate.close()
+
+
+async def test_a_failing_record_stops_a_call_not_yet_sent_before_the_run_closes(
+    conn: Session, db, models, monkeypatch
+):
+    """B's call is still reading the saved answers when recording A fails: its flight has not
+    paid, and is cancelled with its caller, so B is never sent."""
+    reading, cancelled = asyncio.Event(), []
+    reused = Gateway._reused
+
+    async def stuck(self, role, request):
+        if B.title not in request.user:
+            return await reused(self, role, request)
+        reading.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(B.id)
+            raise
+
+    monkeypatch.setattr(Gateway, "_reused", stuck)
+    providers = {n: ScriptedProvider(n, models.respond) for n in ("anthropic", "openrouter")}
+    gate = ModelGate(CONFIG.models, dict(providers), retry_delays=(0.0,))
+
+    async def boom(unit: WriteUnit, found):
+        await reading.wait()
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(classification, "record", boom)
+    with pytest.raises(RuntimeError):
+        await nightly.run(db, CONFIG, fetch=False, models=gate)
+    assert cancelled == [B.id] and not gate.flights
+    assert not await rows(conn, "SELECT 1 FROM inference_calls WHERE paper_id = %s", B.id)
+    (run,) = await rows(conn, "SELECT error, finished_at FROM runs")
+    assert run["finished_at"] and "the database went away" in run["error"]
+    await gate.close()
 
 
 @pytest.mark.parametrize(

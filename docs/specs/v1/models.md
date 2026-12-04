@@ -64,7 +64,8 @@ flight's row, as a reused one, and on anything else (a refusal, a truncation, an
 asks again, reading the journal afresh. A flight outlives its callers once it has paid: when the last stops waiting
 (its lease lost, `serve` stopping), a flight still reading or with its request still held is cancelled, the request
 never sent, but one whose normal call has gone out, or whose request is in a batch past the check before its creation
-(below) or in a batch it found, runs on to saving its answer, which the next call joins or reads. With no caller left
+(below) or in a batch it found, runs on to saving its answer, which the next call joins or reads; its charge is on
+its item's run and row, and a run already closed is retallied with it. With no caller left
 it never starts paying, and the service's stop cancels the flights still running. A call without a deadline waits
 no longer than one look would (batches, below). An evaluation's calls take no flight.
 Providers: `anthropic` (prompt caching, cost from a price table), `openrouter`, and `openai` (OpenAI's own API on the

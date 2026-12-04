@@ -15,7 +15,8 @@ without it. So does a unit, a session lock or a model call that knows nothing of
 (`attributed_call`: no `gates.context.attributed` around it).
 
 A write unit names its locks when it opens and the gate takes them in one order: the taxonomy,
-then papers by id, then the other locks as `REGISTRY` lists them. The session locks held across
+then papers by id, then the other locks as `REGISTRY` lists them, each exclusively or, named as
+`shared`, shared. The session locks held across
 network calls (`HELD_ACROSS_CALLS`) are not units: `db.held` keeps each on a connection of its
 own, outside the pool; so does `db.startup` the migration lock, and `db.listen` the Work gate's
 LISTEN.
@@ -156,7 +157,8 @@ REGISTRY: tuple[Lock, ...] = (
     # Publishing a nightly fire and admitting a job's chunk, so a due nightly and a chunk are
     # one decision (`jobs.scheduler.unpublished`).
     Lock("fire", 7213919, "unit"),
-    # One retally of a run's totals at a time, by run id.
+    # One retally of a run's totals at a time, by run id; held shared by a write of a call's charge
+    # (`store.calls.CallJournal`), so a run's close does not tally while one is under way.
     Lock("retally", 7213912, "unit", "int"),
     # One job that changes pipeline state at a time.
     Lock("run", 7213911, "session"),
@@ -190,8 +192,21 @@ def _params(lock: Lock, arg: str | int | None) -> tuple[Any, ...]:
     return (lock.key, arg)
 
 
-def _named(locks: Iterable[Named]) -> list[tuple[Lock, str | int | None]]:
-    """A write unit's other locks, each once, in the registry's order and then by argument."""
+def _named(
+    locks: Iterable[Named], shared: Iterable[Named] = ()
+) -> list[tuple[Lock, str | int | None, bool]]:
+    """A write unit's other locks, each once, in the registry's order and then by argument, and
+    whether each is taken shared: one named both ways is taken exclusively."""
+    exclusive = _found(locks)
+    ordered = sorted(
+        [(name, arg, False) for name, arg in exclusive]
+        + [(name, arg, True) for name, arg in _found(shared) - exclusive],
+        key=lambda item: (_ORDER[item[0]], item[1]),
+    )
+    return [(LOCKS[name], arg, sharing) for name, arg, sharing in ordered]
+
+
+def _found(locks: Iterable[Named]) -> set[tuple[str, str | int | None]]:
     found: set[tuple[str, str | int | None]] = set()
     for named in locks:
         name, arg = (named, None) if isinstance(named, str) else named
@@ -203,8 +218,7 @@ def _named(locks: Iterable[Named]) -> list[tuple[Lock, str | int | None]]:
         _params(lock, arg)
         found.add((name, arg))
     # Each is there once, and one lock's arguments are of one type, so they compare.
-    ordered = sorted(found, key=lambda item: (_ORDER[item[0]], item[1]))
-    return [(LOCKS[name], arg) for name, arg in ordered]
+    return found
 
 
 # -- the nesting check -----------------------------------------------------------------------------
@@ -356,18 +370,23 @@ class WriteUnit(ReadUnit):
             self._papers.update(new)
 
     async def _take(
-        self, papers: Iterable[str], locks: Sequence[tuple[Lock, str | int | None]]
+        self, papers: Iterable[str], locks: Sequence[tuple[Lock, str | int | None, bool]]
     ) -> None:
-        """Take the unit's locks, in the gate's order."""
+        """Take the unit's locks, in the gate's order; `locks` names only the exclusive ones."""
         if self.taxonomy is not None:
             shared = self.taxonomy == "shared"
             function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
             lock = LOCKS["taxonomy"]
             await self.execute(_statement(function, lock), _params(lock, None))
         await self._lock_papers(papers)
-        for lock, arg in locks:
-            await self.execute(_statement("pg_advisory_xact_lock", lock), _params(lock, arg))
-        self.locks = tuple(lock.name if arg is None else (lock.name, arg) for lock, arg in locks)
+        for lock, arg, shared in locks:
+            function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+            await self.execute(_statement(function, lock), _params(lock, arg))
+        self.locks = tuple(
+            lock.name if arg is None else (lock.name, arg)
+            for lock, arg, shared in locks
+            if not shared
+        )
 
 
 async def _fence(unit: WriteUnit, work: Work) -> None:
@@ -501,6 +520,7 @@ class DatabaseGate:
         taxonomy: TaxonomyLock | None = None,
         papers: Iterable[str] = (),
         locks: Iterable[Named] = (),
+        shared: Iterable[Named] = (),
         bounded: bool = False,
     ) -> AsyncIterator[WriteUnit]:
         """A write unit: a transaction that takes the locks named here as it opens, in the
@@ -510,8 +530,8 @@ class DatabaseGate:
         `papers` are locked under the taxonomy lock, so naming any needs `taxonomy` too:
         `"shared"` for a write that settles them, `"exclusive"` for a taxonomy edit, which may
         lock more as it finds them (`WriteUnit.lock_papers`). `locks` are the others, by name,
-        or name and argument (`("rerun", topic)`). `bounded`: it waits its turn among the bounded
-        units first (the module's docstring)."""
+        or name and argument (`("rerun", topic)`), and `shared` those taken shared. `bounded`: it
+        waits its turn among the bounded units first (the module's docstring)."""
         if taxonomy not in (None, "shared", "exclusive"):
             raise ValueError(f"the taxonomy lock is shared or exclusive, not {taxonomy!r}")
         if isinstance(papers, str):
@@ -519,7 +539,7 @@ class DatabaseGate:
         paper_ids = set(papers)
         if paper_ids and taxonomy is None:
             raise ValueError(f"unit {name!r} names papers without the taxonomy lock")
-        others = _named(locks)
+        others = _named(locks, shared)
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
         work = current_work()
