@@ -174,3 +174,13 @@ Filled in as stages land.
   Batching sandbox nightly with no `--limit` (archive day 2026-11-26, 369 papers): one run, $1.39, the run's tally
   equal to its calls' sum; 803 batched calls in 3 batches (analyse, judge, field_grade, brief), 483 normal; no error,
   no open row, no key answered or paid twice; no pool timeout, no slow `journal:` unit, no gate warning.
+- **S2** (branch `refactor/model-gate-lookup`, 2026-12-04). One review round and a fix check, converged. Tests red on
+  main: an item's truncation hidden by a crashed process's newer row; an older batch, followed or adoptable, behind a
+  live claim's newer one; one journal read per flight (main: two cache reads and a batch lookup); no extra read per
+  refusal. Its `EXPLAIN (ANALYZE)` on a production copy (106k calls, 0056 applied, the newest batch reopened in a
+  rolled-back transaction, jit off), three of the open batch's keys and a missing one in one lookup: 0.37–0.56 ms,
+  through `inference_calls_cache_idx`, `inference_calls_unanswered_idx` and an index-only scan on
+  `inference_calls_batch_first_idx`, no walk of the primary key (S1's `in_batch`: 52–80 ms a key). The full suite
+  passes (1485). Batching sandbox nightly with no `--limit` (2026-11-26, 369 papers): one run, $1.58, its tally equal
+  to its calls' sum; 812 batched calls in 3 batches, 488 normal; no error, no open row, no key answered or paid twice;
+  no pool timeout, no slow `journal:` unit, no gate warning.
