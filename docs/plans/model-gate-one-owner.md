@@ -37,15 +37,16 @@ decides (cache, batch, normal call), sends, validates and saves, and it ends onc
 its journal writes have committed. Its callers only wait on it. In this process only one task per key ever reads,
 decides and acts, so nothing registered meanwhile can be missed and there is nothing to recheck against.
 
-**A flight outlives its callers once it has paid.** When its last caller stops waiting (its lease lost, `serve`
-stopping), a flight that has not paid is cancelled: still reading, or its request still held (taken out, never sent).
-One that has paid runs on to saving its answer: its normal call sent, or its request in a batch being created or
-created; a later call joins it or finds the answer saved. A flight with no caller left never starts paying (it looks
-before each send), and the pre-create check counts a request as waited on only while its flight has a caller. Nothing
-hands a request from one caller to another. A call that finishes after its item lost its lease is charged on that
-item's run and row, as a batch's calls already are. Closing the gate cancels its flights. This is sound because
-A2 is built for one `serve` (`plans/a2-work-gate.md`, D4): only `serve` builds a Model gate, and CLI commands submit
-to it. Restarts still go through the journal: recovery adopts every open batch before the Work gate starts.
+**A flight outlives its callers once it has paid.** A flight with no caller starts nothing new: no reservation
+against the ceiling, no row, no send, no retry, no request handed to a batch, no normal call after a batch answered
+none; it checks before each. What it already started runs to its end and is saved: a normal call's attempt sent, or
+its request in a batch (from the moment the batch's contents are fixed) or in a batch found by its row; a later call
+joins it or finds the answer saved. When the last caller leaves while the request is still held, it takes the
+request out at once (never sent) and the flight is cancelled; the pre-create check counts a request as waited on only
+while its flight has a caller. Nothing hands a request from one caller to another. A charge the flight writes after
+its starter stopped waiting is on that starter's run and row, and its run is retallied in the same unit, under the
+`retally` lock as `settle_batch` takes it, whether the run is closed, open or left by a fenced close; the starter's
+cancellation first waits for a write already under way. Closing the gate cancels its flights.
 
 **The journal is the only record of answers.** A flight shares only a validated answer, as a cache hit would, sooner.
 The caller that started the flight gets its outcome as the flight had it (an answer at its cost, or its error, raised
@@ -76,7 +77,8 @@ _ask(role, request):                         # one model; ask() reads each model
     if answer: return it, at no cost, on the flight's row (reused, as a cache hit)
     # not shared (refused, truncated, invalid, account, cancelled): loop, maybe starting the next
 
-a caller that stops waiting: the last of a flight's callers cancels it, unless it has paid
+a caller that stops waiting: the last of a flight's callers takes a held request out and cancels it;
+  a flight with no caller starts nothing new, and finishes what it started
 
 the owner's path, batched:
   found = await journal.in_batch(key, item)
@@ -141,7 +143,7 @@ Beyond it, deferred under "Work with more than one writer": a second process ask
 
 - A flight must end on every path (return, raise, cancellation), or its key waits for good: its task ends it in a
   `finally`.
-- A flight with no caller must not pay: it is cancelled before it pays, and looks before each send.
+- A flight with no caller must not pay: it looks before each reservation, row, send, retry or hand-over.
 - A waiter must never take an answer the journal would not give it: a flight shares a validated answer only.
 - A waiter with no deadline must not wait out a nightly's batch.
 - The hot path (#194, #195): flights add no database work; stage 2's query reads by indexes, under the bookkeeping
