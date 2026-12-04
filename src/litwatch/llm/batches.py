@@ -23,7 +23,9 @@ Every batch followed in the process is in one map by its identity (`Batch`, the 
 `batches`), shared by every batcher, from its rows' opening (or its adoption) to its end, with
 its requests' futures by key; nothing of it is kept after. A batch found on its rows and not
 followed is adopted (`Batcher.adopt`), which reads its rows first: one settled as may have been
-made is not followed again, as its reply would go on no row.
+made is not followed again, as its reply would go on no row. Every request handed to a batcher
+is in a second shared map by its key (the Model gate's `pending`) until its future is resolved,
+once its outcome is in the journal, or it was taken out unsent, or the gate closed.
 
 A batch is known by its id, or before it has one by the reference its provider staged
 (`STAGED`), on its rows: a submission whose outcome is unknown (a timeout, a lost connection, a
@@ -237,7 +239,7 @@ async def joined(batch: Batch, key: str, call_id: int, *, once: bool) -> Answere
     if (future := batch.waiting.get(key)) is None:
         future = batch.waiting[key] = asyncio.get_running_loop().create_future()
     batch.rows[key] = call_id
-    answer = _wanted(batch.held.get(key), asyncio.shield(future))
+    answer = wanted(batch.held.get(key), asyncio.shield(future))
     return await (_once(batch, answer) if once else answer)
 
 
@@ -251,7 +253,7 @@ async def looked[T](at: Held | Batch, answer: Awaitable[T]) -> T | None:
     return await _once(batch, answer)
 
 
-async def _wanted(
+async def wanted(
     held: Held | None, answer: Awaitable[Answered], gone: Callable[[Held], None] | None = None
 ) -> Answered:
     """`answer`, awaited by a call that waits on `held`'s request while it is made: the last to
@@ -305,6 +307,7 @@ class Batcher:
         deadline: datetime,
         *,
         batches: dict[int, Batch] | None = None,
+        pending: dict[str, Held] | None = None,
         quiet: float = QUIET_SECONDS,
         poll: float = POLL_SECONDS,
         max_requests: int = MAX_REQUESTS,
@@ -319,6 +322,7 @@ class Batcher:
     ) -> None:
         self.provider, self.journal, self.deadline = provider, journal, deadline
         self.batches = {} if batches is None else batches
+        self.pending = {} if pending is None else pending
         self.quiet, self.poll, self.drain, self.now = quiet, poll, drain, now
         self.max_requests, self.max_bytes, self.operation = max_requests, max_bytes, operation
         self.find_seconds, self.find_delays, self.debug = find_seconds, find_delays, debug
@@ -347,29 +351,31 @@ class Batcher:
         where: Callable[[Held | Batch], None] | None = None,
     ) -> Answered:
         """The reply from a batch, its account error, or None: send it as a normal call. Its
-        journal row opens as `start` says as its batch is sent. A request held, or in a batch
-        this batcher sent, is joined (its call was cancelled, and asked again). `where` is told
-        where the request waits, before any wait. A request every call stopped waiting on while
-        it was held is not sent."""
+        journal row opens as `start` says as its batch is sent. The request is in `pending`
+        from now until its future is resolved, which is once its outcome is in the journal (its
+        batch settled, or not made), or it was taken out unsent, or the gate closed: the next
+        call that asks it, its own cancelled, waits on it there. `where` is told where the
+        request waits, before any wait. A request every call stopped waiting on while it was
+        held is not sent."""
         if not self.open():
             return None
-        if (held := self._held.get(key)) is None:
-            sent = next((b for b in self._tasks.values() if key in b.waiting), None)
-            if sent is not None:
-                if where is not None:
-                    where(sent)
-                return await _wanted(sent.held.get(key), asyncio.shield(sent.waiting[key]))
-            future = asyncio.get_running_loop().create_future()
-            held = self._held[key] = Held(key, role, request, start, _size(request), future)
-            self._joined = time.monotonic()
-            if self._flusher is None or self._flusher.done():
-                self._flusher = asyncio.create_task(
-                    self._flush_when_quiet(), context=contextvars.Context()
-                )
-                self._flusher.add_done_callback(self._collecting_ended)
+        future = asyncio.get_running_loop().create_future()
+        held = self._held[key] = Held(key, role, request, start, _size(request), future)
+        self.pending[key] = held
+        future.add_done_callback(lambda _: self._resolved(held))
+        self._joined = time.monotonic()
+        if self._flusher is None or self._flusher.done():
+            self._flusher = asyncio.create_task(
+                self._flush_when_quiet(), context=contextvars.Context()
+            )
+            self._flusher.add_done_callback(self._collecting_ended)
         if where is not None:
             where(held)
-        return await _wanted(held, asyncio.shield(held.future), self._unheld)
+        return await wanted(held, asyncio.shield(future), self._unheld)
+
+    def _resolved(self, held: Held) -> None:
+        if self.pending.get(held.key) is held:
+            del self.pending[held.key]
 
     def _unheld(self, held: Held) -> None:
         """No call waits on `held` any more: still held, it is taken out, never sent."""
@@ -401,7 +407,6 @@ class Batcher:
                 self._answer(batch, {})
                 return
             batch.name = rows[0]["batch_id"]
-            batch.rows = {r["key"]: r["id"] for r in rows} | batch.rows
         if batch.name is not None and batch.name.startswith(STAGED):
             batch.find_until = time.monotonic() + self.find_seconds
         await self._follow(batch)

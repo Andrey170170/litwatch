@@ -137,8 +137,10 @@ service's workers, the CLI's other commands and a nightly started outside that w
   no wait between. A call that finds a batch no one follows takes it over, reading its rows first: a batch settled as
   may have been made (below) is not followed again, and its calls go as normal calls. A batch none of whose calls
   still waits on it as it is about to be created is not created (an upload already started finishes), and rows opened
-  for it are settled unbilled; a call cancelled once its batch is created leaves its request's answer for the call
-  asked next. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
+  for it are settled unbilled; a call cancelled once its request is handed to a batch leaves its request's answer for
+  the call asked next: the process keeps every request handed to a batch, by its key, until its outcome is in the
+  journal, and the next call that asks it waits on it there, as its deadline says, before it reads the journal. It
+  takes a reply as a reused one, and a refusal or truncation only when it was asked for its own item. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
   in between) is sent again: that one batch may be paid twice. So may a request in three more cases, each sent as a
   normal call while its batch may still answer it: a call with no deadline whose one look did not end its batch; a
   cancelled batch's request still unanswered when the drain ends (the deadline, below); and a batch whose creation's

@@ -12,11 +12,14 @@ Worker sets for its item (`llm.context`), not from the call site.
 One call at a time asks each request in the process: a call takes the request's flight
 (`Flight`, the gate's `flights`) before it reads the journal, or waits on the call that has it,
 which reads, decides, sends, validates and saves alone and shares only a validated answer, as
-reuse would give it. A call whose request a batch not yet settled holds waits on that batch, a
-dead run's included, as its deadline says, unless a live claim other than its item's sent it and
-this gate does not follow it (`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch
-followed is in the gate's one map by its identity (`llm.batches.Batch`), with its own deadline;
-each caller keeps its own wait. `recover`, once as the process starts, takes over the batches no
+reuse would give it. A request handed to a batcher stays in the gate's `pending` until its
+outcome is in the journal: the next flight's owner, its own call cancelled, waits on it there
+rather than in a journal it is not in yet (`Gateway._pending`). A call whose request a batch not
+yet settled holds waits on that batch, a dead run's included, as its deadline says, unless a
+live claim other than its item's sent it and this gate does not follow it
+(`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch followed is in the gate's
+one map by its identity (`llm.batches.Batch`), with its own deadline; each caller keeps its own
+wait. `recover`, once as the process starts, takes over the batches no
 live claim will read, so each is accounted for on its calls' own rows, their run and item kept;
 one a live claim sent is taken over once that claim's lease lapses unrenewed (a process killed
 with its lease still live)."""
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import hashlib
 import json
 import logging
@@ -55,6 +59,7 @@ from litwatch.llm.batches import (
     joined,
     journalled,
     looked,
+    wanted,
 )
 from litwatch.llm.decisions import Decision, chat_request, decision_of
 from litwatch.llm.types import (
@@ -191,6 +196,11 @@ class Flight:
         self.moved.set_result(None)
 
 
+class _NotSharedError(Exception):
+    """The request handed to a batcher before gave a refusal or truncation another item's
+    call was sent for: the flight ends unshared, and its next owner reads the journal."""
+
+
 class DecisionProvider(Provider, Protocol):
     """A provider with a Decisions endpoint. It answers in the JSON a chat model would give for
     the same request (`decisions.chat_request`)."""
@@ -228,6 +238,8 @@ class ModelGate:
         self.limits = {name: asyncio.Semaphore(normal_calls) for name in providers}
         self.flights: dict[str, Flight] = {}  # by request key
         self.batches: dict[int, Batch] = {}  # every batch followed, by identity, all batchers'
+        # Every request handed to a batcher, by key, until its outcome is in the journal.
+        self.pending: dict[str, Held] = {}
         self._batchers: dict[tuple[str, datetime], Batcher] = {}
         self._recovering: asyncio.Task[None] | None = None
 
@@ -269,6 +281,7 @@ class ModelGate:
                 self.journal,
                 deadline,
                 batches=self.batches,
+                pending=self.pending,
                 debug=self.debug,
                 **self.batch_options,
             )
@@ -638,29 +651,78 @@ class Gateway:
         it (`_waited`): given its validated answer, it takes it as a reused one; not, it asks
         again, maybe as the next flight's, reading the journal afresh. The flight ends once its
         answer is saved or rejected, on every path."""
+        if role.provider not in self.providers:  # it can have answered nothing; others may have
+            for model in reuse:
+                if answer := await self._reused(model, request):
+                    return answer
         key = self.request_key(role, request)
         journal = self.journal
         if journal is None or not (journal.observes and journal.reuses):
             return await self._asked(role_name, role, key, request, paper_id, send, reuse)
         flights = self.gate.flights
-        while (flight := flights.get(key)) is not None:
-            waited = await self._waited(flight)
-            if waited == "alone":
-                if answer := await self._reused(role, request):
-                    return answer
-                return await self._asked(
-                    role_name, role, key, request, paper_id, send, [], batched=False
+        while True:
+            while (flight := flights.get(key)) is not None:
+                waited = await self._waited(flight)
+                if waited == "alone":
+                    for model in reuse or [role]:
+                        if answer := await self._reused(model, request):
+                            return answer
+                    return await self._asked(
+                        role_name, role, key, request, paper_id, send, [], batched=False
+                    )
+                if waited is not None:
+                    return _shared(waited)
+            flight = flights[key] = Flight()  # no wait since the read above: no other took it
+            # Captured before any read: a request leaves `pending` (its future resolved, its
+            # done callback to come) only once its outcome is in the journal, so one not yet
+            # findable there is found here.
+            if (pending := self.gate.pending.get(key)) is not None and pending.future.done():
+                pending = None
+            answer: Answer[T] | None = None
+            try:
+                answer = await self._asked(
+                    role_name, role, key, request, paper_id, send, reuse, flight, pending=pending
                 )
-            if waited is not None:
-                return _shared(waited)
-        flight = flights[key] = Flight()  # no wait since the read above: no other took it
-        answer: Answer[T] | None = None
+                return answer
+            except _NotSharedError:
+                continue  # its read of the journal applies the journal's rule
+            finally:
+                del flights[key]
+                flight.end(answer if answer is not None and answer.model == role.label else None)
+
+    async def _pending(
+        self, pending: Held, role: RoleConfig, flight: Flight | None
+    ) -> tuple[Answered, bool]:
+        """What the request handed to a batcher before this flight (its call cancelled, say)
+        gives, and whether this call used its one look on it. A call with a deadline waits on
+        it, counted as wanting it (the pre-create check): a reply is taken as a reused one, at
+        no cost and on its row; a refusal or truncation only when it was sent for this call's
+        item, else it is not shared (`_NotSharedError`); an account error as a batch's is; None,
+        or its batch's failure: the call reads the journal, which has the outcome by then. A call
+        without a deadline gets the next look of a batch the request is in (no look can end one
+        held or being made, so then it reads the journal at once)."""
+        deadline = context.current().deadline
+        lookable = pending.batch is not None and pending.batch.lookable()
+        if deadline is None and not lookable:
+            return None, False
+        if flight is not None:
+            flight.move(pending)
+        answer = wanted(pending, asyncio.shield(pending.future))
         try:
-            answer = await self._asked(role_name, role, key, request, paper_id, send, reuse, flight)
-            return answer
-        finally:
-            del flights[key]
-            flight.end(answer if answer is not None and answer.model == role.label else None)
+            reply = await (answer if deadline is not None else looked(pending, answer))
+        except Exception:  # its batch's task failed
+            reply = None
+        if isinstance(reply, Reply):
+            work = current_work()
+            mine = work is not None and work.item.id == pending.start.work_id
+            if reply.stop in (Stop.REFUSED, Stop.TRUNCATED) and not mine:
+                raise _NotSharedError
+            cost = reply.usage.cost
+            usage = reply.usage.model_copy(
+                update={"cost": 0.0, "reused": True, "original_cost": cost}
+            )
+            reply = _of_role(dataclasses.replace(reply, usage=usage), role)
+        return reply, deadline is None
 
     async def _waited(self, flight: Flight) -> Answer[Any] | Literal["alone"] | None:
         """What a call that finds `flight` is given: its validated answer, or None (not shared).
@@ -691,17 +753,27 @@ class Gateway:
         flight: Flight | None = None,
         *,
         batched: bool = True,
+        pending: Held | None = None,
     ) -> Answer[T]:
-        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits): a
-        saved answer of `reuse`; else the request in a batch (`batched`: one it finds, or this
+        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits): the
+        answer of the request handed to a batcher before (`pending`, `_pending`); else a saved
+        answer of `reuse`; else the request in a batch (`batched`: one it finds, or this
         deadline's), or as a normal call."""
-        for model in reuse:
-            if answer := await self._reused(model, request):
-                return answer
         journal = self.journal
         # A batch's reply comes on its row, settled by its batcher but for the output.
         call_id, reply, attached = None, None, False
-        if batched:
+        if pending is not None:
+            reply, looked_once = await self._pending(pending, role, flight)
+            batched = batched and not looked_once
+            if isinstance(reply, Reply):
+                call_id = reply.usage.source_call_id
+            if flight is not None and flight.at is not None:
+                flight.move(None)
+        if reply is None:
+            for model in reuse:
+                if answer := await self._reused(model, request):
+                    return answer
+        if reply is None and batched:
             call_id, reply, attached = await self._batched(
                 role_name, role, key, request, paper_id, send, flight
             )

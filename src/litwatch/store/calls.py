@@ -246,17 +246,16 @@ class CallJournal:
         )
 
     async def batch_rows(self, batch: int) -> list[dict[str, Any]]:
-        """The rows of the batch of identity `batch`: each one's `id` and request `key`, with the
-        name the batch goes by now (`batch_id`: its staged reference, or its id) and whether it
-        was settled as may have been made (`given_up`: looked for and not found, or its
-        creation's outcome unknown and no way to find it), which all its rows have alike. Read
-        once, as the batch is adopted (`llm.batches.Batcher.adopt`)."""
+        """The rows of the batch of identity `batch`: each with the name the batch goes by now
+        (`batch_id`: its staged reference, or its id) and whether it was settled as may have
+        been made (`given_up`: looked for and not found, or its creation's outcome unknown and
+        no way to find it), which all its rows have alike. Read once, as the batch is adopted
+        (`llm.batches.Batcher.adopt`)."""
         return await self._all(
             "batch rows",
-            "SELECT c.id, c.request_key AS key, c.batch_id, "
-            "coalesce(c.error LIKE %(gone)s, false) AS given_up FROM inference_calls c "
-            "WHERE c.batch_id = (SELECT f.batch_id FROM inference_calls f WHERE f.id = %(batch)s) "
-            "ORDER BY c.id",
+            "SELECT c.batch_id, coalesce(c.error LIKE %(gone)s, false) AS given_up "
+            "FROM inference_calls c "
+            "WHERE c.batch_id = (SELECT f.batch_id FROM inference_calls f WHERE f.id = %(batch)s)",
             {"gone": f"{MAY_HAVE_BEEN_MADE}%", "batch": batch},
         )
 
