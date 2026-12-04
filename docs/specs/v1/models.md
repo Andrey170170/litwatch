@@ -55,13 +55,18 @@ starts from the model that gave it, so an unchanged question costs nothing after
 Carried from the first v1: `Gateway.ask(role, request, *, paper_id)` resolves the role to its list of models (above),
 each a provider, model and effort; for each it applies retries and the timeout, journals the call with its cost, and
 reuses an identical earlier call (identical includes the resolved provider, model, effort and routing, so `judge` and
-`check` never share a reply). One call at a time asks a request in the process: the call that takes the request's
-flight reads the journal, decides (a saved answer, a batch, a normal call), sends, validates and saves alone, and an
-identical call meanwhile waits on it, normal calls included, so two items asking one question at once pay once. A
-waiter is given only a validated answer, at no cost and on the first call's row, as a reused one; anything else (a
-refusal, a truncation, an invalid reply, an account error, the first call cancelled) is not shared, and the waiter
-asks again, reading the journal afresh. A call without a deadline waits no longer than one look would (batches,
-below). An evaluation's calls take no flight.
+`check` never share a reply). One task at a time asks a request in the process, the request's flight: the first call
+starts it, in its own item, run, deadline and ceiling, and it reads the journal, decides (a saved answer, a batch, a
+normal call), sends, validates and saves alone, while every call for the request, the first included, waits on it,
+normal calls included, so two items asking one question at once pay once. The first call gets the flight's outcome
+as it is (its answer at its cost, or its error); every other is given only a validated answer, at no cost and on the
+flight's row, as a reused one, and on anything else (a refusal, a truncation, an invalid reply, an account error)
+asks again, reading the journal afresh. A flight outlives its callers once it has paid: when the last stops waiting
+(its lease lost, `serve` stopping), a flight still reading or with its request still held is cancelled, the request
+never sent, but one whose normal call has gone out, or whose request is in a batch past the check before its creation
+(below) or in a batch it found, runs on to saving its answer, which the next call joins or reads. With no caller left
+it never starts paying, and the service's stop cancels the flights still running. A call without a deadline waits
+no longer than one look would (batches, below). An evaluation's calls take no flight.
 Providers: `anthropic` (prompt caching, cost from a price table), `openrouter`, and `openai` (OpenAI's own API on the
 owner's credit: the Responses API with a strict schema, the system prompt cached, cost from a price table; no role is
 on it by default). Its explicit cache controls need GPT-5.6 or later, and the price table lists the GPT-6 and GPT-6.x
@@ -136,11 +141,8 @@ service's workers, the CLI's other commands and a nightly started outside that w
   rows can be read until they end, and nothing of a batch after; a call decides on it after reading the journal, with
   no wait between. A call that finds a batch no one follows takes it over, reading its rows first: a batch settled as
   may have been made (below) is not followed again, and its calls go as normal calls. A batch none of whose calls
-  still waits on it as it is about to be created is not created (an upload already started finishes), and rows opened
-  for it are settled unbilled; a call cancelled once its request is handed to a batch leaves its request's answer for
-  the call asked next: the process keeps every request handed to a batch, by its key, until its outcome is in the
-  journal, and the next call that asks it waits on it there, as its deadline says, before it reads the journal. It
-  takes a reply as a reused one, and a refusal or truncation only when it was asked for its own item. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
+  still waits on it as it is about to be created (a request counts while its flight has a caller) is not created (an
+  upload already started finishes), and rows opened for it are settled unbilled. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
   in between) is sent again: that one batch may be paid twice. So may a request in three more cases, each sent as a
   normal call while its batch may still answer it: a call with no deadline whose one look did not end its batch; a
   cancelled batch's request still unanswered when the drain ends (the deadline, below); and a batch whose creation's

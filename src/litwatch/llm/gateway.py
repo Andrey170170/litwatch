@@ -9,31 +9,31 @@ calls on the run and on the work item each serves (`gates.context.current_work`)
 call reserves against and the deadline its batch must be answered by come from the context the
 Worker sets for its item (`llm.context`), not from the call site.
 
-One call at a time asks each request in the process: a call takes the request's flight
-(`Flight`, the gate's `flights`) before it reads the journal, or waits on the call that has it,
-which reads, decides, sends, validates and saves alone and shares only a validated answer, as
-reuse would give it. A request handed to a batcher stays in the gate's `pending` until its
-outcome is in the journal: the next flight's owner, its own call cancelled, waits on it there
-rather than in a journal it is not in yet (`Gateway._pending`). A call whose request a batch not
-yet settled holds waits on that batch, a dead run's included, as its deadline says, unless a
-live claim other than its item's sent it and this gate does not follow it
-(`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch followed is in the gate's
-one map by its identity (`llm.batches.Batch`), with its own deadline; each caller keeps its own
-wait. `recover`, once as the process starts, takes over the batches no
-live claim will read, so each is accounted for on its calls' own rows, their run and item kept;
-one a live claim sent is taken over once that claim's lease lapses unrenewed (a process killed
-with its lease still live)."""
+One task at a time asks each request in the process, its flight (`Flight`, the gate's `flights`),
+started by the first call for it before any read, in a copy of that call's context: it reads,
+decides, sends, validates and saves alone, and every call for the request waits on it. Its starter
+gets its outcome as it is; any other call only a validated answer, as reuse would give it. A flight
+outlives its callers once it has paid (its normal call sent, its request in a batch being created,
+or in a batch it found), and is cancelled with its last caller until then; closing the gate cancels
+the flights still running. A call whose request a batch not yet settled holds waits on that batch, a
+dead run's included, as its deadline says, unless a live claim other than its item's sent it and
+this gate does not follow it (`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch
+followed is in the gate's one map by its identity (`llm.batches.Batch`), with its own deadline; each
+caller keeps its own wait. `recover`, once as the process starts, takes over the batches no live
+claim will read, so each is accounted for on its calls' own rows, their run and item kept; one a
+live claim sent is taken over once that claim's lease lapses unrenewed (a process killed with its
+lease still live)."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
-import dataclasses
 import hashlib
 import json
 import logging
 from asyncio import FIRST_COMPLETED
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self, cast
@@ -59,7 +59,6 @@ from litwatch.llm.batches import (
     joined,
     journalled,
     looked,
-    wanted,
 )
 from litwatch.llm.decisions import Decision, chat_request, decision_of
 from litwatch.llm.types import (
@@ -172,33 +171,88 @@ class Answer[T: BaseModel]:
 
 @dataclass(eq=False)
 class Flight:
-    """The call that asks a request now, in the gate's `flights` by its key until it ends: its
-    answer (`done`), a validated one to share, or None (not shared: a waiter asks again, maybe
-    as the next flight's), and where it waits (`at`): None while it reads the journal or makes a
-    normal call, its request held (`Held`), or the batch its request is in (`Batch`). `moved`
-    is done as `at` changes, for a waiter without a deadline, which waits differently on each."""
+    """The one task that asks a request in the process now (`task`, run in a copy of its
+    starter's context: its item, run, deadline and ceiling), in the gate's `flights` by its key
+    until its journal writes have committed: it reads the journal, decides, sends, validates and
+    saves alone, and its callers only wait on it (`callers`). Where it waits (`at`): None while
+    it reads or makes a normal call, its request held (`Held`), or the batch its request is in
+    (`Batch`); `moved` is done as `at` changes, for a waiter without a deadline, which waits
+    differently on each. It has paid (`paid`) once its normal call's first send has started, its
+    request is in a batch past the pre-create check, or it waits on a batch it found by its row:
+    until then its last caller to stop waiting cancels it, and with no caller it never starts
+    paying (`go`). Paid, it runs on to saving its answer, for the next call to join or read."""
 
-    done: asyncio.Future[Answer[Any] | None] = field(
+    key: str
+    model: str  # its role's label: only an answer of this model is shared
+    flights: dict[str, Flight]
+    task: asyncio.Task[Answer[Any]] = field(init=False)
+    done: asyncio.Future[None] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
     at: Held | Batch | None = None
     moved: asyncio.Future[None] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
+    callers: int = 0
+    paid: bool = False
+
+    def start(self, work: Coroutine[Any, Any, Answer[Any]]) -> None:
+        self.task = asyncio.create_task(work, context=contextvars.copy_context())
+        self.task.add_done_callback(self._ended)
+
+    def _ended(self, task: asyncio.Task[Answer[Any]]) -> None:
+        if not task.cancelled():
+            task.exception()  # seen: one that outlived its callers has its outcome in the journal
+        self.done.set_result(None)
 
     def move(self, at: Held | Batch | None) -> None:
+        self.has_paid()  # kept once paid
         self.at, moved = at, self.moved
         self.moved = asyncio.get_running_loop().create_future()
         moved.set_result(None)
 
-    def end(self, answer: Answer[Any] | None) -> None:
-        self.done.set_result(answer)
-        self.moved.set_result(None)
+    def has_paid(self) -> bool:
+        at = self.at
+        made = isinstance(at, Held) and at.batch is not None and at.batch.creating
+        self.paid = self.paid or made or isinstance(at, Batch)
+        return self.paid
 
+    def wanted(self) -> bool:
+        """Whether a call still waits on it: its request, held, counts as wanted only then."""
+        return self.callers > 0
 
-class _NotSharedError(Exception):
-    """The request handed to a batcher before gave a refusal or truncation another item's
-    call was sent for: the flight ends unshared, and its next owner reads the journal."""
+    @contextlib.contextmanager
+    def waited_on(self) -> Generator[None]:
+        """A caller's wait: the last to stop waiting cancels it if it has not paid."""
+        self.callers += 1
+        try:
+            yield
+        finally:
+            self.callers -= 1
+            if not self.callers and not self.task.done() and not self.has_paid():
+                self.leave()
+                self.task.cancel()
+
+    def go(self) -> None:
+        """Before each send: with no caller left, it stops instead of paying."""
+        if not self.callers:
+            self.leave()
+            raise asyncio.CancelledError("no call waits on it")
+
+    def leave(self) -> None:
+        """Out of `flights`: the next call starts a flight of its own."""
+        if self.flights.get(self.key) is self:
+            del self.flights[self.key]
+
+    def shared(self) -> Answer[Any] | None:
+        """What it gives a caller other than its starter: its validated answer, of its model;
+        else None (not shared). Cancelled, only as the gate closes, it is raised."""
+        if self.task.cancelled():
+            raise asyncio.CancelledError("the Model gate closed")
+        if self.task.exception() is not None:
+            return None
+        answer = self.task.result()
+        return answer if answer.model == self.model else None
 
 
 class DecisionProvider(Provider, Protocol):
@@ -213,9 +267,9 @@ class DecisionProvider(Provider, Protocol):
 class ModelGate:
     """The process's one Model gate over `providers`, serving `models` unless a door names its
     own (`on`). `journal` is the gate's own (`store.calls.CallJournal` of no run): its batches'
-    calls are opened and settled on it, whichever run they are of. Closing it stops its
-    batchers: calls still waiting on a batch go as normal calls, and a batch still open is left
-    on its rows for the next process to account for."""
+    calls are opened and settled on it, whichever run they are of. Closing it cancels its
+    flights, then stops its batchers: a batch still open is left on its rows for the next
+    process to account for."""
 
     def __init__(
         self,
@@ -238,8 +292,6 @@ class ModelGate:
         self.limits = {name: asyncio.Semaphore(normal_calls) for name in providers}
         self.flights: dict[str, Flight] = {}  # by request key
         self.batches: dict[int, Batch] = {}  # every batch followed, by identity, all batchers'
-        # Every request handed to a batcher, by key, until its outcome is in the journal.
-        self.pending: dict[str, Held] = {}
         self._batchers: dict[tuple[str, datetime], Batcher] = {}
         self._recovering: asyncio.Task[None] | None = None
 
@@ -281,7 +333,6 @@ class ModelGate:
                 self.journal,
                 deadline,
                 batches=self.batches,
-                pending=self.pending,
                 debug=self.debug,
                 **self.batch_options,
             )
@@ -349,7 +400,14 @@ class ModelGate:
                 await batcher.settle()
 
     async def close(self) -> None:
-        """Stop recovering and batching; calls still waiting on a batch go as normal calls."""
+        """Cancel the flights still running, and wait for them (their callers' waits raise the
+        cancellation); then stop recovering and batching: a call without a flight still waiting
+        on a batch goes as a normal call, and a batch still open is left on its rows for the next
+        process."""
+        flown = [flight.task for flight in self.flights.values()]
+        for task in flown:
+            task.cancel()
+        await asyncio.gather(*flown, return_exceptions=True)
         if self._recovering is not None:
             self._recovering.cancel()
             await asyncio.gather(self._recovering, return_exceptions=True)
@@ -646,11 +704,11 @@ class Gateway:
         reuse: list[RoleConfig],
     ) -> Answer[T]:
         """One model of the role's list, asked and journalled under the role's name, the saved
-        answers of `reuse` read first. A call whose journal reuses and observes takes the
-        request's flight (`Flight`), synchronously, and asks alone, or waits on the call that has
-        it (`_waited`): given its validated answer, it takes it as a reused one; not, it asks
-        again, maybe as the next flight's, reading the journal afresh. The flight ends once its
-        answer is saved or rejected, on every path."""
+        answers of `reuse` read first (also before the credentials error of a model without
+        them). A call whose journal reuses and observes starts the request's flight (`Flight`),
+        synchronously, and gets its outcome as it is, or waits on the flight already there
+        (`_waited`): given its validated answer, it takes it as a reused one; not, it asks again,
+        maybe starting the next flight, which reads the journal afresh."""
         if role.provider not in self.providers:  # it can have answered nothing; others may have
             for model in reuse:
                 if answer := await self._reused(model, request):
@@ -661,68 +719,42 @@ class Gateway:
             return await self._asked(role_name, role, key, request, paper_id, send, reuse)
         flights = self.gate.flights
         while True:
-            while (flight := flights.get(key)) is not None:
+            if (flight := flights.get(key)) is None:  # no await since the get: no other started it
+                flight = flights[key] = Flight(key, role.label, flights)
+                flight.start(self._flown(flight, role_name, role, request, paper_id, send, reuse))
+                with flight.waited_on():
+                    await asyncio.shield(flight.done)
+                return cast(Answer[T], flight.task.result())  # its answer or its error, as it is
+            with flight.waited_on():
                 waited = await self._waited(flight)
-                if waited == "alone":
-                    for model in reuse or [role]:
-                        if answer := await self._reused(model, request):
-                            return answer
-                    return await self._asked(
-                        role_name, role, key, request, paper_id, send, [], batched=False
-                    )
-                if waited is not None:
-                    return _shared(waited)
-            flight = flights[key] = Flight()  # no wait since the read above: no other took it
-            # Captured before any read: a request leaves `pending` (its future resolved, its
-            # done callback to come) only once its outcome is in the journal, so one not yet
-            # findable there is found here.
-            if (pending := self.gate.pending.get(key)) is not None and pending.future.done():
-                pending = None
-            answer: Answer[T] | None = None
-            try:
-                answer = await self._asked(
-                    role_name, role, key, request, paper_id, send, reuse, flight, pending=pending
+            if waited == "alone":
+                for model in reuse or [role]:
+                    if answer := await self._reused(model, request):
+                        return answer
+                return await self._asked(
+                    role_name, role, key, request, paper_id, send, [], batched=False
                 )
-                return answer
-            except _NotSharedError:
-                continue  # its read of the journal applies the journal's rule
-            finally:
-                del flights[key]
-                flight.end(answer if answer is not None and answer.model == role.label else None)
+            if waited is not None:
+                return _shared(waited)
 
-    async def _pending(
-        self, pending: Held, role: RoleConfig, flight: Flight | None
-    ) -> tuple[Answered, bool]:
-        """What the request handed to a batcher before this flight (its call cancelled, say)
-        gives, and whether this call used its one look on it. A call with a deadline waits on
-        it, counted as wanting it (the pre-create check): a reply is taken as a reused one, at
-        no cost and on its row; a refusal or truncation only when it was sent for this call's
-        item, else it is not shared (`_NotSharedError`); an account error as a batch's is; None,
-        or its batch's failure: the call reads the journal, which has the outcome by then. A call
-        without a deadline gets the next look of a batch the request is in (no look can end one
-        held or being made, so then it reads the journal at once)."""
-        deadline = context.current().deadline
-        lookable = pending.batch is not None and pending.batch.lookable()
-        if deadline is None and not lookable:
-            return None, False
-        if flight is not None:
-            flight.move(pending)
-        answer = wanted(pending, asyncio.shield(pending.future))
+    async def _flown[T: BaseModel](
+        self,
+        flight: Flight,
+        role_name: str,
+        role: RoleConfig,
+        request: Request,
+        paper_id: str | None,
+        send: Callable[..., Awaitable[Reply]] | None,
+        reuse: list[RoleConfig],
+    ) -> Answer[T]:
+        """`flight`'s task: `_asked`, alone for its request, out of `flights` once its journal
+        writes have committed (or it is cancelled)."""
         try:
-            reply = await (answer if deadline is not None else looked(pending, answer))
-        except Exception:  # its batch's task failed
-            reply = None
-        if isinstance(reply, Reply):
-            work = current_work()
-            mine = work is not None and work.item.id == pending.start.work_id
-            if reply.stop in (Stop.REFUSED, Stop.TRUNCATED) and not mine:
-                raise _NotSharedError
-            cost = reply.usage.cost
-            usage = reply.usage.model_copy(
-                update={"cost": 0.0, "reused": True, "original_cost": cost}
+            return await self._asked(
+                role_name, role, flight.key, request, paper_id, send, reuse, flight
             )
-            reply = _of_role(dataclasses.replace(reply, usage=usage), role)
-        return reply, deadline is None
+        finally:
+            flight.leave()
 
     async def _waited(self, flight: Flight) -> Answer[Any] | Literal["alone"] | None:
         """What a call that finds `flight` is given: its validated answer, or None (not shared).
@@ -731,7 +763,8 @@ class Gateway:
         look can end it), and for its batch's next look; "alone" when it waits no longer: it
         rechecks the saved answers, then makes a normal call of its own, with no flight."""
         if context.current().deadline is not None:
-            return await asyncio.shield(flight.done)
+            await asyncio.shield(flight.done)
+            return flight.shared()
         while not flight.done.done():
             if flight.at is None:
                 await asyncio.wait({flight.done, flight.moved}, return_when=FIRST_COMPLETED)
@@ -739,7 +772,7 @@ class Gateway:
             await looked(flight.at, asyncio.shield(flight.done))
             if not flight.done.done():
                 return "alone"
-        return flight.done.result()
+        return flight.shared()
 
     async def _asked[T: BaseModel](
         self,
@@ -753,27 +786,17 @@ class Gateway:
         flight: Flight | None = None,
         *,
         batched: bool = True,
-        pending: Held | None = None,
     ) -> Answer[T]:
-        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits): the
-        answer of the request handed to a batcher before (`pending`, `_pending`); else a saved
-        answer of `reuse`; else the request in a batch (`batched`: one it finds, or this
+        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits): a
+        saved answer of `reuse`; else the request in a batch (`batched`: one it finds, or this
         deadline's), or as a normal call."""
+        for model in reuse:
+            if answer := await self._reused(model, request):
+                return answer
         journal = self.journal
         # A batch's reply comes on its row, settled by its batcher but for the output.
         call_id, reply, attached = None, None, False
-        if pending is not None:
-            reply, looked_once = await self._pending(pending, role, flight)
-            batched = batched and not looked_once
-            if isinstance(reply, Reply):
-                call_id = reply.usage.source_call_id
-            if flight is not None and flight.at is not None:
-                flight.move(None)
-        if reply is None:
-            for model in reuse:
-                if answer := await self._reused(model, request):
-                    return answer
-        if reply is None and batched:
+        if batched:
             call_id, reply, attached = await self._batched(
                 role_name, role, key, request, paper_id, send, flight
             )
@@ -785,8 +808,12 @@ class Gateway:
         charged: Usage | None = None  # what a send that failed was charged, settled with it
 
         async def opened(reserved: float | None) -> None:
-            """Each normal send on a row of its own, with what it reserved."""
+            """Each normal send on a row of its own, with what it reserved; a flight with no
+            caller left stops before it, and has paid once the first goes out."""
             nonlocal call_id
+            if flight is not None:
+                flight.go()
+                flight.paid = True
             call_id = await self._start(role_name, role, key, paper_id, reserved)
 
         async def failed(exc: ProviderError, usage: Usage | None) -> None:
@@ -969,14 +996,18 @@ class Gateway:
             if batch is not None:
                 if flight is not None:
                     flight.move(batch)
-                reply = await joined(batch, key, row["id"], once=deadline is None)
+                wanted = flight.wanted if flight is not None else None
+                reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
                 return self._reply(reply, role, attached=True)
         if (until := self.batching_until()) and (
             batcher := self.gate.batcher(role.provider, until)
         ):
             start = self._call(role_name, role, key, paper_id)
-            where = flight.move if flight is not None else None
-            reply = await batcher.ask(key, role, request, start, where)
+            if flight is None:
+                reply = await batcher.ask(key, role, request, start)
+                return self._reply(reply, role, attached=False)
+            flight.go()
+            reply = await batcher.ask(key, role, request, start, flight.move, flight.wanted)
             return self._reply(reply, role, attached=False)
         return None, None, False
 

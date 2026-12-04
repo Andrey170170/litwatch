@@ -45,9 +45,10 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 - **A reservation outlives a cancelled call.** A call cancelled after its row commits and before it is sent
   (`Gateway._complete`, `opened`) leaves that row's reservation (`inference_calls.reserved`) counted, so the job's
   ceiling is overcounted by that one reservation: a conservative error.
-- **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops or a cancel lands
-  is cancelled inside `Gateway._complete` (`llm/gateway.py`); `_ask` settles its row only on a `CallError`, so the
-  row `opened` started keeps no output, no error and no cost, and the next item asks the same request again. The
+- **A normal call cut off in flight leaves its row open.** A call already sent when `serve` stops (the Model gate's
+  close cancels its flight; a caller's own cancellation no longer reaches a flight that has sent) is cancelled inside
+  `Gateway._complete` (`llm/gateway.py`); `_asked` settles its row only on a `CallError`, so the row `opened` started
+  keeps no output, no error and no cost, and the next item asks the same request again. The
   provider may have billed the first. P5's sandbox left 11 such rows (up to about $0.003). Settle such a row, through
   `_journalled`, as an unknown charge at its reservation, as a timeout is.
 - **A failed tally undoes a failed job's close.** P4 tallies a run in its close unit (`jobs/context.py`, `_finish`),
