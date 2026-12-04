@@ -492,7 +492,7 @@ async def test_a_call_on_a_provider_without_batches_looks_for_no_batch(
     gate = ModelGate(Models(brief=role), {"openrouter": openrouter}, CallJournal(db))
     journal, looked = CallJournal(db, await started(conn, "nightly")), []
 
-    async def in_batch(key, work_id, owned):
+    async def in_batch(key, work_id):
         looked.append(key)
 
     monkeypatch.setattr(journal, "in_batch", in_batch)
