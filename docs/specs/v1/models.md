@@ -144,8 +144,13 @@ service's workers, the CLI's other commands and a nightly started outside that w
   live item's included. A batch is one batch from its rows' opening on, whatever it is known by (the reference its
   provider staged, then its id): the process keeps one map of the batches it follows, by identity, from before their
   rows can be read until they end, and nothing of a batch after; a call decides on it after reading the journal, with
-  no wait between. A call that finds a batch no one follows takes it over, reading its rows first: a batch settled as
-  may have been made (below) is not followed again, and its calls go as normal calls. A batch none of whose calls
+  no wait between. The flight reads the journal once before it decides, one lookup for its request and its fallbacks'
+  saved answers: a saved answer is reused; else a refusal or truncation the item's attempt before was given is taken;
+  else, of every batch not yet settled that holds the request, it waits on one its process follows, or else takes over
+  one no live claim sent; a live claim's batch its process does not follow is left to that claim, and an older batch
+  still used, so a crashed process's newer batch, its lease still live, never hides one the call can use. A call that
+  takes over a batch reads its rows first: a batch settled as may have been made (below) is not followed again, and
+  its calls go as normal calls. A batch none of whose calls
   still waits on it as it is about to be created (a request counts while its flight has a caller) is not created (an
   upload already started finishes), and rows opened for it are settled unbilled. A call whose batch was sent with neither its id nor a reference to find it by recorded (the process died
   in between) is sent again: that one batch may be paid twice. So may a request in three more cases, each sent as a

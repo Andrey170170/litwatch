@@ -15,11 +15,14 @@ decides, sends, validates and saves alone, and every call for the request waits 
 gets its outcome as it is; any other call only a validated answer, as reuse would give it. A flight
 lasts as long as its starter waits, unless a batch owns its request: then it lives to the batch's
 outcome and saves its reply, and makes no normal call after it; any other is cancelled with its
-starter, which waits for it to end. Closing the gate cancels the flights still running. A call whose
-request a batch not yet settled holds waits on that batch, a dead run's included, as its deadline
-says, unless a live claim other than its item's sent it and this gate does not follow it
-(`store.calls.CallJournal.in_batch`; `Gateway._batched`). Each batch followed is in the gate's one
-map by its identity (`llm.batches.Batch`), with its own deadline; each caller keeps its own wait.
+starter, which waits for it to end. Closing the gate cancels the flights still running. A flight
+reads the journal once before it decides, one lookup for its request and its reuse models'
+(`store.calls.CallJournal.lookup`): a saved answer; else the refusal or truncation a batch gave its
+item's attempt before; else a batch not yet settled that holds its request, a dead run's included,
+waited on as its deadline says, among every such batch: one this gate follows, else one no live
+claim sent, adopted; a live claim's batch that this gate does not follow is left to it
+(`Gateway._batched`). Each batch followed is in the gate's one map by its identity
+(`llm.batches.Batch`), with its own deadline; each caller keeps its own wait.
 `recover`, once as the process starts, takes over the batches no live claim will read, so each is
 accounted for on its calls' own rows, their run and item kept; one a live claim sent is taken over
 once that claim's lease lapses unrenewed (a process killed with its lease still live)."""
@@ -41,7 +44,7 @@ from typing import Any, Literal, Protocol, Self, cast
 from pydantic import BaseModel, ValidationError
 
 from litwatch.config import Models, RoleConfig, secret
-from litwatch.core.budget import CallStart
+from litwatch.core.budget import CallStart, Found
 from litwatch.gates.context import current_work
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
@@ -151,7 +154,9 @@ class Journal(Protocol):
         usage: Usage | None = None,
     ) -> None: ...
     async def refused(self, key: str, paper_id: str | None) -> bool: ...
-    async def in_batch(self, key: str, work_id: int | None) -> dict[str, Any] | None: ...
+    async def lookup(
+        self, keys: list[str], me: int | None, *, batches: bool = True
+    ) -> dict[str, Found]: ...
 
 
 class GateJournal(BatchJournal, Protocol):
@@ -654,8 +659,9 @@ class Gateway:
         outside_unit(f"a model call for role {role_name!r}")
         attributed_call(f"a model call for role {role_name!r}")
         models = self.models.role(role_name).models
-        # The saved answers of every model, read by the first asked, as it takes its flight; a
-        # model without credentials can have answered nothing.
+        # The saved answers of every model, read by the first asked in its flight's one lookup;
+        # a model without credentials can have answered nothing. After a refusal, the next
+        # model's flight reads its own in its lookup, which it makes anyway.
         reuse = [m for m in models if m.provider in self.providers]
         refusal: CallError | None = None
         start = min(start, len(models) - 1)
@@ -695,22 +701,16 @@ class Gateway:
                 return False
         return True
 
-    async def _reused[T: BaseModel](self, role: RoleConfig, request: Request) -> Answer[T] | None:
-        """The validated answer of an identical earlier call to `role`, at no cost."""
-        if not self.journal or not (
-            hit := await self.journal.cached(self.request_key(role, request))
-        ):
+    async def _saved[T: BaseModel](
+        self, models: list[RoleConfig], request: Request
+    ) -> Answer[T] | None:
+        """The validated answer of an identical earlier call to the first of `models` that has
+        one, at no cost, in one journal read."""
+        if not self.journal or not models:
             return None
-        original = Usage.model_validate(hit["usage"])
-        usage = original.model_copy(
-            update={
-                "cost": 0.0,
-                "reused": True,
-                "original_cost": original.cost,
-                "source_call_id": hit["id"],
-            }
-        )
-        return Answer(request.output.model_validate(hit["output"]), usage, role.label)
+        keyed = [(m, self.request_key(m, request)) for m in models]
+        found = await self.journal.lookup([k for _, k in keyed], None, batches=False)
+        return _first_saved(found, keyed, request)
 
     async def _ask[T: BaseModel](
         self,
@@ -728,10 +728,9 @@ class Gateway:
         synchronously, and gets its outcome as it is, or waits on the flight already there
         (`_waited`): given its validated answer, it takes it as a reused one; not, it asks again,
         maybe starting the next flight, which reads the journal afresh."""
-        if role.provider not in self.providers:  # it can have answered nothing; others may have
-            for model in reuse:
-                if answer := await self._reused(model, request):
-                    return answer
+        # A model without credentials can have answered nothing; others may have.
+        if role.provider not in self.providers and (answer := await self._saved(reuse, request)):
+            return answer
         key = self.request_key(role, request)
         journal = self.journal
         if journal is None or not (journal.observes and journal.reuses):
@@ -754,9 +753,8 @@ class Gateway:
             with flight.waited_on():
                 waited = await self._waited(flight)
             if waited == "alone":
-                for model in reuse or [role]:
-                    if answer := await self._reused(model, request):
-                        return answer
+                if answer := await self._saved(reuse or [role], request):
+                    return answer
                 return await self._asked(
                     role_name, role, key, request, paper_id, send, [], batched=False
                 )
@@ -794,25 +792,31 @@ class Gateway:
         *,
         batched: bool = True,
     ) -> Answer[T]:
-        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits): a
-        saved answer of `reuse`; else the request in a batch (`batched`: one it finds, or this
-        deadline's), or as a normal call."""
-        for model in reuse:
-            if answer := await self._reused(model, request):
-                return answer
+        """`_ask`'s path, alone for its request (`flight`, which it tells where it waits), after
+        one journal read (`store.calls.CallJournal.lookup`, of `reuse`'s keys and, batched, its
+        own): a saved answer of `reuse`; else the request in a batch (`batched`: one it finds,
+        or this deadline's), or as a normal call."""
         journal = self.journal
+        batchable = batched and self._batchable(role, send)
+        keyed = [(m, self.request_key(m, request)) for m in reuse]
+        found: dict[str, Found] = {}
+        if journal is not None and (keyed or batchable):
+            keys = list(dict.fromkeys([*(k for _, k in keyed), *([key] if batchable else [])]))
+            found = await journal.lookup(keys, _me() if batchable else None, batches=batchable)
+        if answer := _first_saved(found, keyed, request):
+            return answer
         # A batch's reply comes on its row, settled by its batcher but for the output.
         call_id, reply, attached = None, None, False
-        if batched:
+        if batchable:
             call_id, reply, attached = await self._batched(
-                role_name, role, key, request, paper_id, send, flight
+                role_name, role, key, request, paper_id, flight, found.get(key, Found())
             )
             if flight is not None and reply is None:
                 if flight.left:  # a batch owned the request and gave no answer: no normal call
                     raise CallError("provider", UNWANTED)
                 if flight.at is not None:
                     flight.move(None)
-        if attached and reply is None and (answer := await self._reused(role, request)):
+        if attached and reply is None and (answer := await self._saved([role], request)):
             return answer  # its batch's answer, saved meanwhile (another call validated it)
         in_batch = isinstance(reply, Reply)
         charged: Usage | None = None  # what a send that failed was charged, settled with it
@@ -961,6 +965,15 @@ class Gateway:
         call = self._call(role_name, role, key, paper_id, reserved)
         return await self.journal.start(call)
 
+    def _batchable(self, role: RoleConfig, send: Callable[..., Awaitable[Reply]] | None) -> bool:
+        """Whether a batch can hold the call: a chat call of a journal that observes (an
+        evaluation's never batches), on a provider that batches. A fallback is batched as the
+        role's model is."""
+        journal = self.journal
+        if send is not None or journal is None or not journal.observes:
+            return False
+        return isinstance(self.providers.get(role.provider), BatchProvider)
+
     async def _batched(
         self,
         role_name: str,
@@ -968,48 +981,32 @@ class Gateway:
         key: str,
         request: Request,
         paper_id: str | None,
-        send: Callable[..., Awaitable[Reply]] | None,
         flight: Flight | None,
+        found: Found,
     ) -> tuple[int | None, Answered, bool]:
         """A batch's reply and the journal row it was answered on (its batcher settled the
         row's charge, and its refusal or truncation), or the account error a batch gave the
         call; (None, None) to send it as a normal call, on rows of its own; and whether it
-        waited on a batch it found, whose answer may have been saved meanwhile. One lookup,
-        then a decision with no wait (`store.calls.CallJournal.in_batch`): a refusal or
-        truncation a batch gave this item's attempt before is consumed, as that reply again; a
-        key in a batch not yet settled waits on that batch, on its row, when this gate follows
-        it, or adopts it when no other live claim sent it (`Batcher.adopt`, by this deadline's
-        batcher, ahead or past, `NO_DEADLINE` without one), and is left to that claim
-        otherwise. It waits as the call's deadline says: until the batch ends, as the batch's
-        own deadline says; a call with no deadline looks once, then goes as a normal call. Under
-        a deadline ahead the call goes in that deadline's batches. `flight` is told where it
-        waits. A fallback is batched as the role's model is; an evaluation's call never is."""
-        journal = self.journal
-        if send is not None or journal is None or not journal.observes:
-            return None, None, False
-        if not isinstance(self.providers.get(role.provider), BatchProvider):
-            return None, None, False  # no batch of it can hold the request
+        waited on a batch it found, whose answer may have been saved meanwhile. A decision with
+        no wait on what the lookup `found`: a refusal or truncation a batch gave this item's
+        attempt before is consumed, as that reply again; else a batch not yet settled that
+        holds the key is waited on, on its row (`_chosen`). It waits as the call's deadline
+        says: until the batch ends, as the batch's own deadline says; a call with no deadline
+        looks once, then goes as a normal call. Else, under a deadline ahead, the call goes in
+        that deadline's batches. `flight` is told where it waits."""
+        if (stop := found.stop) is not None:
+            return stop["id"], _of_role(_stopped(stop), role), False
         deadline = context.current().deadline
-        work = current_work()
-        row = await journal.in_batch(key, work.item.id if work else None)
-        if row is not None:
-            if row["error"] is not None:
-                return row["id"], _of_role(_stopped(row), role), False
-            batch = self.gate.batches.get(row["batch"])
-            if batch is None and not row["live"]:
-                adopter = self.gate.batcher(role.provider, deadline or NO_DEADLINE)
-                if adopter is not None:
-                    found = deadline or self.gate.now()
-                    batch = adopter.adopt(row["batch"], row["batch_id"], found)
-            if batch is not None:
-                if flight is not None:
-                    flight.move(batch)
-                wanted = flight.wanted if flight is not None else None
-                reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
-                if reply is None and deadline is None and flight is not None and flight.left:
-                    # Its starter left during the look: no one pays for a normal call after it.
-                    reply = await joined(batch, key, row["id"], once=False, wanted=wanted)
-                return self._reply(reply, role, attached=True)
+        if (chosen := self._chosen(found.batches, role.provider, deadline)) is not None:
+            batch, row = chosen
+            if flight is not None:
+                flight.move(batch)
+            wanted = flight.wanted if flight is not None else None
+            reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
+            if reply is None and deadline is None and flight is not None and flight.left:
+                # Its starter left during the look: no one pays for a normal call after it.
+                reply = await joined(batch, key, row["id"], once=False, wanted=wanted)
+            return self._reply(reply, role, attached=True)
         if (until := self.batching_until()) and (
             batcher := self.gate.batcher(role.provider, until)
         ):
@@ -1021,6 +1018,27 @@ class Gateway:
             return self._reply(reply, role, attached=False)
         return None, None, False
 
+    def _chosen(
+        self, rows: list[dict[str, Any]], provider: str, deadline: datetime | None
+    ) -> tuple[Batch, dict[str, Any]] | None:
+        """Of the rows a request has in batches not yet settled (newest first), the batch to
+        wait on and the row it waits on: one this gate follows; else one no live claim sent,
+        adopted (`Batcher.adopt`, by this deadline's batcher, ahead or past, `NO_DEADLINE`
+        without one; in the gate's map at once). A live claim's batch that this gate does not
+        follow is left to that claim, and the next row looked at: a newer row of a crashed
+        process's batch, its lease still live, does not hide an older one this call can use.
+        None: no batch to wait on."""
+        for row in rows:
+            if (batch := self.gate.batches.get(row["batch"])) is not None:
+                return batch, row
+        for row in rows:
+            if row["live"]:
+                continue
+            if (adopter := self.gate.batcher(provider, deadline or NO_DEADLINE)) is not None:
+                found = deadline or self.gate.now()
+                return adopter.adopt(row["batch"], row["batch_id"], found), row
+        return None
+
     @staticmethod
     def _reply(
         reply: Answered, role: RoleConfig, *, attached: bool
@@ -1028,6 +1046,33 @@ class Gateway:
         if not isinstance(reply, Reply):
             return None, reply, attached
         return reply.usage.source_call_id, _of_role(reply, role), attached
+
+
+def _me() -> int | None:
+    """The work item this task serves, if any: whose refusals and truncations a lookup finds."""
+    work = current_work()
+    return work.item.id if work else None
+
+
+def _first_saved(
+    found: Mapping[str, Found], keyed: list[tuple[RoleConfig, str]], request: Request
+) -> Answer[Any] | None:
+    """The validated answer of an identical earlier call to the first model of `keyed` (each
+    with its request key) that has one in `found`, at no cost, on its row."""
+    for role, key in keyed:
+        if (saved := found.get(key)) is None or (hit := saved.cached) is None:
+            continue
+        original = Usage.model_validate(hit["usage"])
+        usage = original.model_copy(
+            update={
+                "cost": 0.0,
+                "reused": True,
+                "original_cost": original.cost,
+                "source_call_id": hit["id"],
+            }
+        )
+        return Answer(request.output.model_validate(hit["output"]), usage, role.label)
+    return None
 
 
 def _stopped(row: dict[str, Any]) -> Reply:

@@ -27,7 +27,7 @@ from typing import Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
-from litwatch.core.budget import MAY_HAVE_BEEN_MADE, CallOutcome, CallStart, Usage
+from litwatch.core.budget import MAY_HAVE_BEEN_MADE, CallOutcome, CallStart, Found, Usage
 from litwatch.gates.context import bookkeeping
 from litwatch.gates.database import DatabaseGate, Query, ReadUnit, WriteUnit
 from litwatch.store.text import stored
@@ -51,8 +51,16 @@ _CLAIMS = (
     "AND w.id IS DISTINCT FROM %(me)s"
 )
 # A batch's identity, from its rows' opening on: its first call's id, whatever it is known by
-# (its staged reference, then its id; the same rows move from one to the other together).
-_FIRST = "(SELECT min(f.id) FROM inference_calls f WHERE f.batch_id = {batch})"
+# (its staged reference, then its id; the same rows move from one to the other together). Read
+# as the batch's first entry in `inference_calls_batch_first_idx` (0056, `(batch_id, id)`). Not
+# `min(id)` nor `batch_id = …`: with an equality the planner drops `batch_id` from the order,
+# then may walk `inference_calls_pkey` from the table's start for the batch's first row (~50 ms
+# on a production copy, the open batch's rows last); bounded on both sides, only that index
+# gives the order without sorting the table.
+_FIRST = (
+    "(SELECT f.id FROM inference_calls f WHERE f.batch_id >= {batch} AND f.batch_id <= {batch} "
+    "ORDER BY f.batch_id, f.id LIMIT 1)"
+)
 # A batch's terminal answer to a call, which a call asking again in the same item consumes
 # rather than paying for the same answer twice: a refusal, a truncation.
 _STOPPED = "(c.error LIKE 'refused%%' OR c.error = 'truncated')"
@@ -116,9 +124,9 @@ class CallJournal:
     however many calls are in flight, their bookkeeping holds at most half the pool. Without
     `observes` (an evaluation run, which writes its own tables only) it keeps no provider
     observations, and its calls neither batch nor wait on a batch. A run that observes reuses no
-    evaluation run's answer, nor counts its refusals (`cached`, `refused`); without `reuses` (a
-    harness that measures each candidate afresh: `eval classify`, `briefs`, `ladders`), a journal
-    reuses nothing at all."""
+    evaluation run's answer, nor counts its refusals (`lookup`, `cached`, `refused`); without
+    `reuses` (a harness that measures each candidate afresh: `eval classify`, `briefs`,
+    `ladders`), a journal reuses nothing at all."""
 
     def __init__(
         self,
@@ -221,29 +229,63 @@ class CallJournal:
             (batch_id, reference),
         )
 
-    async def in_batch(self, key: str, work_id: int | None) -> dict[str, Any] | None:
-        """The newest call sent in a batch with this request whose answer is still to come or
-        is the asking item's to consume: not yet settled, so a run started again waits on the
-        batch instead of paying again; or settled with a refusal or a truncation, sent by the
-        asking item (the row's, or a P3 row's run's: its calls name no item; its attempt before
-        was killed, or taken back), so it takes that answer's path rather than asking the same
-        model again. With its batch's identity (`batch`) and the name it goes by now
-        (`batch_id`), its `error` and `usage`, and, for one not settled, whether a live claim
-        but the asking item's (`work_id`) sent it (`live`): the Model gate leaves another
-        process's live item's batch to it unless it follows it (`llm.gateway.Gateway._batched`).
-        Anthropic keeps a batch's results for 29 days; `RESULTS_KEPT` stays inside that."""
+    async def lookup(
+        self, keys: list[str], me: int | None, *, batches: bool = True
+    ) -> dict[str, Found]:
+        """What the journal holds for each of `keys`, asked by work item `me`, in one read
+        (`Found`): its saved, validated answer (as `cached` gives it; none without `reuses`);
+        with `batches`, the refusal or truncation a batch gave a call of it that `me` sent (the
+        row's item, or a P3 row's run's: its calls name no item; its attempt before was killed,
+        or taken back), which `me` consumes rather than asking the same model again; and every
+        row of it in a batch not yet settled, newest first, so a run started again waits on a
+        batch instead of paying again, each with whether a live claim but `me`'s sent it: the
+        Model gate leaves another process's live item's batch to it unless it follows it, and
+        looks at the next row (`llm.gateway.Gateway._batched`). Anthropic keeps a batch's
+        results for 29 days; `RESULTS_KEPT` stays inside that. Each part reads by its index:
+        the saved answer by `inference_calls_cache_idx`, the batch rows by
+        `inference_calls_unanswered_idx`, their batch's identity and live claims by
+        `inference_calls_batch_first_idx`."""
+        if not keys or not (self.reuses or batches):
+            return {key: Found() for key in keys}
         claims = _CLAIMS.format(batch="c.batch_id")
         first = _FIRST.format(batch="c.batch_id")
-        return await self._one(
-            "in batch",
-            f"SELECT c.id, c.batch_id, {first} AS batch, c.error, c.usage, "
-            f"CASE WHEN c.error IS NULL THEN EXISTS (SELECT 1 {claims}) ELSE false END AS live "
-            "FROM inference_calls c WHERE c.request_key = %(key)s "
+        rows = await self._all(
+            "lookup",
+            "SELECT 'cached' AS kind, h.request_key, h.id, h.output, h.usage, "
+            "NULL::text AS error, NULL::text AS batch_id, NULL::bigint AS batch, false AS live "
+            "FROM unnest(%(keys)s::text[]) AS k(key) CROSS JOIN LATERAL ("
+            "SELECT id, request_key, output, usage FROM inference_calls "
+            "WHERE request_key = k.key AND output IS NOT NULL AND invalidated_at IS NULL "
+            f"AND {_READ} ORDER BY id LIMIT 1) h WHERE %(reuses)s "
+            "UNION ALL "
+            "SELECT CASE WHEN c.error IS NULL THEN 'batch' ELSE 'stop' END, c.request_key, c.id, "
+            f"NULL, c.usage, c.error, c.batch_id, {first}, "
+            f"CASE WHEN c.error IS NULL THEN EXISTS (SELECT 1 {claims}) ELSE false END "
+            "FROM inference_calls c WHERE %(batches)s AND c.request_key = ANY(%(keys)s::text[]) "
             "AND c.batch_id IS NOT NULL AND c.output IS NULL "
             "AND c.started_at > now() - %(kept)s "
-            f"AND (c.error IS NULL OR {_ITEM} = %(me)s AND {_STOPPED}) ORDER BY c.id DESC LIMIT 1",
-            {"key": key, "kept": RESULTS_KEPT, "me": work_id},
+            f"AND (c.error IS NULL OR {_ITEM} = %(me)s AND {_STOPPED}) ORDER BY id DESC",
+            {
+                "keys": keys,
+                "reuses": self.reuses,
+                "any": not self.observes,
+                "batches": batches,
+                "kept": RESULTS_KEPT,
+                "me": me,
+            },
         )
+        cached: dict[str, dict[str, Any]] = {}
+        stops: dict[str, dict[str, Any]] = {}
+        candidates: dict[str, list[dict[str, Any]]] = {key: [] for key in keys}
+        for row in rows:  # newest first
+            key, kind = row.pop("request_key"), row.pop("kind")
+            if kind == "cached":
+                cached[key] = {"id": row["id"], "output": row["output"], "usage": row["usage"]}
+            elif kind == "stop":
+                stops.setdefault(key, row)
+            else:
+                candidates[key].append(row)
+        return {key: Found(cached.get(key), stops.get(key), candidates[key]) for key in keys}
 
     async def batch_rows(self, batch: int) -> dict[str, Any]:
         """The rows of the batch of identity `batch`, summed up: the name the batch goes by now

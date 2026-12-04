@@ -59,11 +59,10 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   interval plus the status and results reads' budgets (`POLL_SECONDS`, `OPERATION_SECONDS`).
 - **A replay can spend past its confirmed estimate.** A replay run by `serve` (`jobs/commands.py`) regrades papers
   whose text changed after its estimate was confirmed, without asking again (found in #190's review).
-- **One lookup for a step's calls.** Each batched call still asks `CallJournal.in_batch` and `cached` on its own:
-  since 2026-11-30 they read by an index and queue behind the bookkeeping bound, so a step of ~1,100 calls costs
-  ~1,100 short units. Stage S2 of [`plans/model-gate-one-owner.md`](plans/model-gate-one-owner.md) merges a call's
-  reads into one query first; merging a whole step's lookups into one waits until that volume shows (the slow-unit
-  warning, A4's pool telemetry).
+- **One lookup for a step's calls.** Each call's flight reads the journal once (`CallJournal.lookup`, stage S2 of
+  [`plans/model-gate-one-owner.md`](plans/model-gate-one-owner.md)), by indexes and behind the bookkeeping bound, so
+  a step of ~1,100 calls still costs ~1,100 short units. The query takes an array of keys; merging a whole step's
+  lookups into one waits until that volume shows (the slow-unit warning, A4's pool telemetry).
 
 ### A3. Lanes and the Orchestrator
 

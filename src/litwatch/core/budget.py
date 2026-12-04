@@ -5,7 +5,9 @@ Over budget turns the status line amber; nothing is downgraded or stopped."""
 from __future__ import annotations
 
 import calendar
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -57,6 +59,20 @@ class CallOutcome(BaseModel):
     error: str | None = None
     replied: bool = False
     reply: str | None = None
+
+
+@dataclass(frozen=True)
+class Found:
+    """What the call journal holds for one request key, as one lookup reads it for the asking
+    item (`store.calls.CallJournal.lookup`): its saved, validated answer (`cached`: its `id`,
+    `output`, `usage`); the newest refusal or truncation a batch gave the item's attempt before
+    (`stop`: its `id`, `error`, `usage`); and every row of it in a batch not yet settled
+    (`batches`, newest first: its `id`, its batch's identity `batch`, the name the batch goes by
+    now `batch_id`, and `live`, whether a live claim other than the asking item's sent it)."""
+
+    cached: dict[str, Any] | None = None
+    stop: dict[str, Any] | None = None
+    batches: list[dict[str, Any]] = field(default_factory=list)
 
 
 # How the rows of a batch whose creation's outcome was unknown, and that was not found, are

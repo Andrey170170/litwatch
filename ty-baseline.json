@@ -943,12 +943,6 @@
       {
         "rule": "invalid-explicit-return",
         "startColumn": 15,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 15,
         "endColumn": 53,
         "lineCount": 1
       }

@@ -210,7 +210,7 @@ class Batch:
     its own, to its end. The futures awaiting its answers and the journal rows its requests are
     on, by request key; the requests it was made of while it is being made (`held`); its
     identity, its first call's id, which never changes from its rows' opening on
-    (`store.calls.CallJournal.in_batch`), and the name it goes by now (its staged reference,
+    (`store.calls.CallJournal.lookup`), and the name it goes by now (its staged reference,
     then its provider's id). Its `deadline`, at which it is cancelled and from which its drain
     runs: its sender's, or for one adopted, its adopter's. A call without a deadline waits on its
     next look (`lookers`), which it wakes it for (`woken`), and is given None when that look does

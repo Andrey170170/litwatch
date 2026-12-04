@@ -28,7 +28,7 @@ from litwatch.archive import (
 )
 from litwatch.config import Models, RoleConfig
 from litwatch.core import Paper, Taxonomy
-from litwatch.core.budget import CallStart
+from litwatch.core.budget import CallStart, Found
 from litwatch.fulltext import brief, trim
 from litwatch.llm import CallError, ModelGate, Usage
 from litwatch.llm.gateway import Journal
@@ -176,8 +176,10 @@ class _Spent:
     async def refused(self, key: str, paper_id: str | None) -> bool:
         return False
 
-    async def in_batch(self, key: str, work_id: int | None) -> None:
-        return None
+    async def lookup(
+        self, keys: list[str], me: int | None, *, batches: bool = True
+    ) -> dict[str, Found]:
+        return {key: Found() for key in keys}
 
 
 def _usage(usage: Usage | None) -> dict:

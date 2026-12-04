@@ -81,7 +81,7 @@ _ask(role, request):                         # one model; ask() reads each model
     flight = gate.flights.get(key)
     if flight is None:                       # synchronous: no await between the get and the set
       start it: a task, in a copy of this context, running today's path alone
-                                              # cache → in_batch → attach / batch / normal → validate → save
+                                              # lookup → attach / batch / normal → validate → save
       return or raise its outcome
     answer = await flight                    # with no deadline: as below
     if answer: return it, at no cost, on the flight's row (reused, as a cache hit)
@@ -92,11 +92,11 @@ the starter stops waiting: a held request is taken out and the flight cancelled;
 other callers stop waiting: nothing changes; a flight cancelled with its starter: they loop
 
 the owner's path, batched:
-  found = await journal.in_batch(key, item)
+  found = await journal.lookup([key, *reuse keys], item)   # S2: one read, every candidate row
   found.stop (this item's) → that refusal or truncation
-  found.batch in gate.batches → wait on its request's future (a call with no deadline: one look)
-  found.batch live elsewhere → as if not found
-  found.batch → adopt it (registered at once), then as above
+  a candidate's batch in gate.batches → wait on its request's future (a call with no deadline: one look)
+  else a candidate's batch no live claim sent → adopt it (registered at once), then as above
+  a live claim's batch not followed here → skipped, the next candidate looked at
   until → Batcher.ask;  else → normal call (after the cache recheck: the one look before paying)
 
 a waiter with no deadline:
@@ -135,15 +135,13 @@ finishes.
    (2026-12-04). It suits A3, whose child items lose leases and are retried, and whose owner's work may ask what the
    nightly asks. Narrowed the same day: only a request a batch owns outlives its starter (a batch waits hours, a
    normal call seconds); a normal call is cancelled with its starter, as on main.
-9. S1's one extra read: a refusal that moves `ask` to the next model reads that model's saved answer before its
-   flight starts, one indexed read per refusal, not per call. S2's merged lookup removes it (2026-12-04).
 
 ## Stages
 
 | | What | Done when |
 |---|---|---|
 | **S1** | Flights in the gate, tasks that live as long as their starter waits, or to their batch's outcome once a batch owns their request; batches by identity in one map, adopted in one path that reads `batch_rows` first; the pre-create check; `owned()`/`owner()`/`_taken`/per-Batcher `_futures` gone. | Tests for R1 (a call with no deadline), R2, R6, two items' normal calls paying once, a lost lease's retry joining the flight with no provider read, a cancelled starter's batched request saved, a cancelled starter's normal call cancelled with it, a waiter with no deadline looking once, and the pre-create check, each red before; the existing batch tests hold; a batching sandbox nightly with no `--limit`; merged and deployed. |
-| **S2** | `CallJournal.lookup(keys, me)`: one query for a call's cached output, its stop and its batch, replacing `cached` and `in_batch` on the batched path and the fallback models' `cached` reads. It returns every candidate row per key, so the owner decides among them (S1 review, first build, finding 3). `_FIRST`'s correlated `min(id)` walks `inference_calls_pkey` from the table's start (~50 ms per lookup on a production copy with an open batch, against 0.1 ms standalone through `inference_calls_batch_idx`): an index on `(batch_id, id)` replaces `inference_calls_batch_idx`. | Its `EXPLAIN (ANALYZE)` on a copy of production naming its indexes, on an open batch for the `(batch_id, id)` index, a planning test like `test_the_batch_lookup_reads_by_its_index`; a batching sandbox nightly with no `--limit`; merged and deployed. |
+| **S2** | `CallJournal.lookup(keys, me)`: one query for a call's cached output, its stop and every candidate batch row per key, so the owner decides among them (S1 review, first build, finding 3): a stop of its item's, then a batch followed here, then one no live claim sent, adopted; a live claim's batch not followed here is skipped for the next. It replaces `in_batch`, and `cached` on every call path (the batched one, the fallback models' reads, the rechecks before a normal call); only `refused_throughout` keeps `cached`. A flight reads the journal once; a call that cannot batch asks no batch rows (`batches=False`). `_FIRST`'s correlated `min(id)` walks `inference_calls_pkey` from the table's start (~50 ms per lookup on a production copy with an open batch, against 0.1 ms standalone through `inference_calls_batch_idx`): an index on `(batch_id, id)` replaces `inference_calls_batch_idx` (0056), and `_FIRST` reads the batch's first entry in that index's order, its `batch_id` bounded on both sides, since with an equality the planner drops `batch_id` from the order and can still prefer the walk. | Its `EXPLAIN (ANALYZE)` on a copy of production naming its indexes, on an open batch for the `(batch_id, id)` index, a planning test like `test_the_batch_lookup_reads_by_its_index`; a batching sandbox nightly with no `--limit`; merged and deployed. |
 
 Then one weekday night (V): one run, the batched steps batched, the cost in the week's range, no pool timeout, no
 slow `journal:` unit, no call paid twice (no two calls with one key answered on one night).
@@ -161,8 +159,8 @@ Beyond it, deferred under "Work with more than one writer": a second process ask
   normal call after the batch.
 - A waiter must never take an answer the journal would not give it: a flight shares a validated answer only.
 - A waiter with no deadline must not wait out a nightly's batch.
-- The hot path (#194, #195): flights add no database work but Decision 9's read per refusal; stage 2's query reads
-  by indexes, under the bookkeeping bound.
+- The hot path (#194, #195): flights add no database work; stage 2's query reads by indexes, under the bookkeeping
+  bound.
 
 ## Evidence
 
