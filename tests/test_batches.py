@@ -2750,3 +2750,270 @@ async def test_the_batch_lookup_reads_by_its_index(db):
         ]
     scans = [line for line in plan if "on inference_calls c" in line]
     assert scans and "inference_calls_unanswered_idx" in scans[0], plan
+
+
+# -- one flight per request, one map of batches ---------------------------------------------------
+
+
+async def test_a_call_without_a_deadline_finds_a_batch_registered_during_its_read(
+    conn: Session, db, monkeypatch
+):
+    """A live nightly's batch is being made with a request whose call was cancelled meanwhile
+    (its lease lost); a job's call for that request reads the journal as the batch's rows open:
+    it decides after its read, so it looks once at that batch and takes its answer, rather than
+    paying for a normal call as it would by what the gate followed before the read."""
+    run = await started(conn, "nightly", alive=True)
+    gw, anthropic, _, _ = batching(CallJournal(db, run), hold=True)
+    gw.batchers["anthropic"].poll = 60.0
+    submit, uploading, upload = anthropic.submit, asyncio.Event(), asyncio.Event()
+    status, looks = anthropic.status, []
+
+    async def slow(requests, staged=None):
+        uploading.set()
+        await upload.wait()
+        return await submit(requests, staged)
+
+    async def counted(batch_id):
+        looks.append(batch_id)
+        return await status(batch_id)
+
+    monkeypatch.setattr(anthropic, "submit", slow)
+    monkeypatch.setattr(anthropic, "status", counted)
+    with working(a_work_item(await item_of(conn, run))):
+        cancelled = asyncio.create_task(gw.ask("brief", ask(0)))
+        kept = asyncio.create_task(gw.ask("brief", ask(1)))  # still wants the batch
+    await asyncio.wait_for(uploading.wait(), 3)
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    journal = CallJournal(db, await started(conn, "job"))
+    in_batch, reading, go = journal.in_batch, asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):  # waiting for a connection, say
+        reading.set()
+        await go.wait()
+        return await in_batch(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "in_batch", paused)
+    job = asyncio.create_task(Tonight(gw.gate, journal, deadline=None).ask("brief", ask(0)))
+    await asyncio.wait_for(reading.wait(), 3)
+    upload.set()
+    await until(lambda: looks)  # its first look made: the next in a minute
+    anthropic.end("msgbatch_1")
+    go.set()
+    assert (await asyncio.wait_for(job, 3)).usage.service_tier == "batch"
+    assert (await asyncio.wait_for(kept, 3)).usage.service_tier == "batch"
+    assert anthropic.calls == [] and len(anthropic.batches) == 1
+    await gw.close()
+
+
+async def test_a_batch_given_up_unfound_is_not_followed_by_a_call_that_read_its_row_before(
+    conn: Session, db, monkeypatch
+):
+    """A dead run's batch goes by its staged reference; recovery looks for it through its
+    window, does not find it, and settles its row as may have been made. A job's call that read
+    the row before then goes as a normal call: the batch, made after all, is not followed again,
+    so its reply is not taken on a row settled without it (its charge and output lost)."""
+    client = OpenAIBatches()
+    client.creating = [(True, lost())]
+    client.responses = SimpleNamespace(create=SdkClient(openai_response(GOOD)).responses.create)
+    gw, _, clock = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
+    gw.batchers["openai"].find_delays = (30.0,)  # the run dies while it looks
+    asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    await until(lambda: "batch_1" in client.made)  # made, its reply lost
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    await gw.close()
+
+    client.misses = 100  # recovery's lookups miss it
+    later, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client, clock)
+    later.batchers["openai"].find_seconds = 0.3
+    journal = CallJournal(db, await started(conn, "job"))
+    in_batch, read, go = journal.in_batch, asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        row = await in_batch(*args, **kwargs)
+        read.set()
+        await go.wait()
+        return row
+
+    monkeypatch.setattr(journal, "in_batch", paused)
+    job = asyncio.create_task(Tonight(later.gate, journal, deadline=None).ask("brief", ask(1)))
+    await asyncio.wait_for(read.wait(), 3)
+    await later.recover()
+    await asyncio.wait_for(later.settle(), 3)  # recovery's task over: settled as may have been
+    listings, client.misses = client.listings, 0  # a lookup now would find it
+    client.end("batch_1")
+    go.set()
+    assert (await asyncio.wait_for(job, 3)).usage.service_tier == "default"
+    assert client.listings == listings  # not looked for again
+    staged, normal = await calls(conn)
+    assert staged["error"].startswith("provider: the batch may have been made")
+    assert (normal["batch_id"], normal["answered"]) == (None, True)
+    await later.close()
+
+
+async def test_a_settled_batchs_answer_is_shared_with_another_item_before_its_call_saves_it(
+    conn: Session, db, monkeypatch
+):
+    """A live item's batch has settled and its call is still saving the answer, when another
+    item asks the same request: it waits on that call's flight and shares the answer, rather
+    than paying for it again."""
+    run = await started(conn, "nightly", alive=True)
+    journal = CallJournal(db, run)
+    gw, anthropic, _, _ = batching(journal)
+    accept, accepting, go = journal.accept, asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        accepting.set()
+        await go.wait()
+        return await accept(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "accept", paused)
+    with working(a_work_item(await item_of(conn, run))):
+        first = asyncio.create_task(gw.ask("brief", ask(1)))
+    await asyncio.wait_for(accepting.wait(), 3)
+    other = await started(conn, "nightly", alive=True)
+    door = Tonight(gw.gate, CallJournal(db, other))
+    with working(a_work_item(await item_of(conn, other))):
+        second = asyncio.create_task(door.ask("brief", ask(1)))
+    await asyncio.sleep(0.05)
+    go.set()
+    assert (await asyncio.wait_for(first, 3)).usage.service_tier == "batch"
+    shared = await asyncio.wait_for(second, 3)
+    assert shared.usage.reused and shared.usage.cost == 0.0 and shared.usage.service_tier == "batch"
+    assert (len(anthropic.batches), anthropic.calls) == (1, [])
+    (row,) = await (await conn.execute("SELECT id, output FROM inference_calls")).fetchall()
+    assert shared.usage.source_call_id == row["id"] and row["output"] is not None
+    await gw.close()
+
+
+async def test_two_items_asking_one_request_at_once_pay_for_one_normal_call(conn: Session, db):
+    """Two items' calls without a deadline ask the same request at once: one asks, the other
+    waits on its flight and is given its answer, at no cost and on its row."""
+    gate = batching(CallJournal(db))[0].gate
+    doors = [
+        Tonight(gate, CallJournal(db, await started(conn, "job")), deadline=None) for _ in range(2)
+    ]
+    answers = await asyncio.gather(*(d.ask("brief", ask(1)) for d in doors))
+    anthropic = gate.providers["anthropic"]
+    assert isinstance(anthropic, BatchingProvider) and len(anthropic.calls) == 1
+    assert sorted(a.usage.cost for a in answers) == [0.0, 0.001]
+    (row,) = await (await conn.execute("SELECT id, output FROM inference_calls")).fetchall()
+    assert {a.usage.source_call_id for a in answers} == {row["id"]} and row["output"] is not None
+    await gate.close()
+
+
+async def test_a_call_asked_again_after_its_lease_was_lost_waits_on_its_batch_with_no_read(
+    conn: Session, db, monkeypatch
+):
+    """An item's call waiting on its batch is cancelled (its lease lost); the item, taken back,
+    asks again: it finds the batch on its row, followed here, and waits on its request there,
+    which outlived the cancelled call: no provider read of its own, no second request."""
+    run = await started(conn, "nightly", alive=True)
+    journal = CallJournal(db, run)
+    gw, anthropic, _, _ = batching(journal, hold=True)
+    results, read = anthropic.results, []
+    in_batch, found = journal.in_batch, asyncio.Event()
+
+    async def counted(batch_id):
+        read.append(batch_id)
+        return await results(batch_id)
+
+    async def finds(*args, **kwargs):
+        row = await in_batch(*args, **kwargs)
+        if row is not None:
+            found.set()  # the call decides on it before it next waits
+        return row
+
+    monkeypatch.setattr(anthropic, "results", counted)
+    monkeypatch.setattr(journal, "in_batch", finds)
+    item = a_work_item(await item_of(conn, run))
+    with working(item):
+        asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    await until(batch_recorded(conn))
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    with working(item):
+        again = asyncio.create_task(gw.ask("brief", ask(1)))
+    await asyncio.wait_for(found.wait(), 3)
+    anthropic.end("msgbatch_1")
+    answer = await asyncio.wait_for(again, 3)
+    assert answer.usage.service_tier == "batch" and read == ["msgbatch_1"]
+    assert len(anthropic.batches) == 1 and anthropic.calls == []
+    (row,) = await (await conn.execute("SELECT id, output FROM inference_calls")).fetchall()
+    assert answer.usage.source_call_id == row["id"] and row["output"] is not None
+    await gw.close()
+
+
+async def test_a_call_without_a_deadline_waiting_on_a_batched_request_looks_once_then_pays(
+    conn: Session, db, monkeypatch
+):
+    """A nightly's call waits on its batch, between looks; a job's call for the same request
+    waits on that call's flight only as long as the batch's next look, which it wakes, and,
+    the batch not ended, rechecks the saved answers and pays for a normal call of its own,
+    while the nightly's call waits on."""
+    gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
+    gw.batchers["anthropic"].poll = 60.0
+    status, looks = anthropic.status, []
+
+    async def counted(batch_id):
+        looks.append(batch_id)
+        return await status(batch_id)
+
+    monkeypatch.setattr(anthropic, "status", counted)
+    asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    await until(batch_recorded(conn))
+    await until(lambda: looks)  # its first look made: the next in a minute
+    job = Tonight(gw.gate, CallJournal(db, await started(conn, "job")), deadline=None)
+    answer = await asyncio.wait_for(job.ask("brief", ask(1)), 3)
+    assert answer.usage.service_tier is None and len(anthropic.calls) == 1
+    assert looks == ["msgbatch_1"] * 2  # the job's one look
+    assert not asked.done()
+    anthropic.end("msgbatch_1")
+    (batch,) = gw.gate.batches.values()
+    batch.woken.set()  # its next look, now
+    assert (await asyncio.wait_for(asked, 3)).usage.service_tier == "batch"
+    await gw.close()
+
+
+@pytest.mark.parametrize("stopped", ["uploading", "opening its rows"])
+async def test_a_batch_whose_every_call_stopped_waiting_before_it_is_made_is_not_made(
+    conn: Session, db, monkeypatch, stopped
+):
+    """Its only call is cancelled while its file uploads, or while its rows open: the upload
+    finishes, and the batch is not created, as no one would read its replies; rows opened for it
+    are settled unbilled."""
+    client = OpenAIBatches()
+    journal = CallJournal(db, await started(conn, "nightly"))
+    pausing, go = asyncio.Event(), asyncio.Event()
+    if stopped == "uploading":
+        upload = client.files.create
+
+        async def slow(**kwargs):
+            pausing.set()
+            await go.wait()
+            return await upload(**kwargs)
+
+        client.files.create = slow
+    else:
+        start_many = journal.start_many
+
+        async def slow(calls, batch_id=None, opened=None):
+            ids = await start_many(calls, batch_id, opened)
+            pausing.set()
+            await go.wait()
+            return ids
+
+        monkeypatch.setattr(journal, "start_many", slow)
+    gw, _, _ = openai_batching(journal, client)
+    asked = asyncio.create_task(gw.ask("brief", ask(1)))
+    await asyncio.wait_for(pausing.wait(), 3)
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    go.set()
+    await asyncio.wait_for(gw.settle(), 3)
+    assert client.uploaded and client.made == {}
+    rows = [(c["error"], c["cost"]) for c in await calls(conn)]
+    unwanted = ("provider: the batch was not made: no call waits on it", 0.0)
+    assert rows == ([] if stopped == "uploading" else [unwanted])
+    await gw.close()
