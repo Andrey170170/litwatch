@@ -61,12 +61,14 @@ normal call), sends, validates and saves alone, while every call for the request
 normal calls included, so two items asking one question at once pay once. The first call gets the flight's outcome
 as it is (its answer at its cost, or its error); every other is given only a validated answer, at no cost and on the
 flight's row, as a reused one, and on anything else (a refusal, a truncation, an invalid reply, an account error)
-asks again, reading the journal afresh. A flight outlives its callers once it has paid: when the last stops waiting
-(its lease lost, `serve` stopping), a flight still reading or with its request still held is cancelled, the request
-never sent, but one whose normal call has gone out, or whose request is in a batch past the check before its creation
-(below) or in a batch it found, runs on to saving its answer, which the next call joins or reads; its charge is on
-its item's run and row, and a run already closed is retallied with it. With no caller left
-it never starts paying, and the service's stop cancels the flights still running. A call without a deadline waits
+asks again, reading the journal afresh. A flight with no caller left (its callers' leases lost, `serve` stopping)
+starts nothing new: no reservation, row, send or retry, no request handed to a batch, no normal call after a batch;
+what it already started runs to its end and is saved, which the next call joins or reads. Its last caller to stop
+waiting while its request is still held takes the request out, never sent; a request already taken into a batch is
+waited for, and the batch is not created if none of its requests' flights still has a caller (below). A call whose
+caller stopped waiting is charged on that caller's run and row: the caller waits for the flight's journal write under
+way, and each write after it retallies the run with it, whether the run is open, closed or left by a lost lease. The
+service's stop cancels the flights still running. A call without a deadline waits
 no longer than one look would (batches, below). An evaluation's calls take no flight.
 Providers: `anthropic` (prompt caching, cost from a price table), `openrouter`, and `openai` (OpenAI's own API on the
 owner's credit: the Responses API with a strict schema, the system prompt cached, cost from a price table; no role is

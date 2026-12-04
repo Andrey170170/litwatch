@@ -116,7 +116,7 @@ class BatchJournal(Protocol):
         self, batch_id: str, answers: dict[str, CallOutcome], *, rest: str | None = None
     ) -> None: ...
     async def adopted(self, reference: str, batch_id: str) -> None: ...
-    async def batch_rows(self, batch: int) -> list[dict[str, Any]]: ...
+    async def batch_rows(self, batch: int) -> dict[str, Any]: ...
     async def unsent(
         self, call_ids: list[int], outcome: CallOutcome, *, account: str | None = None
     ) -> None: ...
@@ -184,9 +184,9 @@ def _size(request: Request) -> int:
 class Held:
     """A request handed to a batcher, from then to its batch's creation: its future, the calls
     waiting on it, each as whether it still wants the answer (`askers`: a flight, whether it
-    still has a caller), and the batch it was taken into (`batch`). The pre-create check: a
-    request no call waits on is not sent, a batch none of whose requests is wanted is not
-    made."""
+    still has a caller), the batcher holding it (`holder`, which takes it out), and the batch it
+    was taken into (`batch`). The pre-create check: a request no call waits on is not sent, a
+    batch none of whose requests is wanted is not made."""
 
     key: str
     role: RoleConfig
@@ -194,12 +194,9 @@ class Held:
     start: CallStart  # its row, opened as its batch is created
     size: int
     future: asyncio.Future[Answered]
+    holder: Batcher
     askers: list[Callable[[], bool]] = field(default_factory=list)
     batch: Batch | None = None
-
-    @property
-    def waiters(self) -> int:
-        return len(self.askers)
 
     def wanted(self) -> bool:
         return any(asks() for asks in self.askers)
@@ -226,7 +223,7 @@ class Batch:
     lookers: list[asyncio.Future[None]] = field(default_factory=list)
     woken: asyncio.Event = field(default_factory=asyncio.Event)
     sending: bool = False
-    # Its creation asked for (past the pre-create check): from then it may be made, and paid for.
+    # Its creation asked for (past the pre-create check): from then it may be made.
     creating: bool = False
     cancelled: bool = False
     # Known by its staged reference: when looking for it ends (monotonic), from when its
@@ -272,7 +269,7 @@ async def looked[T](at: Held | Batch, answer: Awaitable[T]) -> T | None:
 async def _wanted(
     held: Held | None,
     answer: Awaitable[Answered],
-    gone: Callable[[Held], None] | None = None,
+    gone: Callable[[Held], object] | None = None,
     *,
     wanted: Callable[[], bool] | None = None,
 ) -> Answered:
@@ -383,7 +380,7 @@ class Batcher:
         if not self.open():
             return None
         future = asyncio.get_running_loop().create_future()
-        held = self._held[key] = Held(key, role, request, start, _size(request), future)
+        held = self._held[key] = Held(key, role, request, start, _size(request), future, self)
         self._joined = time.monotonic()
         if self._flusher is None or self._flusher.done():
             self._flusher = asyncio.create_task(
@@ -392,13 +389,16 @@ class Batcher:
             self._flusher.add_done_callback(self._collecting_ended)
         if where is not None:
             where(held)
-        return await _wanted(held, asyncio.shield(future), self._unheld, wanted=wanted)
+        return await _wanted(held, asyncio.shield(future), self.unhold, wanted=wanted)
 
-    def _unheld(self, held: Held) -> None:
-        """No call waits on `held` any more: still held, it is taken out, never sent."""
-        if self._held.get(held.key) is held:
-            del self._held[held.key]
-            held.future.cancel()
+    def unhold(self, held: Held) -> bool:
+        """`held` taken out, never sent, if it is still held (not yet taken into a batch): whether
+        it was. At once, so no batch takes it meanwhile."""
+        if self._held.get(held.key) is not held:
+            return False
+        del self._held[held.key]
+        held.future.cancel()
+        return True
 
     def adopt(self, identity: int, name: str, deadline: datetime) -> Batch:
         """Follow the batch of identity `identity`, going by `name` as its row was read, found
@@ -419,11 +419,11 @@ class Batcher:
         by its staged reference, it is looked for from then, for the whole window."""
         if (journal := self.journal) is not None and (identity := batch.identity) is not None:
             rows = await self._journalled("batch rows", lambda: journal.batch_rows(identity))
-            if not rows or any(r["given_up"] for r in rows):
+            if rows["batch_id"] is None or rows["given_up"]:
                 log.info("batch %s was given up on; not followed again", batch.name)
                 self._answer(batch, {})
                 return
-            batch.name = rows[0]["batch_id"]
+            batch.name = rows["batch_id"]
         if batch.name is not None and batch.name.startswith(STAGED):
             batch.find_until = time.monotonic() + self.find_seconds
         await self._follow(batch)

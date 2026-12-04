@@ -13,12 +13,11 @@ charge stands whatever becomes of its item's lease; and bounded (`DatabaseGate.r
 step has every call in flight at once, and their units queue for half the pool rather than take it
 all. A run's cost and calls by role are derived from its rows under its `retally` lock (`tally`), by
 its close and by each batch settlement that reaches it alike, so whichever writes last has seen
-every row. A normal call's charge (`record`, a charged `reject`) is written under that lock taken
-shared, so a close waits for it, and one that lands on a run already closed (its call outlived its
-item, `llm.gateway.Flight`) retallies the run in the same unit. A batch settlement commits its
-calls' outcomes, what the provider said with them and the totals of the runs it reached in one unit,
-which takes those runs' `retally` locks (in the gate's order) as it opens, before it touches a row
-(`_settling`)."""
+every row; and by a call's write made once the call that started it stopped waiting (`retally`: its
+row's opening, its charge or its failure, `llm.gateway.Flight`), in the write's own unit, as its
+run's close may have come before it. A batch settlement commits its calls' outcomes, what the
+provider said with them and the totals of the runs it reached in one unit, which takes those runs'
+`retally` locks (in the gate's order) as it opens, before it touches a row (`_settling`)."""
 
 from __future__ import annotations
 
@@ -149,32 +148,24 @@ class CallJournal:
             async with self.db.write(f"journal: {name}", locks=locks, bounded=True) as unit:
                 yield unit
 
-    async def _charge(self, name: str, query: LiteralString, params: dict[str, Any]) -> None:
-        """A write of a call's charge, `query` with its `c` CTE: under its run's `retally` lock,
-        shared, so the run's close tallies before or after it, never during. Its run already
-        closed, the charge retallies the run, in the same unit, its row locked first so two such
-        retallies take turns. An open run costs one shared advisory lock and one read of the
-        run's row by its key, in the write's statement."""
-        run = self.run_id
-        closed = (
-            f"WITH {query} SELECT EXISTS (SELECT 1 FROM runs WHERE id = %(run)s "
-            "AND finished_at IS NOT NULL) AS closed"
-        )
-        shared = [("retally", run)] if run is not None else []
-        with bookkeeping(GATE):
-            async with self.db.write(f"journal: {name}", shared=shared, bounded=True) as unit:
-                found = await (await unit.execute(closed, params | {"run": run})).fetchone()
-                if run is not None and found is not None and found["closed"]:
-                    await unit.execute(
-                        "SELECT 1 FROM runs WHERE id = %(run)s FOR UPDATE", {"run": run}
-                    )
-                    await tally(unit, run)
-
-    async def _write(self, name: str, query: Query, params: Any = None) -> list[dict[str, Any]]:
-        """A write, in a write unit of its own; the rows it returns, if any."""
-        async with self._writing(name) as unit:
+    async def _write(
+        self, name: str, query: Query, params: Any = None, *, retally: bool = False
+    ) -> list[dict[str, Any]]:
+        """A write, in a write unit of its own; the rows it returns, if any. With `retally`, the
+        unit retallies the journal's run after it, under the run's `retally` lock."""
+        async with self._retallying(name, retally) as unit:
             cur = await unit.execute(query, params)
             return await cur.fetchall() if cur.description else []
+
+    @asynccontextmanager
+    async def _retallying(self, name: str, retally: bool) -> AsyncGenerator[WriteUnit]:
+        """A write unit; with `retally`, holding the run's `retally` lock, which retallies the
+        run once the block's writes are done."""
+        run = self.run_id if retally else None
+        async with self._writing(name, [] if run is None else [("retally", run)]) as unit:
+            yield unit
+            if run is not None:
+                await tally(unit, run)
 
     async def cached(self, key: str) -> dict[str, Any] | None:
         if not self.reuses:
@@ -187,9 +178,10 @@ class CallJournal:
             {"key": key, "any": not self.observes},
         )
 
-    async def start(self, call: CallStart) -> int:
-        """A call about to be sent: its row, before any reply."""
-        (call_id,) = await self.start_many([call])
+    async def start(self, call: CallStart, *, retally: bool = False) -> int:
+        """A call about to be sent: its row, before any reply; with `retally`, its run's totals
+        retallied with it (`_write`)."""
+        (call_id,) = await self.start_many([call], retally=retally)
         return call_id
 
     async def start_many(
@@ -197,12 +189,15 @@ class CallJournal:
         calls: list[CallStart],
         batch_id: str | None = None,
         opened: Callable[[list[int]], None] | None = None,
+        *,
+        retally: bool = False,
     ) -> list[int]:
         """The rows of calls of distinct requests, in their order, opened in one statement, so
         all are or none is; with `batch_id`, naming the batch they go out in (its staged
         reference, before it has an id). `opened` is given their ids before they are
-        committed, so whatever it records is there before another unit can read them."""
-        async with self._writing("start") as unit:
+        committed, so whatever it records is there before another unit can read them. With
+        `retally`, the journal's run's totals are retallied with them (`_write`)."""
+        async with self._retallying("start", retally) as unit:
             cur = await unit.execute(
                 "INSERT INTO inference_calls "
                 "(run_id, work_id, operation, request_key, usage, paper_id, reserved, batch_id) "
@@ -268,19 +263,21 @@ class CallJournal:
             {"key": key, "kept": RESULTS_KEPT, "me": work_id},
         )
 
-    async def batch_rows(self, batch: int) -> list[dict[str, Any]]:
-        """The rows of the batch of identity `batch`: each with the name the batch goes by now
-        (`batch_id`: its staged reference, or its id) and whether it was settled as may have
-        been made (`given_up`: looked for and not found, or its creation's outcome unknown and
-        no way to find it), which all its rows have alike. Read once, as the batch is adopted
+    async def batch_rows(self, batch: int) -> dict[str, Any]:
+        """The rows of the batch of identity `batch`, summed up: the name the batch goes by now
+        (`batch_id`: its staged reference, or its id; None when it has no rows) and whether any
+        was settled as may have been made (`given_up`: looked for and not found, or its
+        creation's outcome unknown and no way to find it). Read once, as the batch is adopted
         (`llm.batches.Batcher.adopt`)."""
-        return await self._all(
+        (row,) = await self._all(
             "batch rows",
-            "SELECT c.batch_id, coalesce(c.error LIKE %(gone)s, false) AS given_up "
+            "SELECT min(c.batch_id) AS batch_id, "
+            "coalesce(bool_or(c.error LIKE %(gone)s), false) AS given_up "
             "FROM inference_calls c "
             "WHERE c.batch_id = (SELECT f.batch_id FROM inference_calls f WHERE f.id = %(batch)s)",
             {"gone": f"{MAY_HAVE_BEEN_MADE}%", "batch": batch},
         )
+        return row
 
     async def open_batches(self, batches: list[int] | None = None) -> list[dict[str, Any]]:
         """The batches with calls not yet settled (of the identities `batches`, else all): each
@@ -388,18 +385,19 @@ class CallJournal:
                     {"provider": account, "account": stored(outcome.error)},
                 )
 
-    async def record(self, call_id: int, usage: Usage) -> None:
+    async def record(self, call_id: int, usage: Usage, *, retally: bool = False) -> None:
         """A normal call's reply came: its accounting, whether or not the answer is usable, and
         that the provider replied, unless the reply is shared from another call's. A failure's
         charge is its `reject`'s."""
         replied = self.observes and not usage.reused
-        await self._charge(
+        await self._write(
             "record",
-            "c AS (UPDATE inference_calls SET usage = %(usage)s, "
+            "WITH c AS (UPDATE inference_calls SET usage = %(usage)s, "
             "responded_at = clock_timestamp() WHERE id = %(id)s "
             "RETURNING usage->>'via' AS via, %(replied)s AS replied, responded_at), "
-            f"{_REPLIED}",
+            f"{_REPLIED} SELECT 1",
             {"usage": Jsonb(usage.model_dump(mode="json")), "id": call_id, "replied": replied},
+            retally=retally,
         )
 
     async def account_error(self, provider: str, error: str) -> None:
@@ -432,11 +430,12 @@ class CallJournal:
         *,
         account: str | None = None,
         usage: Usage | None = None,
+        retally: bool = False,
     ) -> None:
         """The call got no usable answer, on its row unless that is settled already; with
         `usage`, what the failure was charged, accounted for in the same write and not a reply
         (`record`); with `account`, that provider refused it for the account, which is observed
-        with it (`observes`)."""
+        with it (`observes`); with `retally`, its run's totals retallied with it (`_write`)."""
         account = account if self.observes else None
         charged = ", usage = %(usage)s, responded_at = clock_timestamp()" if usage else ""
         update = (
@@ -444,19 +443,19 @@ class CallJournal:
             "WHERE id = %(id)s AND output IS NULL AND error IS NULL"
         )
         observed = _ACCOUNT_ERROR.format(source="FROM c")
-        params = {
-            "error": stored(error),
-            "reply": reply and stored(reply, None),
-            "id": call_id,
-            "provider": account,
-            "account": stored(error),
-            "usage": Jsonb(usage.model_dump(mode="json")) if usage else None,
-        }
-        written = f"c AS ({update} RETURNING id)" + (f", o AS ({observed})" if account else "")
-        if usage:  # a charge: its run's totals take it
-            await self._charge("reject", written, params)
-        else:
-            await self._write("reject", f"WITH {written} SELECT 1", params)
+        await self._write(
+            "reject",
+            f"WITH c AS ({update} RETURNING id), o AS ({observed}) SELECT 1" if account else update,
+            {
+                "error": stored(error),
+                "reply": reply and stored(reply, None),
+                "id": call_id,
+                "provider": account,
+                "account": stored(error),
+                "usage": Jsonb(usage.model_dump(mode="json")) if usage else None,
+            },
+            retally=retally,
+        )
 
     async def refused(self, key: str, paper_id: str | None) -> bool:
         """Whether a call of this identical request about the paper was refused, in any run

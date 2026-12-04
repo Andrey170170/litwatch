@@ -18,7 +18,7 @@ from litwatch.config import Config, Models, RoleConfig
 from litwatch.core import FAILED_RUNS, Cause, Fit, Verdict
 from litwatch.gates import work as work_gate
 from litwatch.jobs.context import model_run
-from litwatch.llm import ModelGate, Request
+from litwatch.llm import ModelGate, ProviderError, Request
 from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
 from litwatch.llm.openai import OpenAIProvider
@@ -459,6 +459,43 @@ async def test_a_call_cancelled_waiting_for_its_providers_limit_releases_its_res
     await gate.close()
 
 
+async def test_a_flight_left_by_its_caller_does_not_reserve_for_a_retry(conn: Session, db):
+    """Under a ceiling, a call's first attempt fails, worth another, after its only caller was
+    cancelled: its flight, with no caller left, starts no retry, so it reserves nothing for one,
+    and the ceiling, nearly spent, is not marked reached for the live calls after it."""
+    sent, failing = [], asyncio.Event()
+
+    class Failing(ScriptedProvider):
+        async def complete(self, role, request):
+            sent.append(request)
+            await failing.wait()
+            raise ProviderError("overloaded", transient=True)
+
+    gate = ModelGate(
+        Models(brief=HAIKU), {"anthropic": Failing("anthropic", respond)}, retry_delays=(0.0,)
+    )
+    door = gate.on(CallJournal(db, await started(conn, "job")))
+    room = ceilings.Ceiling(1.0, {})
+    with spending(ceiling=room):
+        asked = asyncio.create_task(door.ask("brief", ask(1)))
+
+    async def flying() -> bool:
+        return bool(sent)
+
+    await until(flying, "its first attempt sent")
+    room.left = -1.0  # nothing left for another attempt
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    failing.set()
+
+    async def ended() -> bool:
+        return not gate.flights
+
+    await until(ended, "its flight ended")
+    assert len(sent) == 1 and not room.reached and room.in_flight == 0
+    await gate.close()
+
+
 async def test_a_call_whose_row_could_not_be_opened_gives_its_reservation_back(
     conn: Session, db, monkeypatch
 ):
@@ -469,7 +506,7 @@ async def test_a_call_whose_row_could_not_be_opened_gives_its_reservation_back(
     gate = ModelGate(Models(brief=HAIKU), {"anthropic": held}, retry_delays=())
     journal = CallJournal(db, await started(conn, "job"))
 
-    async def down(call):
+    async def down(call, **_):
         raise OSError("the database went away")
 
     monkeypatch.setattr(journal, "start", down)
