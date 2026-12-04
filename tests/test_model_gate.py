@@ -493,8 +493,9 @@ async def test_a_cancelled_calls_normal_send_is_cancelled_with_it_and_reserves_n
     assert flight.task.done() and not gate.flights
     failing.set()
     assert len(sent) == 1 and not room.reached and room.in_flight == 0
-    (opened,) = await rows(conn, "SELECT count(*) AS n FROM inference_calls")
-    assert opened["n"] == 1  # the cancelled send's, left open as on main
+    (opened,) = await rows(conn, "SELECT output, error, usage FROM inference_calls")
+    # the cancelled send's, left open as on main; no retry opened another
+    assert opened["output"] is None and opened["error"] is None and opened["usage"]["cost"] is None
     await gate.close()
 
 

@@ -186,8 +186,9 @@ class Held:
     waiting on it, each as whether it still wants the answer (`askers`: a flight, whether it
     still has a caller), the batcher holding it (`holder`, which takes it out), and who is told
     of the batch it is taken into (`where`: its flight, as the batch's contents are fixed). The
-    pre-create check: a request no call waits on is not sent, a batch none of whose requests is
-    wanted is not made."""
+    pre-create check: a batch none of whose requests is wanted is not made. A request is spared
+    on its own only while held (its flight's starter leaving takes it out); once its batch's
+    contents are fixed, it is sent with them whenever another of them is wanted."""
 
     key: str
     role: RoleConfig

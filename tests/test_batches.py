@@ -2635,7 +2635,10 @@ async def test_a_call_whose_look_fails_takes_the_answer_saved_meanwhile_not_a_no
         await go.wait()
         return row
 
+    looked: list[str] = []
+
     async def failing(batch_id):
+        looked.append(batch_id)
         raise ProviderError("500 Internal Server Error")
 
     monkeypatch.setattr(journal, "in_batch", paused)
@@ -2647,6 +2650,7 @@ async def test_a_call_whose_look_fails_takes_the_answer_saved_meanwhile_not_a_no
     monkeypatch.setattr(anthropic, "status", failing)  # the job's look fails to read it
     go.set()
     answer = await asyncio.wait_for(asking, 3)
+    assert looked  # the batch's status read failed
     assert answer.usage.reused and answer.usage.cost == 0.0 and anthropic.calls == []
     assert len(await calls(conn)) == 1  # one row, one charge
     await recovering.close()
