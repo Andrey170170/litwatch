@@ -532,19 +532,21 @@ async def test_a_call_on_a_provider_without_batches_looks_for_no_batch(
     conn: Session, db, monkeypatch
 ):
     """Under a deadline, an OpenRouter call goes out at once: no batch of its provider can hold
-    its request, so the journal is not asked for one."""
+    its request, so the journal is asked for its saved answer only, not for a batch."""
     openrouter = ScriptedProvider("openrouter", respond)
     role = RoleConfig(provider="openrouter", model="lab/model")
     gate = ModelGate(Models(brief=role), {"openrouter": openrouter}, CallJournal(db))
     journal, looked = CallJournal(db, await started(conn, "nightly")), []
+    lookup = journal.lookup
 
-    async def in_batch(key, work_id):
-        looked.append(key)
+    async def counted(keys, me, *, batched=()):
+        looked.append(list(batched))
+        return await lookup(keys, me, batched=batched)
 
-    monkeypatch.setattr(journal, "in_batch", in_batch)
+    monkeypatch.setattr(journal, "lookup", counted)
     with spending(deadline=tonight()):
         assert (await gate.on(journal).ask("brief", ask(1))).value.yes
-    assert looked == [] and len(openrouter.calls) == 1
+    assert looked == [[]] and len(openrouter.calls) == 1
     await gate.close()
 
 
