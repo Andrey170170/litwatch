@@ -24,7 +24,7 @@ RULES = word.Rules(automatic_deep=False)
 
 async def main(fixture: Path, slug: str) -> None:
     ids = [item["id"] for item in json.loads(fixture.read_text())]
-    async with DatabaseGate(config.database_url(), min_size=1, max_size=1) as db:
+    async with DatabaseGate(config.database_url()) as db:
         async with db.read("taxonomy") as unit:
             tree = await taxonomy_store.load(unit)
         assert tree is not None  # the stack's seed saved one

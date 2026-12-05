@@ -10,8 +10,9 @@ serving them.
 The item decides what to do with its pass under the pass's row lock, and claims it as every
 worker does (`decide`); a pass worked inline (the nightly) retires its item as it ends
 (`done`, `failed`). As in the queue before: due passes run in `claim`'s order of priorities,
-text passes a wave's width at once, and Deep passes one at a time (`_admission`). A paper
-brought back after a withdrawal has its passes submitted again (`submit_restored`)."""
+text passes as many at once as the passes lane admits, and Deep passes one at a time
+(`_admission`). A paper brought back after a withdrawal has its passes submitted again
+(`submit_restored`)."""
 
 from __future__ import annotations
 
@@ -31,7 +32,6 @@ from litwatch.core.fulltext import (
     TEXT_PRIORITY,
     TEXT_REQUEST_PRIORITY,
     TEXT_WAIT,
-    TEXT_WAVE,
     UNSTARTED,
     DeepPass,
     PassKind,
@@ -59,10 +59,10 @@ def work_kind(kind: PassKind) -> str:
 
 
 def _admission(kind: PassKind, pass_id: int) -> str | None:
-    """Which items a pass's item is admitted one at a time with: a text pass's spread over
-    `TEXT_WAVE` slots by its id, so the service works as many text passes at once as a wave
-    did; Deep passes one at a time, by their kind."""
-    return None if kind == PassKind.DEEP else f"{TEXT_WORK}:{pass_id % TEXT_WAVE}"
+    """Which items a pass's item is admitted one at a time with: a text pass's with none but
+    itself, so any due text passes run, up to the passes lane's capacity (`core.work.lane`);
+    Deep passes one at a time, by their kind."""
+    return None if kind == PassKind.DEEP else f"{TEXT_WORK}:{pass_id}"
 
 
 async def submit(

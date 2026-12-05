@@ -21,7 +21,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from litwatch.core.work import ItemState, Outcome, WorkItem
+from litwatch.core.work import ItemState, Outcome, WorkItem, lane
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored
 
@@ -63,6 +63,16 @@ _TAKEN = "(lasting OR state <> 'ended')"
 _WANTED = (
     "CASE WHEN resubmitted THEN LEAST(not_before, COALESCE(%(at)s::timestamptz, now())) "
     "ELSE COALESCE(%(at)s::timestamptz, now()) END"
+)
+
+
+# Whether pending item `w` may be admitted as things stand: no item of its admission runs, and its
+# lane runs fewer items than its capacity. `take` makes sure of the lane under the lane's lock.
+_ADMITTED = (
+    "NOT EXISTS (SELECT 1 FROM work_items r WHERE r.admission = w.admission "
+    "AND r.state = 'running') "
+    "AND w.lane IN (SELECT l.name FROM lanes l WHERE l.capacity > "
+    "(SELECT count(*) FROM work_items r WHERE r.lane = l.name AND r.state = 'running'))"
 )
 
 
@@ -126,8 +136,9 @@ async def submit(
     _ensure: bool = False,
 ) -> WorkItem:
     """Submit the work `key` of `kind`, to run no earlier than `not_before` (now when not
-    given), admitted one at a time per `admission` (its kind when not given), in line among the
-    items due by `priority`, the lowest first (`take`). Returns the item.
+    given), in its kind's lane (`core.work.lane`), admitted one at a time per `admission` (its
+    kind when not given), in line among the items due by `priority`, the lowest first (`take`).
+    Returns the item.
 
     A key is the work within its kind (a pass's id, an integration's name). A submission whose
     key is still open is the same item, and its scope stays: a pending one is brought forward
@@ -149,6 +160,7 @@ async def submit(
         "scope": Jsonb({} if scope is None else scope),
         "at": not_before,
         "admission": kind if admission is None else admission,
+        "lane": lane(kind),
         "lasting": lasting,
         "priority": priority,
     }
@@ -166,10 +178,10 @@ async def submit(
         if row is None:
             inserted = await (
                 await unit.execute(
-                    "INSERT INTO work_items (kind, key, scope, not_before, admission, lasting, "
-                    "priority) VALUES (%(kind)s, %(key)s, %(scope)s, "
-                    "COALESCE(%(at)s::timestamptz, now()), %(admission)s, %(lasting)s, "
-                    "%(priority)s) "
+                    "INSERT INTO work_items (kind, key, scope, not_before, admission, lane, "
+                    "lasting, priority) VALUES (%(kind)s, %(key)s, %(scope)s, "
+                    "COALESCE(%(at)s::timestamptz, now()), %(admission)s, %(lane)s, "
+                    "%(lasting)s, %(priority)s) "
                     f"ON CONFLICT (kind, key) WHERE {_TAKEN} DO NOTHING RETURNING {_COLUMNS}",
                     params,
                 )
@@ -386,29 +398,47 @@ async def take(
 ) -> WorkItem | None:
     """Claim the pending item of `kinds` (and of a kind in `keys`, only those keys) that is due,
     of the lowest `priority`, then the one that has waited longest past its `not_before`, whose
-    admission has no item running. None when there is none. Two processes claiming for
-    one admission at once: the later waits for the earlier's commit, then fails on
-    `work_items_admitted`. The lease it is given is stamped by `stamp`, in the same unit: this
-    statement may have waited for that admission."""
-    row = await (
+    admission has no item running and whose lane runs fewer items than its capacity. None when
+    there is none.
+
+    The item found, its lane's row is locked, and the lane's running items counted again in a
+    statement of their own, which sees a claim committed while it waited for the lock: two
+    processes claiming in one lane at once take turns, and the later, finding the lane full,
+    claims nothing. Two claiming for one admission: the later fails on `work_items_admitted`.
+    The lease it is given is stamped by `stamp`, in the same unit: this claim may have waited
+    for its lane or its admission."""
+    params = {**_serving(kinds, keys), "lease": lease}
+    found = await (
         await unit.execute(
-            f"""
-            WITH next AS (
-                SELECT id FROM work_items w
-                WHERE {_served("w")} AND state = 'pending' AND not_before <= now()
-                  AND NOT EXISTS (SELECT 1 FROM work_items r
-                                  WHERE r.admission = w.admission AND r.state = 'running')
-                ORDER BY priority, not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED
-            )
-            UPDATE work_items SET state = 'running', lease_token = gen_random_uuid(),
-                                  lease_until = now() + %(lease)s,
-                                  attempts = attempts + 1, resubmitted = false
-            WHERE id = (SELECT id FROM next) RETURNING {_COLUMNS}
-            """,
-            {**_serving(kinds, keys), "lease": lease},
+            f"SELECT id, lane FROM work_items w WHERE {_served('w')} AND state = 'pending' "
+            f"AND not_before <= now() AND {_ADMITTED} "
+            "ORDER BY priority, not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            params,
         )
     ).fetchone()
-    return _item(row) if row else None
+    if found is None:
+        return None
+    await unit.execute("SELECT 1 FROM lanes WHERE name = %s FOR NO KEY UPDATE", (found["lane"],))
+    room = await (
+        await unit.execute(
+            "SELECT l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
+            "AND r.state = 'running') AS ok FROM lanes l WHERE l.name = %s",
+            (found["lane"],),
+        )
+    ).fetchone()
+    assert room is not None  # the item's lane is a row of `lanes`
+    if not room["ok"]:
+        return None
+    row = await (
+        await unit.execute(
+            "UPDATE work_items SET state = 'running', lease_token = gen_random_uuid(), "
+            "lease_until = now() + %(lease)s, attempts = attempts + 1, resubmitted = false "
+            f"WHERE id = %(id)s RETURNING {_COLUMNS}",
+            params | {"id": found["id"]},
+        )
+    ).fetchone()
+    assert row is not None  # locked above
+    return _item(row)
 
 
 async def stamp(unit: WriteUnit, item: WorkItem, lease: timedelta) -> WorkItem:
@@ -469,8 +499,8 @@ async def end(
     item whose Worker has stopped (a command's, which the gate ends rather than give back as it
     stops). An item ended as stopped (`STOPPED`) whose owner's cancel was asked first ends
     `CANCELLED`, so its command does not submit it again. One resubmitted while it ran ends as
-    itself, its record kept, and a fresh pending item takes its key, with its scope and
-    admission, wanted when the resubmission asked. False when the lease is no longer held: the
+    itself, its record kept, and a fresh pending item takes its key, with its scope, admission
+    and lane, wanted when the resubmission asked. False when the lease is no longer held: the
     item is not this worker's to settle."""
     assert item.lease_token is not None  # a taken item has its lease
     held = await _held(unit, item.id, item.lease_token, live=live)
@@ -487,8 +517,8 @@ async def end(
     )
     if held["resubmitted"]:
         await unit.execute(
-            "INSERT INTO work_items (kind, key, scope, admission, not_before, priority) "
-            "SELECT kind, key, scope, admission, not_before, priority FROM work_items "
+            "INSERT INTO work_items (kind, key, scope, admission, lane, not_before, priority) "
+            "SELECT kind, key, scope, admission, lane, not_before, priority FROM work_items "
             "WHERE id = %s",
             (item.id,),
         )
@@ -545,16 +575,14 @@ async def wait_seconds(
     unit: ReadUnit, kinds: list[str], keys: Mapping[str, Collection[str]] | None = None
 ) -> float | None:
     """Seconds until something of `kinds` (and of a kind in `keys`, only those keys) changes
-    without a notification: a pending item whose admission is free comes to its `not_before`,
-    or a running one's lease expires. None when nothing waits; 0 or less when it is due
-    already."""
+    without a notification: a pending item its admission and lane would admit comes to its
+    `not_before`, or a running one's lease expires. None when nothing waits; 0 or less when it
+    is due already."""
     row = await (
         await unit.execute(
             "SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
             "SELECT w.not_before AS at FROM work_items w "
-            f"WHERE {_served('w')} AND w.state = 'pending' "
-            "AND NOT EXISTS (SELECT 1 FROM work_items r "
-            "WHERE r.admission = w.admission AND r.state = 'running') "
+            f"WHERE {_served('w')} AND w.state = 'pending' AND {_ADMITTED} "
             "UNION ALL SELECT l.lease_until FROM work_items l "
             f"WHERE {_served('l')} AND l.state = 'running') due",
             _serving(kinds, keys),

@@ -241,7 +241,7 @@ class WorkGate:
     async def _write(self, name: str) -> AsyncGenerator[WriteUnit]:
         """A unit of the gate's own bookkeeping."""
         with attributed(SYSTEM):
-            async with self.db.write(f"work: {name}") as unit:
+            async with self.db.write(f"work: {name}", work_gate=True) as unit:
                 yield unit
 
     async def _take(self, kinds: list[str]) -> tuple[WorkItem, float] | None:
@@ -311,7 +311,7 @@ class WorkGate:
                                 await each()
                             while await self._claim(kinds, workers, supervisors):
                                 pass
-                            async with self.db.read("work: next wait") as unit:
+                            async with self.db.read("work: next wait", work_gate=True) as unit:
                                 wait = await queue.wait_seconds(unit, kinds, self._keys)
                         except asyncio.CancelledError:
                             raise
@@ -365,7 +365,7 @@ class WorkGate:
         """Tell the items running here whose owner asked to cancel them (`store.work.cancel`)."""
         if not self._running:
             return
-        async with self.db.read("work: cancels asked") as unit:
+        async with self.db.read("work: cancels asked", work_gate=True) as unit:
             asked = await queue.asked_to_cancel(unit, list(self._running))
         for item_id in asked:
             if (cancelling := self._running.get(item_id)) is not None:
