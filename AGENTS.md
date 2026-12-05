@@ -55,7 +55,7 @@ CI (`.github/workflows/ci.yaml`) runs all of these; run the ones your change tou
   new diagnostic at a baselined one's columns can slip through. When a change clears a baselined one, run `uv run ty check --update-baseline` and commit the smaller
   baseline.
 - `uv run lint-imports` (contracts in `pyproject.toml`) and `uv run pytest tests/test_roles.py`
-- `uv run pytest --strict-markers`. Tests that need PostgreSQL create and drop their own schema in
+- `uv run pytest --strict-markers`. Tests that need PostgreSQL share one migrated schema, emptied before each test and rebuilt after a test changes it, in
   `TEST_DATABASE_URL`, which must be a disposable database, and skip without it. Run one suite at a time per database
   cluster: the outbox reads the cluster-wide snapshot, so another run's open transactions hide fresh events.
 - In `deep/`: `npm run typecheck`, `npm test`. In `web/`: `pnpm typecheck`, `pnpm test`. In `archive/`:
