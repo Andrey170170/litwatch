@@ -21,10 +21,7 @@ def dsn() -> str:
 
 async def rows_left(conn: sessions.Session) -> dict[str, int]:
     tables = await (
-        await conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
-            "AND tablename <> 'schema_migrations'"
-        )
+        await conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
     ).fetchall()
     counts = {}
     for t in tables:
@@ -33,14 +30,17 @@ async def rows_left(conn: sessions.Session) -> dict[str, int]:
     return {name: n for name, n in counts.items() if n}
 
 
-async def test_the_next_test_finds_every_table_empty_and_its_ids_restarted(dsn):
+async def test_the_next_test_finds_the_rows_a_fresh_migrate_leaves_and_its_ids_restarted(dsn):
+    async with sessions.schema(dsn) as fresh:
+        migrated = await rows_left(fresh)
+    assert "lanes" in migrated
     async with sessions.clean(dsn) as conn:
         first = await in_write(conn, runs.start, "test")
         await in_write(conn, runs.start, "test")
         await in_write(conn, papers.upsert, [paper()])
         assert set(await rows_left(conn)) >= {"runs", "papers"}
     async with sessions.clean(dsn) as conn:
-        assert await rows_left(conn) == {}
+        assert await rows_left(conn) == migrated
         assert await in_write(conn, runs.start, "test") == first
 
 
@@ -51,6 +51,7 @@ async def test_the_next_test_finds_every_table_empty_and_its_ids_restarted(dsn):
         "ALTER TABLE papers ADD CONSTRAINT reject_paper CHECK (id <> 'x')",
         "ALTER TABLE papers ALTER COLUMN title DROP NOT NULL",
         "DELETE FROM schema_migrations WHERE version = 1",
+        "UPDATE lanes SET capacity = 99 WHERE name = 'owner'",
     ],
 )
 async def test_a_schema_a_test_changed_is_built_afresh_for_the_next(dsn, change):
