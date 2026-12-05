@@ -140,6 +140,9 @@ Found in a survey of the code at 3a68a63e:
     merging the classes of a paper already queued, and submits one `settle` item in the owner lane, keyed so only
     one is open at a time.
   - The item settles up to 500 queued papers per unit, deletes their rows, and resubmits itself while rows remain.
+  - No queued row is left without an open item: the edit's insert and the item's end serialize on one lock. The item
+    ends only in a unit that holds it and finds the queue empty; an edit that commits after sees no open item and
+    submits one.
   - A failing item retries with backoff whatever the error; after 5 failures it is shown to the owner.
   - A class is re-sorting while any queued row names it.
 - **A class re-run is a new re-run scope kind.**
@@ -180,8 +183,10 @@ owner lane is open throughout.
     outside it. Adopted items keep their pass's claim and retry behaviour.
   - While a batch deadline holds them they run in a passes sub-lane with no cap, so their calls share the night's
     batches.
-  - The digest wait is the ordinary fan-in, released at the digest cutoff (above), and an adopted item satisfies it
-    however it ends, through its Worker or `done_elsewhere`. The inline wave and the 30-second loop go, as the spec
+  - The digest wait is the ordinary fan-in, released at the digest cutoff (above). The wait follows the pass, not its
+    item: an item resubmitted for an adopted pass (a Brief turned Area re-check, released to await its text) is
+    adopted too, and the wait releases only when the pass finishes, fails or goes terminal, however its last item
+    ends, through its Worker or `done_elsewhere`. The inline wave and the 30-second loop go, as the spec
     says.
   - Chosen over working them inside the step, which keeps the inline path and its polling against the spec. Its
     cost is 60 to 100 items open at once for hours (R1).
@@ -213,7 +218,8 @@ owner lane is open throughout.
   - Each stage that changes durable work writes a rollback step (stack README) that hands work over in a form the
     previous image runs, and rehearses rollback and re-upgrade with unfinished work on the sandbox:
     - P3: an unfinished night's parent and steps are ended and its fire handed back to the old scheduler, whose
-      lasting key would otherwise make it skip that occurrence;
+      lasting key would otherwise make it skip that occurrence; an unfinished CLI nightly is ended and run again on
+      the old image with the same flags, its steps picking only what is still due;
     - P4: the settle queue is drained before switching;
     - P5: pending class re-runs are kept from the old topic-only Worker.
 - **R4. Owner work beside the night slows the night.** Owner calls are normal calls that share provider limits with
@@ -238,13 +244,13 @@ owner lane is open throughout.
 
 | | Claim | Evidence |
 |---|---|---|
-| **V1** | A lane admits up to its capacity and no more, per-kind limits hold inside it, four passes run whenever four are due, and a job subtype or Deep purpose never takes another lane's share. With the Worker units saturated, the Work gate's bookkeeping and a request still get connections. | pytest on real Postgres (`tests/test_work_gate.py`), two takers racing under a timeout; a test that saturates Worker units and acquires the reserves. The take query's `EXPLAIN (ANALYZE)` on a production copy in the PR, and a test that plans it with sequential scans off and names its index. |
+| **V1** | A lane admits up to its capacity and no more, per-kind limits hold inside it, four passes run whenever four are due, With the Worker units saturated, the Work gate's bookkeeping and a request still get connections. | pytest on real Postgres (`tests/test_work_gate.py`), two takers racing under a timeout; a test that saturates Worker units and acquires the reserves. The take query's `EXPLAIN (ANALYZE)` on a production copy in the PR, and a test that plans it with sequential scans off and names its index. |
 | **V2** | A turn submits each child once. Fan-in wakes the parent in the unit that ends the last child of its current wait, with two children ending at once included, and a child a released wait left open holds up no later wait. Each release is recorded and replayed. A failed child lets the parent go on. A kill at any turn boundary loses or repeats nothing. A parent's run reads alive between turns. | pytest with a test Orchestrator, one test per sentence, kills simulated between submit and end, concurrent ends on two connections. |
 | **V3** | The nightly produces what it did before, as six steps, within the pool. A restart mid-night resumes without redoing ended steps (D4). A second nightly queued while the first waits between turns does not start. A pass queued during grading is adopted before it runs, and one ended outside its Worker satisfies the wait. Process and the nightly on the same due paper record one result and one event. | pytest for the second nightly, adoption, `done_elsewhere` and record once. On two sandboxes from one snapshot of a weekday built from the archive, under a strict `serve` with a batch deadline and no `--limit`: <ul><li>the base's run and P3's run compared, the base's aggregate counts and outputs against P3's outputs and six step records;</li><li>the logs searched for pool timeouts and gate errors;</li><li>`serve` killed once mid-turn and once mid-step, and the resumed night's work records read back.</li></ul> About $3 to $8 a night, twice. |
-| **V4** | The owner's work runs beside a nightly, and background work waits for it. | During V3's P3 night, with the job Workers on: a few one-paper Process jobs submitted through the API, and a Write again of a digest made to fail beforehand, finish while the nightly runs; a re-run queued at its start begins only after the barrier releases; their timings read back. Under $1 beyond V3. |
+| **V4** | The owner's work runs beside a nightly, and background work waits for it; a job subtype or Deep purpose never takes another lane's share. | pytest at P3 for the routing by subtype and purpose. During V3's P3 night, with the job Workers on: a few one-paper Process jobs submitted through the API, and a Write again of a digest made to fail beforehand, finish while the nightly runs; a re-run queued at its start begins only after the barrier releases; their timings read back. Under $1 beyond V3. |
 | **V5** | A Field-sized edit returns in under a second, and its papers then settle exactly as the inline settle did; a second edit and a failing chunk behave as the spec says. | Two copies of production given the same edit to the largest Field, one through the base image's inline path and one through P4: <ul><li>Save's time recorded;</li><li>the queue drained;</li><li>every paper's standing, library place and queued passes diffed, with zero differences.</li></ul> pytest for merged classes, retries, the failure after 5, and the chip state. |
 | **V6** | The taxonomy write API works as DESIGN.md says. | API tests; the regenerated client, `pnpm typecheck` and `pnpm test`. On a production copy, walked in the preview at 390 and 1440 px, dark and light: <ul><li>a class edit with Save and the class re-run offer, run under a $0.50 ceiling;</li><li>an import;</li><li>a topic moved;</li><li>the chip appearing and clearing;</li><li>"re-run not run ›" linking to the offer.</li></ul> |
-| **V7** | Production holds. | The first weekday night after P6: <ul><li>its run and per-step records against the week's;</li><li>logs clean of pool, fence, lease and attribution errors;</li><li>no stuck items.</li></ul> During it, live: a Process job and a Write again finish, and an edit to a Field topic returns in under a second with its chip clearing. |
+| **V7** | Production holds. | The first weekday night after P6: <ul><li>its run and per-step records against the week's;</li><li>logs clean of pool, fence, lease and attribution errors;</li><li>no stuck items.</li></ul> During it, live: a Process job and a Write again finish, and the edit V5 used, to the largest Field, returns in under a second with its chip clearing. |
 | **V8** | P1's pool and lanes hold a night's widest fan-out. | Before P1 deploys: one batching nightly on an archive-built sandbox of a weekday, no `--limit`, under a strict `serve`; its run record read back and the logs searched for pool timeouts. About $3 to $8. |
 
 ## Scope
