@@ -182,6 +182,15 @@ rework's A2 ([specs/architecture.md](docs/specs/architecture.md)); from A4 the J
 only jobs.
 _Avoid_: task, background job
 
+**Step**:
+One stage of the pipeline (intake, classify, analyse, grade, text passes, digests) run over a scope of papers, every
+paper due for it or a list of ids, as one work item with its own record. The nightly is its steps in order; a job
+runs the steps its work needs. From the rework's A3 ([specs/architecture/a3-lanes.md](docs/specs/architecture/a3-lanes.md)).
+
+**Lane**:
+A share of the Work gate's capacity that some kinds of work run in (nightly, owner, background, passes, deliveries),
+so the owner's work runs beside a nightly instead of waiting on it. From A3.
+
 **Lease**:
 A worker's hold on a work item, renewed while it works. An item whose lease lapses is taken back and tried again,
 and no write made under the lost lease commits.

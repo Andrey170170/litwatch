@@ -1,6 +1,6 @@
 # Architecture
 
-Status (2026-12-01): **agreed; A0, A1 and A2 built,** A3 next. This is the shape of litwatch's backend rework: the rules every part of
+Status (2026-12-04): **agreed; A0, A1 and A2 built,** A3 shaped ([`architecture/a3-lanes.md`](architecture/a3-lanes.md)). This is the shape of litwatch's backend rework: the rules every part of
 the backend follows, and the milestones that bring the code to them. It fixes only what every milestone depends on.
 How each gate works inside is settled by that milestone's own shape and plan, under
 [`architecture/`](architecture/) and [`../plans/`](../plans/). A milestone may amend this spec, in its own PR,
@@ -46,7 +46,7 @@ rules.
 | **Adapter** | A client for one external service (OAI, DBLP, Zotero, Notion, the deep service): a Contract into an HTTP request through the Fetch gate, the reply back into Records. | Fetch gate, Records, Contracts |
 | **Service** | One use case, composed from the roles above and other Services. Owns no resource, has no SQL, holds no lock. | Policies, Prompts, Adapters, Gates, Repositories through Database-gate units, other Services |
 | **Worker** | Takes a work item from the Work gate, runs one Service, reports how it ended. No business rules. | Work gate, Services |
-| **Orchestrator** | A multi-step flow, such as the nightly: submits its steps as child work and waits on barriers. Does no work and holds no lock itself. | Work gate, Repositories through read units |
+| **Orchestrator** | A multi-step flow, such as the nightly: submits its steps as child work, in short turns replayed from its children's records, and is woken when they end. Does no work, and holds no lock or lease between turns. | Work gate, Repositories through read units |
 | **Entry** | API routes, CLI commands, the MCP server: parse the input, call one Service, shape the output. | Services; read-only units and Repositories for plain reads |
 
 - **Services may call Services** as long as the calls form no cycle.
@@ -96,8 +96,9 @@ One gate per shared resource. Nothing reaches the resource except through its ga
 - **Lanes replace the run lock.** The nightly is one lane of capacity one; the owner's work, passes and deliveries
   run alongside it. Concurrent writes stay safe through the per-paper locks a change takes; spend is governed
   exactly as today (the monthly budgets alert, a re-run's ceiling stops it), whichever lanes run at once.
-- **The nightly is an Orchestrator:** it submits its steps (intake; classification, analysis and grading; full-text
-  passes; digests) as child work, waits on barriers, and appears in the log as a parent with children. The Model gate
+- **The nightly is an Orchestrator:** it submits its steps (intake, classify, analyse, grade, text passes, digests)
+  as child work and appears in the log as a parent with children. Its barriers are kept in Postgres: the unit that
+  ends its last open child, or a step's deadline, makes it due again, and it runs another short turn. The Model gate
   gathers many items' calls into one provider batch.
 - **A taxonomy edit commits at once,** and re-settling the affected papers is submitted as work in chunks, with
   per-paper locks only. For seconds to a minute, lists show the old standing and the class says it is re-sorting.
