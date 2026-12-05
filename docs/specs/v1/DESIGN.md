@@ -318,8 +318,8 @@ colour) and status. Save does nothing until something has changed.
 **The re-run offer.** Saving an edit puts the offer in place of Save and Cancel, in the note's style. Its first line says what the save changed: an edit to what the models
 read applies forward ("Saved as version 6. It applies to papers classified or graded from now on."); following a
 different class, or moving, splitting or merging classes, changes at once how existing memberships resolve, and the
-line says so ("Saved. Topic pages and rarity follow the new shape now; papers it brings in show ungraded until a
-re-run grades them."). Then the spec's scoped re-runs as rows to tick, each
+line says so ("Saved. Re-sorting 953 papers; papers it brings in show ungraded until a re-run grades them."), and topic pages
+and rarity follow it as the re-sorting ends, within seconds to a minute. Then the spec's scoped re-runs as rows to tick, each
 with its paper count and estimated cost, a ceiling ("Stop at $5.00"), then Not now and "Run · 476 papers ≈ $0.67".
 Run starts it and the toast says where its progress is. Not now keeps the offer in Jobs as "not run", and the toast
 says so; nothing runs by itself.

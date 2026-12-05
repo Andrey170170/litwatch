@@ -14,7 +14,7 @@ it are merged. A note leaves `docs/notes/` once every item it holds is merged.
 The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)): V9 failed on its first
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3, below,
-is next: shape first.
+is shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)); its plan is next.
 
 ## The rework
 
@@ -66,7 +66,7 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 ### A3. Lanes and the Orchestrator
 
-Shape, blueprint, drive.
+Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)); blueprint, then drive.
 
 - **Lanes in the pool.** One pool of 10 serves every Worker, the API, the Work gate's lease heartbeats and the
   Model gate's bookkeeping. Since 2026-11-30 the bookkeeping takes at most a share of it, but nothing keeps
@@ -83,15 +83,8 @@ Shape, blueprint, drive.
   offer (DESIGN.md, "Taxonomy"); Import YAML from Settings (only the CLI imports now); move a followed topic to
   another class (the topic save endpoint binds it to the URL's class). Re-runs after a class edit (classification,
   then grading) come with it. Placeholder: `web/src/routes/settings/taxonomy.tsx`.
-- **Correcting a classified paper:** Calibrate's "Classes right?" and adding or removing a paper's class membership
-  (feedback.md). Owner memberships are stored already, but classify-by-hand only accepts papers awaiting
-  classification. Placeholder: `web/src/routes/settings/calibrate.tsx`. The paper page's class and text correction
-  forms get Needs you's safeguards with it (review, project 8).
-- **Ratings on the generated text:** ✓/✗ on a Gist and a Brief, from Calibrate and from the paper's ladder, stored
-  against the exact text rated (feedback.md, data.md's `text_ratings`). No table, endpoint or control yet;
-  the control needs a UI decision. Moved here from A1 (2026-11-17), beside Calibrate's corrections.
-- **The topic editor says a re-run of its version was not run** ("Version 4 has a re-run not run ›"), an open
-  question from the settings sketch.
+- **The topic editor says a re-run of its version was not run** ("Version 4 has a re-run not run ›"), linking to
+  it: an open question from the settings sketch, settled in A3's spec.
 
 ### A4. Telemetry and the activity log
 
@@ -180,6 +173,16 @@ Its own project on top of A6: the labelled query set and goals first, then work 
 ## Outside the rework
 
 Built between milestones, on whatever structure exists then.
+
+- **Correcting a classified paper:** Calibrate's "Classes right?" and adding or removing a paper's class membership
+  (feedback.md). Owner memberships are stored already, but classify-by-hand only accepts papers awaiting
+  classification. Placeholder: `web/src/routes/settings/calibrate.tsx`. The paper page's class and text correction
+  forms get Needs you's safeguards with it (review, project 8). Moved out of A3 (A3's spec, Q1): product work right
+  after A3.
+- **Ratings on the generated text:** ✓/✗ on a Gist and a Brief, from Calibrate and from the paper's ladder, stored
+  against the exact text rated (feedback.md, data.md's `text_ratings`). No table, endpoint or control yet;
+  the control needs a UI decision. Moved here from A1 (2026-11-17), beside Calibrate's corrections, then out of A3
+  with them (A3's spec, Q1).
 
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").
