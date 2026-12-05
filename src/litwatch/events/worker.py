@@ -66,11 +66,13 @@ class DeliveryWorker:
         """Submit the turn of each integration loaded whose events wait with no turn open (an
         event's wake that saw no `workers` row delivering to it: written as `serve` started),
         as an event's wake would (`outbox.wake`), its backoff kept. The gate runs it with every
-        take-back (`WorkGate.run`, `upkeep`), so such an event waits at most a poll."""
-        async with self.db.read("deliveries: unwoken") as unit:
+        take-back (`WorkGate.run`, `upkeep`), so such an event waits at most a poll. Its units
+        are the Work gate's bookkeeping, in its share of the pool, so requests filling theirs
+        hold back no take."""
+        async with self.db.read("deliveries: unwoken", work_gate=True) as unit:
             names = await outbox.unwoken(unit, self.keys)
         if names:
-            async with self.db.write("deliveries: catch up") as unit:
+            async with self.db.write("deliveries: catch up", work_gate=True) as unit:
                 for name in names:
                     await outbox.wake(unit, name)
 

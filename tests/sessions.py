@@ -246,8 +246,8 @@ class Bridge(DatabaseGate):
         pass
 
     @asynccontextmanager
-    async def _connection(self, name: str) -> AsyncIterator[Connection]:
-        del name  # every unit's connection is the one given
+    async def _connection(self, name: str, share: str) -> AsyncIterator[Connection]:
+        del name, share  # every unit's connection is the one given
         _idle(self._conn)
         yield self._conn
 

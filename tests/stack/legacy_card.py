@@ -50,7 +50,7 @@ async def main(fixture: Path, index: int) -> None:
     paper, others = items[index], [p for i, p in enumerate(items) if i != index]
     # Written as the deep job writes a card: in a change, which settles the paper.
     async with (
-        DatabaseGate(config.database_url(), min_size=1, max_size=1) as db,
+        DatabaseGate(config.database_url()) as db,
         word.change(
             db, paper["id"], cause=Cause.VERDICT, rules=RULES, name="seed a legacy Deep card"
         ) as change,

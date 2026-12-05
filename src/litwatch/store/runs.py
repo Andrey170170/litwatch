@@ -20,10 +20,14 @@ _FIELDS = {"fetched", "inserted", "updated", "cost", "error", *_JSON}
 # it was opened under, or its job's latest chunk's) is still held, unexpired. A process that
 # dies without closing its run (killed, out of memory) stops renewing the lease, so its run is
 # over once that lapses: open, not alive; and the item taken again is a new claim, with a token
-# of its own, which revives no run of the one before.
+# of its own, which revives no run of the one before. A run a parent owns (opened in one of its
+# turns, `work_id`) is alive while the parent has not ended instead, between its turns too,
+# when no lease is held, and after a restart, which only delays its next turn.
 ALIVE = (
-    "EXISTS (SELECT 1 FROM work_items w WHERE w.lease_token = r.lease_token "
-    "AND w.state = 'running' AND w.lease_until > now())"
+    "(EXISTS (SELECT 1 FROM work_items w WHERE w.lease_token = r.lease_token "
+    "AND w.state = 'running' AND w.lease_until > now()) "
+    "OR EXISTS (SELECT 1 FROM work_items p WHERE p.id = r.work_id AND p.turns "
+    "AND p.state <> 'ended'))"
 )
 
 
@@ -34,7 +38,8 @@ async def start(
     window_to: datetime | None = None,
     job_id: int | None = None,
 ) -> int:
-    """Open a run, alive by the claim of the work item it runs in (its `lease_token`, `ALIVE`).
+    """Open a run, alive by the claim of the work item it runs in (its `lease_token`, `ALIVE`),
+    or, opened in a parent's turn, while the parent has not ended.
     It names the work item it was opened in (`work_id`, docs/specs/architecture/a2-work-gate.md,
     "Work records"), which keeps which item ran it when that item later runs another (taken
     back, it opens a run of its own); a run of kind `job` names its job too, and each chunk item
