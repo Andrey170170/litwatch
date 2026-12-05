@@ -735,6 +735,27 @@ async def test_a_wait_over_when_first_reached_is_recorded_released(conn: Session
     ]
 
 
+async def test_a_parent_resubmitted_while_its_turn_runs_keeps_turns_in_its_successor(
+    conn: Session, db
+):
+    """A parent asked for again while a turn runs ends as itself, and its successor runs in
+    turns too: it holds its admission between turns as the parent did."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    taken = await take(gate, [PARENT])
+    assert taken is not None
+    async with db.write("asked again") as unit:
+        await queue.submit(unit, PARENT, parent.key, turns=True)
+    await end_in(gate, taken)
+    row = await (
+        await conn.execute(
+            "SELECT turns FROM work_items WHERE kind = %s AND key = %s AND state = 'pending'",
+            (PARENT, parent.key),
+        )
+    ).fetchone()
+    assert row is not None and row["turns"]
+
+
 async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: Session, db):
     """The adopted item ends, before the wait on it is released, with a resubmission open: its
     successor is the parent's child, in its place in the wait, so the wait holds until the

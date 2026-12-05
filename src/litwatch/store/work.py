@@ -558,8 +558,8 @@ async def end(
         successor = await (
             await unit.execute(
                 "INSERT INTO work_items (kind, key, scope, admission, lane, not_before, priority, "
-                "parent_id) SELECT kind, key, scope, admission, lane, not_before, priority, "
-                "parent_id FROM work_items WHERE id = %s RETURNING id",
+                "parent_id, turns) SELECT kind, key, scope, admission, lane, not_before, "
+                "priority, parent_id, turns FROM work_items WHERE id = %s RETURNING id",
                 (item.id,),
             )
         ).fetchone()
