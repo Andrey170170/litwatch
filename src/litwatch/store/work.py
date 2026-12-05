@@ -502,6 +502,16 @@ async def _held(
     return row if row and row["held"] else None
 
 
+def _settling(in_turn: bool) -> LiteralString:
+    """The lock that settles an item: `FOR UPDATE`, which waits for a unit fenced on it (`FOR
+    KEY SHARE`, its Worker's) to end. A parent settled in its own turn takes `FOR NO KEY UPDATE`,
+    as the turn holds it already (`lock_parent`): upgrading would wait on the key share a unit
+    adopting or submitting one of its children takes, while that unit, ending another child,
+    waits for the parent's row (`_hold_parent`), a deadlock. Nothing else is fenced on a parent:
+    its Worker's only units are its turns, each settling it itself."""
+    return "FOR NO KEY UPDATE" if in_turn else "FOR UPDATE"
+
+
 async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) -> bool:
     """Renew the lease `token` on the item for `lease` from now. False when it is no longer
     held: it expired or was taken back. Its lock, `FOR NO KEY UPDATE`, goes beside a unit fenced
@@ -527,6 +537,7 @@ async def end(
     cost: Decimal | None = None,
     result: Any = None,
     live: bool = True,
+    in_turn: bool = False,
 ) -> bool:
     """End the item held under its lease, with `outcome` (and `result`, a command's outcome,
     which its command shows). The lease must be unexpired but without `live`, which is for an
@@ -536,10 +547,10 @@ async def end(
     itself, its record kept, and a fresh pending item takes its key, with its scope, admission
     and lane, wanted when the resubmission asked; a child's successor is its parent's child, in
     its place in the parent's current wait (`_follow`). A child's end releases its parent's wait
-    when it is over (`_fan_in`). False when the lease is no longer held: the item is not this
-    worker's to settle."""
+    when it is over (`_fan_in`). `in_turn` is for a parent its own turn settles (`_settling`).
+    False when the lease is no longer held: the item is not this worker's to settle."""
     assert item.lease_token is not None  # a taken item has its lease
-    held = await _held(unit, item.id, item.lease_token, live=live)
+    held = await _held(unit, item.id, item.lease_token, live=live, lock=_settling(in_turn))
     if held is None:
         return False
     if held["cancel_asked"] is not None and (error or "").startswith(STOPPED):
@@ -584,6 +595,7 @@ async def again(
     *,
     after: timedelta | None = None,
     live: bool = True,
+    in_turn: bool = False,
 ) -> bool:
     """Put the item, held under its lease, back to pending, to run again no earlier than
     `not_before`, or `after` this unit found it held, by the database's clock (sooner if it
@@ -591,9 +603,10 @@ async def again(
     (its `not_before`, as `take_back` keeps it). The lease must be unexpired but
     without `live`, which is for an item whose Worker has stopped (the gate giving it back as it
     stops). A command's item whose owner asked to cancel it ends `CANCELLED` instead, as it
-    would have at its next claim. False when the lease is no longer held."""
+    would have at its next claim. `in_turn` is for a parent its own turn settles (`_settling`).
+    False when the lease is no longer held."""
     assert item.lease_token is not None  # a taken item has its lease
-    held = await _held(unit, item.id, item.lease_token, live=live)
+    held = await _held(unit, item.id, item.lease_token, live=live, lock=_settling(in_turn))
     if held is None:
         return False
     if held["cancel_asked"] is not None and once(item.kind):
@@ -903,15 +916,23 @@ async def lock_parent(unit: WriteUnit, item: WorkItem) -> int | None:
     return row["run_id"]
 
 
-async def children(unit: ReadUnit, parent_id: int) -> list[Child]:
-    """The parent's children, as they stand."""
-    rows = await (
-        await unit.execute(
+async def children(
+    unit: ReadUnit, parent_id: int, *, ids: Collection[int] | None = None
+) -> list[Child]:
+    """The parent's children, as they stand: those of `ids` alone when given, read by them."""
+    if ids is None:
+        query: LiteralString = (
             "SELECT id, kind, key, outcome, result, error FROM work_items "
-            "WHERE parent_id = %s ORDER BY id",
-            (parent_id,),
+            "WHERE parent_id = %s ORDER BY id"
         )
-    ).fetchall()
+        params: tuple[Any, ...] = (parent_id,)
+    else:
+        query = (
+            "SELECT id, kind, key, outcome, result, error FROM work_items "
+            "WHERE id = ANY(%s) AND parent_id = %s ORDER BY id"
+        )
+        params = (list(ids), parent_id)
+    rows = await (await unit.execute(query, params)).fetchall()
     return [
         Child(
             id=r["id"],
@@ -935,6 +956,18 @@ async def waits(unit: ReadUnit, parent_id: int) -> list[Waited]:
         )
     ).fetchall()
     return [_waited(r) for r in rows]
+
+
+async def read_wait(unit: ReadUnit, parent_id: int, name: str) -> Waited | None:
+    """The parent's wait `name` as it stands, None if it was never reached."""
+    row = await (
+        await unit.execute(
+            "SELECT name, children, deadline, released, left_open, in_flight FROM work_waits "
+            "WHERE parent_id = %s AND name = %s",
+            (parent_id, name),
+        )
+    ).fetchone()
+    return None if row is None else _waited(row)
 
 
 async def record_wait(

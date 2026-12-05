@@ -56,22 +56,17 @@ class Wait(Exception):  # noqa: N818 - the end of a turn, not an error
 
 
 class Turn:
-    """One turn of a parent (`item`), in the unit (`unit`) that holds its row and ends it. Its
-    children and waits are read once the row is held: no child of it ends during the turn."""
+    """One turn of a parent (`item`), in the unit (`unit`) that holds its row and ends it, so no
+    other unit ends a child of it meanwhile. Its steps' children are read as it begins, each it
+    submits added; a wait and its children are read when the wait is reached, so what the turn
+    itself did before (a child it ended, `store.work.done_elsewhere`; one it adopted) is seen."""
 
     def __init__(
-        self,
-        unit: WriteUnit,
-        item: WorkItem,
-        children: Sequence[Child],
-        waits: Sequence[Waited],
-        run_id: int | None,
+        self, unit: WriteUnit, item: WorkItem, children: Sequence[Child], run_id: int | None
     ) -> None:
         self.unit, self.item = unit, item
-        self._by_id = {c.id: c for c in children}
         prefix = f"{item.id}:"
         self._steps = {c.key.removeprefix(prefix): c for c in children if c.key.startswith(prefix)}
-        self._waits = {w.name: w for w in waits}
         self._run_id = run_id
 
     @property
@@ -82,13 +77,13 @@ class Turn:
     @classmethod
     async def begin(cls, unit: WriteUnit, item: WorkItem) -> Turn:
         run_id = await queue.lock_parent(unit, item)
-        children = await queue.children(unit, item.id)
-        return cls(unit, item, children, await queue.waits(unit, item.id), run_id)
+        return cls(unit, item, await queue.children(unit, item.id), run_id)
 
     async def submit(self, name: str, scope: dict[str, Any], *, kind: str | None = None) -> Child:
-        """The child of step `name`, of `kind` (`name` when not given), as it stands: submitted
-        now, with `scope`, if it has none. Keyed by its parent and step alone, for good: a step
-        keeps the kind it was first submitted with, and naming another raises."""
+        """The child of step `name`, of `kind` (`name` when not given), as it stood when the
+        turn began: submitted now, with `scope`, if it has none (`wait` reads it as it stands).
+        Keyed by its parent and step alone, for good: a step keeps the kind it was first
+        submitted with, and naming another raises."""
         kind = name if kind is None else kind
         if (found := self._steps.get(name)) is not None:
             if found.kind != kind:
@@ -99,7 +94,7 @@ class Turn:
             self.unit, kind, key, scope=scope, lasting=True, parent=self.item.id
         )
         child = Child(id=submitted.id, kind=kind, key=key)
-        self._by_id[child.id] = self._steps[name] = child
+        self._steps[name] = child
         return child
 
     async def wait(
@@ -112,8 +107,8 @@ class Turn:
         while it holds, `Wait`. Released by its children once they have all ended, deadline or
         not; by its deadline, in this turn, once that has passed with some still open
         (`store.work.release_wait`). A wait over already when first reached is recorded
-        released at once."""
-        waited = self._waits.get(name)
+        released at once. The wait and its children are read now, under the parent's lock."""
+        waited = await queue.read_wait(self.unit, self.item.id, name)
         if waited is None:
             ids = [c.id for c in children]
             await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
@@ -123,11 +118,10 @@ class Turn:
                 raise Wait(deadline if waited is None else waited.deadline)
             if released.name != name:
                 raise RuntimeError(f"released wait {released.name!r}, not {name!r}")
-            self._waits[name] = waited = released
-        if any(child_id not in self._by_id for child_id in waited.children):
-            # A child adopted while this turn ran, after its children were read.
-            self._by_id |= {c.id: c for c in await queue.children(self.unit, self.item.id)}
-        return [self._as_released(child_id, waited) for child_id in waited.children]
+            waited = released
+        found = await queue.children(self.unit, self.item.id, ids=waited.children)
+        by_id = {c.id: c for c in found}
+        return [_as_released(by_id[child_id], waited) for child_id in waited.children]
 
     async def step(
         self,
@@ -152,12 +146,14 @@ class Turn:
             await queue.link_run(self.unit, self.item, self._run_id)
         return self._run_id
 
-    def _as_released(self, child_id: int, waited: Waited) -> Child:
-        child = self._by_id[child_id]
-        if child_id in waited.left_open:
-            flight = child_id in waited.in_flight
-            return Child(id=child.id, kind=child.kind, key=child.key, in_flight=flight)
-        return child
+
+def _as_released(child: Child, waited: Waited) -> Child:
+    """`child` as the released wait answers it: without an outcome if its deadline left it
+    open, marked `in_flight` if it was running then."""
+    if child.id in waited.left_open:
+        flight = child.id in waited.in_flight
+        return Child(id=child.id, kind=child.kind, key=child.key, in_flight=flight)
+    return child
 
 
 type Body = Callable[[Turn], Awaitable[Any]]
@@ -197,9 +193,10 @@ class OrchestratorWorker:
             try:
                 result = await self.body(turn)
             except Wait as wait:
-                settled = await queue.again(unit, item, NEVER if wait.until is None else wait.until)
+                until = NEVER if wait.until is None else wait.until
+                settled = await queue.again(unit, item, until, in_turn=True)
             else:
-                settled = await queue.end(unit, item, Outcome.DONE, result=result)
+                settled = await queue.end(unit, item, Outcome.DONE, result=result, in_turn=True)
             if not settled:
                 raise LeaseLostError(f"turn of work item {item.id}: its lease is lost")
 
@@ -213,5 +210,8 @@ class OrchestratorWorker:
             turn = await Turn.begin(unit, item)
             if self.finish is not None:
                 await self.finish(turn, error)
-            if not await queue.end(unit, item, Outcome.FAILED, error=failed, cost=spent):
+            ended = await queue.end(
+                unit, item, Outcome.FAILED, error=failed, cost=spent, in_turn=True
+            )
+            if not ended:
                 raise LeaseLostError(f"end of work item {item.id}: its lease is lost")

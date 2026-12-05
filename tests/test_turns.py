@@ -15,7 +15,16 @@ import pytest
 from psycopg.abc import Params
 
 from litwatch.core import work as work_core
-from litwatch.core.work import NEVER, ItemState, Lane, Outcome, Release, Waited, WorkItem
+from litwatch.core.work import (
+    NEVER,
+    Child,
+    ItemState,
+    Lane,
+    Outcome,
+    Release,
+    Waited,
+    WorkItem,
+)
 from litwatch.gates.database import DatabaseGate, Query, WriteUnit
 from litwatch.gates.work import Done, Settled, TerminalError, WorkGate
 from litwatch.jobs.orchestrator import Body, OrchestratorWorker, Turn
@@ -110,6 +119,19 @@ async def adopting(turn: Turn) -> list[int]:
     """Waits on the parent's children of kind `A`, items adopted into it, not its steps."""
     adopted = [c for c in await queue.children(turn.unit, turn.item.id) if c.kind == A]
     return [c.id for c in await turn.wait("adopted", adopted)]
+
+
+async def adopted_of(turn: Turn) -> list[Child]:
+    """The parent's children of kind `A`, items adopted into it, not its steps."""
+    return [c for c in await queue.children(turn.unit, turn.item.id) if c.kind == A]
+
+
+async def done_inline(turn: Turn) -> str | None:
+    """Does its adopted child's work inline, ending it in the turn, then waits on it."""
+    (adopted,) = await adopted_of(turn)
+    await queue.done_elsewhere(turn.unit, A, adopted.key)
+    (got,) = await turn.wait("inline", [adopted])
+    return got.outcome
 
 
 async def probe(turn: Turn) -> list[list[Any]]:
@@ -536,9 +558,10 @@ async def test_a_gate_runs_a_parent_in_turns_woken_by_its_children(conn: Session
 
 
 async def test_turns_read_by_their_indexes(conn: Session, db, monkeypatch):
-    """A turn and a child's end run per item, however wide a step fans out: each of their
-    statements on work items and waits reads by an index (P26), planned with sequential scans
-    off on a table of mostly ended items, some of them children."""
+    """A turn and a child's end run per item, however wide a step fans out: each statement
+    they ran here on work items and waits (a two-step turn's first, and its first child's end)
+    reads by an index (P26), planned with sequential scans off on a table of mostly ended
+    items, some of them children."""
     await conn.execute(
         "INSERT INTO work_items (kind, key, admission, state, outcome, ended_at) "
         "SELECT 'fulltext', n::text, 'fulltext:' || n, 'ended', 'done', now() "
@@ -773,6 +796,92 @@ async def test_a_child_adopted_during_the_turn_that_first_waits_on_it_is_answere
     await turn(gate, adopting_late)
     ended = await item(conn, parent.id)
     assert (ended.state, ended.outcome) == (ItemState.ENDED, Outcome.DONE)
+    (adopted,) = [
+        r["id"]
+        for r in await (
+            await conn.execute("SELECT id FROM work_items WHERE kind = %s", (A,))
+        ).fetchall()
+    ]
+    assert ended.result == [adopted]
+
+
+async def test_a_wait_first_reached_after_its_turn_ended_the_child_answers_it_ended(
+    conn: Session, db
+):
+    """The turn ends its adopted child itself, then first reaches the wait on it: the wait is
+    released by its children, and answers the child as it ended, as a replay would."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    async with db.write("adopt") as unit:
+        await queue.submit(unit, A, "pass", parent=parent.id)
+    await turn(gate, done_inline)
+    found = await item(conn, parent.id)
+    assert (found.outcome, found.result) == (Outcome.DONE, "done")
+
+
+async def test_a_wait_held_when_its_turn_began_is_released_by_the_child_that_turn_ends(
+    conn: Session, db
+):
+    """The wait holds when the turn begins; the turn ends its child, which releases the wait
+    in the turn's own unit; the wait then answers, rather than leaving the parent to wait for
+    good."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    async with db.write("adopt") as unit:
+        await queue.submit(unit, A, "pass", parent=parent.id)
+
+    async def waits_first(turn: Turn) -> str | None:
+        (adopted,) = await adopted_of(turn)
+        (got,) = await turn.wait("inline", [adopted])
+        return got.outcome
+
+    await turn(gate, waits_first)
+    assert [w.released for w in await waits_of(conn, parent.id)] == [None]
+    await wake(conn, parent.id)
+    await turn(gate, done_inline)
+    found = await item(conn, parent.id)
+    assert (found.state, found.outcome, found.result) == (ItemState.ENDED, Outcome.DONE, "done")
+
+
+async def test_a_turn_settles_beside_a_unit_adopting_one_child_and_ending_another(
+    conn: Session, db
+):
+    """While a turn holds the parent, another unit adopts a child (its key share on the
+    parent) and ends the child the turn waits on (waiting for the parent's row). The turn
+    settles beside that key share, without waiting on it, and that unit then releases the
+    wait: neither is aborted as a deadlock."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    async with db.write("adopt") as unit:
+        await queue.submit(unit, A, "first", parent=parent.id)
+    await turn(gate, adopting)
+    first = await take(gate, [A])
+    assert first is not None
+    await wake(conn, parent.id)
+    inside, go = asyncio.Event(), asyncio.Event()
+
+    async def held(turn: Turn) -> list[int]:
+        inside.set()
+        await go.wait()
+        return await adopting(turn)
+
+    async def produce() -> None:
+        async with gate._write("adopt and end") as unit:
+            await queue.submit(unit, A, "second", parent=parent.id)
+            assert await queue.end(unit, first, Outcome.DONE)
+
+    turning = asyncio.create_task(turn(gate, held))
+    async with asyncio.timeout(WAIT):
+        await inside.wait()
+    producing = asyncio.create_task(produce())
+    await until(lambda: waiting_on_a_lock(conn, FAN_IN), "the end waits for the parent")
+    go.set()
+    async with asyncio.timeout(WAIT):
+        await asyncio.gather(turning, producing)
+    assert [(w.children, w.released) for w in await waits_of(conn, parent.id)] == [
+        ((first.id,), Release.CHILDREN)
+    ]
+    assert await due(conn, parent.id)
 
 
 async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: Session, db):

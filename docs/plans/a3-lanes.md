@@ -168,7 +168,8 @@ fire → nightly turn ─submits→ intake ─ends→ fan-in → turn → classi
 ```
 
 The background lane is closed from the moment a nightly is due until its digest wait is released, or it ends. The
-owner lane is open throughout.
+owner lane is open throughout. Background work is also released when an earlier step failed, and the barrier reads
+the first (digest) wait's release, so the drain after a deadline release never extends it.
 
 ## Decisions
 
@@ -302,10 +303,10 @@ nightly, the taxonomy write API, the topic editor's note.
   `tonight` jobs' release, under the `tonight` lock the nightly's `OrchestratorWorker` declares, `locks=`).
 - A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops
   (`WorkGate._give_back`), or one stopped by a lost database (`WorkGate._settle`), ends it failed, and one whose lease
-  expired is ended failed by `store.work._retire_commands`, each without the Orchestrator's `finish`. Its resume rule needs a retry policy that spares a parent,
-  kept apart from command cancellation: `once` also has the supervisor install the running command's cancel listener
-  (`WorkGate._run`, `_stop_when`), and `again` end a command whose owner asked to cancel it, so Ctrl-C on a CLI
-  nightly must keep cancelling it during a turn and between turns.
+  expired is ended failed by `store.work._retire_commands`, each without the Orchestrator's `finish`. Its resume
+  rule needs a retry policy that spares a parent, kept apart from command cancellation: `once` also has the supervisor
+  install the running command's cancel listener (`WorkGate._run`, `_stop_when`), and `again` end a command whose
+  owner asked to cancel it, so Ctrl-C on a CLI nightly must keep cancelling it during a turn and between turns.
 
 **P3**, deferred from P2's last review round (each reproduced on Postgres; P3 builds the code that reaches it):
 - A `finish` that fails is retried, not dropped: the parent stays open and its finalization is tried again with
@@ -326,3 +327,23 @@ nightly, the taxonomy write API, the topic editor's note.
 - The background barrier counts started nightly parents and due enabled fires, not an unstarted fire left due after
   scheduling was turned off. A nightly with no archive (no text Worker) records its digest wait released with no
   members before it submits digests, as today's nightly skips the text wait.
+
+**P3**, from P2's PR review (#205):
+- The drain after a `deadline` release follows the attempts in flight at the cutoff, not the pass: a pass that goes
+  back to the queue (`Later`, its text not there yet) or is resubmitted during the drain stays open, so a P2 wait on
+  it holds (an item given back is still open; `_follow` swaps a successor in). That drain runs to its bound, an extra
+  wait the envelope accepts; its bound is today's drain. No mechanism releases it as those items stop running.
+- A pass withdrawn while adopted (dropped by a settle, or made stale by a new revision, while it awaits its text with
+  its next try in the future) stops counting in the digest wait at once, as today's digest query stops counting it:
+  the unit that drops or disqualifies it ends or retires its adopted item, which runs fan-in.
+- Adopted passes are uncapped only while their batch deadline holds: the claim decides by the batch deadline in
+  Postgres, so a pass or successor still pending after it takes the passes lane's ordinary capacity; passes already
+  running finish.
+- `nightly --limit` still bounds the nightly's pass work: adoption and admission apply the budget before a pass can
+  start, across replay, and passes beyond it stay ordinary queue work.
+- The nightly's run counts the outcomes and costs of the passes it adopted, each once across retries and replay, and
+  says where they are recorded (a standalone pass's Worker opens a full-text run of its own today). V3 compares
+  aggregate counts, so the text-passes figures (written, failed, retried, reconciled) come out as today's.
+- A non-batching night's `[digests] wait_minutes` cutoff runs from the grade step's recorded end (a failed grade step
+  included), capped by the night's deadline when there is one, and is carried through replay; not from when the
+  parent first records the digest wait.
