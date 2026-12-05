@@ -800,10 +800,12 @@ async def test_a_heartbeat_renews_the_lease_through_a_unit_fenced_on_the_item(co
                 leases.append(now.lease_until)
             return len(leases) == 3
 
-        await until(extended_twice, "the lease renewed twice while the unit is open")
-        finish.set()
-        async with asyncio.timeout(WAIT):
-            await unit
+        try:
+            await until(extended_twice, "the lease renewed twice while the unit is open")
+        finally:
+            finish.set()  # its transaction ends whatever the outcome
+            async with asyncio.timeout(WAIT):
+                await unit
         assert leases == sorted(leases) and attempts == [1]  # one lease, one run, extended
 
 
