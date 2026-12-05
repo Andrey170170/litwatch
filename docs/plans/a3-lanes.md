@@ -268,3 +268,16 @@ nightly, the taxonomy write API, the topic editor's note.
 ## Notes for later stages
 
 (Deferred findings from the build go here, each under the stage that owns it.)
+
+**P3**, from P2's turns (`jobs/orchestrator.py`, `store/work.py`):
+- The nightly's items are submitted with `turns`; its steps need admissions of their own, not the nightly's, which
+  the parent holds from its first take to its end. A parent between turns takes no room in its lane, so the steps can
+  run in the nightly lane (capacity 1) while a second nightly waits.
+- A parent waiting with no deadline is pending with `not_before` at `core.work.NEVER`; anything that lists pending
+  items by when they are due (the Jobs page in A4, a health check of overdue work) reads that as waiting, not due.
+- `end` gives a resubmitted item's successor no parent, and a wait holds the ids it was given: adopted passes whose
+  items are resubmitted (D2) need the successor adopted into the current wait (`store.work.record_wait`).
+- The run a parent owns is opened by `Turn.run` and closed in its last turn, in the unit that ends the parent
+  (`Turn.unit`), with what else must commit with that end (the `tonight` jobs' release).
+- A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops, or taken
+  back, ends it failed today. Its resume rule needs `once` to spare a parent.

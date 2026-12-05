@@ -46,11 +46,13 @@ pattern, built on the Work gate's own rows.
   process could run the next turn.
 - Its children are keyed by parent and step, so a replay submits nothing twice. Its body is deterministic: it decides
   only from its children's outcomes and its inputs, the night's deadline among them, never from the clock mid-way.
-- **Fan-in is kept in the database.** Each child records its parent; the unit that ends a parent's last open child
-  makes the parent due again. A wait with a deadline also sets it as the parent's earliest run time, so the parent
-  wakes when its children end or the deadline passes, whichever comes first. The Work gate records how the wait was
-  released, by its children ending or by the deadline, and replay goes on from that record: past the deadline the
-  parent moves on, and what is still open runs on without it.
+- **Fan-in is kept in the database.** Each child records its parent; the unit that ends the last open child of the
+  parent's current wait makes the parent due again. A wait with a deadline also sets it as the parent's earliest run
+  time, so the parent wakes when its children end or the deadline passes, whichever comes first. The Work gate
+  records how the wait was released, by its children ending or by the deadline, and replay goes on from that record:
+  past the deadline the parent moves on, and what is still open runs on without it, holding up no later wait.
+- **A parent holds its admission from its first turn to its end,** between turns too, so a second nightly waits for
+  the first; a parent between turns takes no room in its lane, and its children run under admissions of their own.
 - **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline. Its text-passes step
   reconciles the queue and makes failed passes ready again, as today, and the digests then wait as digests.md's
   "Timing" sets out: for the Focus Briefs and Area Weight re-checks the night queued, until each has finished, failed

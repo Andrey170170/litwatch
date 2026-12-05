@@ -9,7 +9,15 @@ taking an item with a lease, renewing it, taking expired leases back and settlin
 A change to a running item's lease (renewing it, settling the item) first locks the item's row,
 then checks the lease against the clock in a statement of its own: a statement that waited for
 the lock would otherwise judge it by the time it started, and keep a lease that ran out while it
-waited."""
+waited.
+
+A parent item, run in turns by an Orchestrator (`jobs.orchestrator`), keeps its children's
+records here too: its children (`parent_id`) and its waits on them (`work_waits`). Ending a
+child and deciding its parent's wake are serialized on the parent's row: the unit that ends a
+child locks it after the child's, and makes the parent due when no child of its current wait is
+still open (`_fan_in`); a turn holds it for its whole unit (`lock_parent`). Every path that ends
+an item that may be a child goes through `_fan_in`: `end` and `done_elsewhere` (the others end
+only commands and deliveries, never children)."""
 
 from __future__ import annotations
 
@@ -21,7 +29,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from litwatch.core.work import ItemState, Outcome, WorkItem, lane
+from litwatch.core.work import Child, ItemState, Outcome, Release, Waited, WorkItem, lane
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored
 
@@ -66,11 +74,15 @@ _WANTED = (
 )
 
 
-# Whether pending item `w` may be admitted as things stand: no item of its admission runs, and its
-# lane runs fewer items than its capacity. `take` makes sure of the lane under the lane's lock.
+# Whether pending item `w` may be admitted as things stand: no item of its admission runs, nor
+# holds it between turns (a parent, once taken, until it ends), and its lane runs fewer items
+# than its capacity. `take` makes sure of the lane under the lane's lock. A parent between turns
+# runs nothing, so it takes no room in its lane: its children run in theirs.
 _ADMITTED = (
     "NOT EXISTS (SELECT 1 FROM work_items r WHERE r.admission = w.admission "
     "AND r.state = 'running') "
+    "AND NOT EXISTS (SELECT 1 FROM work_items r WHERE r.admission = w.admission "
+    "AND r.turns AND r.state <> 'ended' AND r.attempts > 0 AND r.id <> w.id) "
     "AND w.lane IN (SELECT l.name FROM lanes l WHERE l.capacity > "
     "(SELECT count(*) FROM work_items r WHERE r.lane = l.name AND r.state = 'running'))"
 )
@@ -133,12 +145,16 @@ async def submit(
     admission: str | None = None,
     lasting: bool = False,
     priority: int = 0,
+    parent: int | None = None,
+    turns: bool = False,
     _ensure: bool = False,
 ) -> WorkItem:
     """Submit the work `key` of `kind`, to run no earlier than `not_before` (now when not
     given), in its kind's lane (`core.work.lane`), admitted one at a time per `admission` (its
     kind when not given), in line among the items due by `priority`, the lowest first (`take`).
-    Returns the item.
+    Returns the item. A new item is the child of item `parent`, when given; with `turns`, it is
+    a parent run in turns (`jobs.orchestrator`), which holds its admission from its first take
+    to its end, between turns too (`_ADMITTED`), so its children need admissions of their own.
 
     A key is the work within its kind (a pass's id, an integration's name). A submission whose
     key is still open is the same item, and its scope stays: a pending one is brought forward
@@ -163,6 +179,8 @@ async def submit(
         "lane": lane(kind),
         "lasting": lasting,
         "priority": priority,
+        "parent": parent,
+        "turns": turns,
     }
     # A key found free may be taken by a concurrent insert before ours, or the item found may end
     # and hand its key to a successor while we wait for its row: either way it is looked up
@@ -179,9 +197,9 @@ async def submit(
             inserted = await (
                 await unit.execute(
                     "INSERT INTO work_items (kind, key, scope, not_before, admission, lane, "
-                    "lasting, priority) VALUES (%(kind)s, %(key)s, %(scope)s, "
+                    "lasting, priority, parent_id, turns) VALUES (%(kind)s, %(key)s, %(scope)s, "
                     "COALESCE(%(at)s::timestamptz, now()), %(admission)s, %(lane)s, "
-                    "%(lasting)s, %(priority)s) "
+                    "%(lasting)s, %(priority)s, %(parent)s, %(turns)s) "
                     f"ON CONFLICT (kind, key) WHERE {_TAKEN} DO NOTHING RETURNING {_COLUMNS}",
                     params,
                 )
@@ -284,9 +302,10 @@ async def done_elsewhere(
     unit: WriteUnit, kind: str, key: str, *, besides: int | None = None
 ) -> None:
     """The work `key` of `kind` was done elsewhere (a pass a nightly worked inline): its pending
-    item ends done, with nothing left to do, and a running one other than `besides` (the
-    caller's own item) is wanted again at once, so a Worker that is about to have it wait looks
-    again first, and finds the work done. In the unit that did the work.
+    item ends done, with nothing left to do, its parent's wait released if it was the last open
+    child of it (`_fan_in`), and a running one other than `besides` (the caller's own item) is
+    wanted again at once, so a Worker that is about to have it wait looks again first, and
+    finds the work done. In the unit that did the work.
 
     Its row is locked as `submit` locks it, and its state read after, in a statement of its
     own: a take or a settling in flight is waited for. One found ended meanwhile may have handed
@@ -305,7 +324,9 @@ async def done_elsewhere(
             "SELECT 1 FROM work_items WHERE id = %s FOR NO KEY UPDATE", (found["id"],)
         )
         row = await (
-            await unit.execute("SELECT state FROM work_items WHERE id = %s", (found["id"],))
+            await unit.execute(
+                "SELECT state, parent_id FROM work_items WHERE id = %s", (found["id"],)
+            )
         ).fetchone()
         assert row is not None  # items are never deleted
         if row["state"] == "pending":
@@ -314,6 +335,7 @@ async def done_elsewhere(
                 "WHERE id = %s",
                 (found["id"],),
             )
+            await _fan_in(unit, row["parent_id"])
             return
         if row["state"] == "running":
             await unit.execute(
@@ -459,12 +481,12 @@ async def _held(
     unit: WriteUnit, item_id: int, token: UUID, *, live: bool, lock: LiteralString = "FOR UPDATE"
 ) -> dict[str, Any] | None:
     """Lock the item's row (`lock`) and say whether `token` holds it, its lease unexpired with
-    `live`: when it does, the clock's reading (`at`) and whether the item was resubmitted; None
-    when it does not."""
+    `live`: when it does, the clock's reading (`at`), whether the item was resubmitted, and its
+    parent; None when it does not."""
     await unit.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
     row = await (
         await unit.execute(
-            "SELECT c.at, w.resubmitted, w.cancel_asked, "
+            "SELECT c.at, w.resubmitted, w.cancel_asked, w.parent_id, "
             "COALESCE(w.lease_token = %s AND (NOT %s OR w.lease_until > c.at), false) AS held "
             "FROM work_items w, (SELECT clock_timestamp() AS at) c WHERE w.id = %s",
             (token, live, item_id),
@@ -505,8 +527,9 @@ async def end(
     stops). An item ended as stopped (`STOPPED`) whose owner's cancel was asked first ends
     `CANCELLED`, so its command does not submit it again. One resubmitted while it ran ends as
     itself, its record kept, and a fresh pending item takes its key, with its scope, admission
-    and lane, wanted when the resubmission asked. False when the lease is no longer held: the
-    item is not this worker's to settle."""
+    and lane, wanted when the resubmission asked. A child's end releases its parent's wait
+    when it was the last open child of it (`_fan_in`). False when the lease is no longer held:
+    the item is not this worker's to settle."""
     assert item.lease_token is not None  # a taken item has its lease
     held = await _held(unit, item.id, item.lease_token, live=live)
     if held is None:
@@ -527,6 +550,7 @@ async def end(
             "WHERE id = %s",
             (item.id,),
         )
+    await _fan_in(unit, held["parent_id"])
     await _notify(unit, item.kind)
     return True
 
@@ -598,9 +622,10 @@ async def wait_seconds(
 
 
 async def link_run(unit: WriteUnit, item: WorkItem, run_id: int) -> None:
-    """Record that the running item works the run `run_id` (a job's chunk, on the job's run):
-    the run is alive by this claim of the item, while its lease is (`store.runs.ALIVE`), and no
-    longer by an earlier chunk's. In the item's own unit."""
+    """Record that the running item works the run `run_id` (a job's chunk, on the job's run, or
+    a parent's turn, on the run it owns across its turns): the run is alive by this claim of
+    the item, while its lease is (`store.runs.ALIVE`), and no longer by an earlier chunk's; a
+    parent's run, while the parent has not ended. In the item's own unit."""
     await unit.execute("UPDATE work_items SET run_id = %s WHERE id = %s", (run_id, item.id))
     await unit.execute("UPDATE runs SET lease_token = %s WHERE id = %s", (item.lease_token, run_id))
 
@@ -792,3 +817,128 @@ async def migrated(unit: ReadUnit) -> bool:
     ).fetchone()
     assert row is not None  # a SELECT of a value has its row
     return row["found"]
+
+
+# -- a parent's children and waits (`jobs.orchestrator`) -------------------------------------------
+
+
+async def _fan_in(unit: WriteUnit, parent_id: int | None) -> None:
+    """In the unit that ends a child of `parent_id` (none when None), after the child's row:
+    lock the parent's row, then, in a statement of its own, which sees every end committed
+    while it waited, release its current wait if no child of it is still open, making the
+    parent due at once, notified. Two children ending at once take turns on the parent's row:
+    the earlier sees the later's child still open, the later sees the earlier's end and
+    releases the wait. A child a released wait left open is in no current wait, and holds up
+    none."""
+    if parent_id is None:
+        return
+    await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR NO KEY UPDATE", (parent_id,))
+    released = await (
+        await unit.execute(
+            "UPDATE work_waits w SET released = 'children', released_at = now() "
+            "WHERE w.parent_id = %s AND w.released IS NULL AND NOT EXISTS ("
+            "SELECT 1 FROM work_items c WHERE c.id = ANY(w.children) AND c.state <> 'ended') "
+            "RETURNING w.name",
+            (parent_id,),
+        )
+    ).fetchone()
+    if released is None:
+        return
+    woken = await (
+        await unit.execute(
+            "UPDATE work_items SET not_before = now() WHERE id = %s AND state = 'pending' "
+            "RETURNING kind",
+            (parent_id,),
+        )
+    ).fetchone()
+    if woken is not None:
+        await _notify(unit, woken["kind"])
+
+
+async def lock_parent(unit: WriteUnit, item: WorkItem) -> tuple[datetime, int | None]:
+    """Lock the row of the parent whose turn this unit runs, to the unit's end, so no child of
+    it ends meanwhile (`_fan_in` waits). Returns the clock's reading after the lock, which
+    decides the deadlines the turn finds passed, and the run the parent owns, if it opened one
+    (`link_run`)."""
+    await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR UPDATE", (item.id,))
+    row = await (
+        await unit.execute(
+            "SELECT clock_timestamp() AS at, run_id FROM work_items WHERE id = %s", (item.id,)
+        )
+    ).fetchone()
+    assert row is not None  # items are never deleted
+    return row["at"], row["run_id"]
+
+
+async def children(unit: ReadUnit, parent_id: int) -> list[Child]:
+    """The parent's children, as they stand."""
+    rows = await (
+        await unit.execute(
+            "SELECT id, kind, key, outcome, result, error FROM work_items "
+            "WHERE parent_id = %s ORDER BY id",
+            (parent_id,),
+        )
+    ).fetchall()
+    return [
+        Child(
+            id=r["id"],
+            kind=r["kind"],
+            key=r["key"],
+            outcome=Outcome(r["outcome"]) if r["outcome"] else None,
+            result=r["result"],
+            error=r["error"],
+        )
+        for r in rows
+    ]
+
+
+async def waits(unit: ReadUnit, parent_id: int) -> list[Waited]:
+    """The parent's waits, released or not."""
+    rows = await (
+        await unit.execute(
+            "SELECT name, children, deadline, released, left_open FROM work_waits "
+            "WHERE parent_id = %s ORDER BY waited_at, name",
+            (parent_id,),
+        )
+    ).fetchall()
+    return [
+        Waited(
+            name=r["name"],
+            children=tuple(r["children"]),
+            deadline=r["deadline"],
+            released=Release(r["released"]) if r["released"] else None,
+            left_open=frozenset(r["left_open"]),
+        )
+        for r in rows
+    ]
+
+
+async def record_wait(
+    unit: WriteUnit,
+    parent_id: int,
+    name: str,
+    children: Collection[int],
+    *,
+    deadline: datetime | None = None,
+    released: Release | None = None,
+    left_open: Collection[int] = (),
+) -> None:
+    """Record the parent's wait `name` on `children`, until `deadline`: holding (its current
+    wait) or `released` as given, with the children a deadline left open. In the turn's unit,
+    which holds the parent's row (`lock_parent`)."""
+    await unit.execute(
+        "INSERT INTO work_waits (parent_id, name, children, deadline, released, released_at, "
+        "left_open) VALUES (%(parent)s, %(name)s, %(children)s, %(deadline)s, %(released)s, "
+        "CASE WHEN %(released)s::text IS NULL THEN NULL ELSE now() END, %(left_open)s) "
+        "ON CONFLICT (parent_id, name) DO UPDATE SET children = EXCLUDED.children, "
+        "deadline = EXCLUDED.deadline, released = EXCLUDED.released, "
+        "released_at = EXCLUDED.released_at, left_open = EXCLUDED.left_open",
+        {
+            "parent": parent_id,
+            "name": name,
+            "children": list(children),
+            "deadline": deadline,
+            "released": released,
+            "left_open": sorted(left_open),
+        },
+    )

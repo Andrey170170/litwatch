@@ -567,6 +567,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     for index in (
         "work_items_pending",  # the due items
         "work_items_admitted",  # whether their admission runs
+        "work_items_turns",  # or a parent holds it between turns
         "work_items_lane_running",  # how many of a lane's items run
     ):
         assert index in item, item

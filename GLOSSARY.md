@@ -191,6 +191,12 @@ its own record; a job's chunk runs the steps its work needs inline. From the rew
 A share of the Work gate's capacity that some kinds of work run in (nightly, owner, background, passes, deliveries),
 so the owner's work runs beside a nightly instead of waiting on it. From A3.
 
+**Turn**:
+One short run of a parent work item, such as the nightly: its code runs from the top, each step it names returning
+that child's outcome if the child ended, submitting it if it has none, or ending the turn if it is still open. The
+parent then **waits**, holding no lease, until the children it waits on have ended or the wait's deadline passes;
+how each wait was released is recorded, so the next turn decides the same way. From A3.
+
 **Lease**:
 A worker's hold on a work item, renewed while it works. An item whose lease lapses is taken back and tried again,
 and no write made under the lost lease commits.

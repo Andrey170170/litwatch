@@ -18,7 +18,8 @@ fails, finds the lease lost, or does not confirm it before it lapses, cancels th
 whatever the Worker returns after that is ignored. An item whose lease expires (its process
 died, or lost the database) is taken back and run again, by this process or another.
 
-A Worker returns how the item ended: `Done` (or None), or `Later` to have it wait and run again.
+A Worker returns how the item ended: `Done` (or None), `Later` to have it wait and run again,
+or `Settled` when it settled the item itself, in its own unit (an Orchestrator's turn).
 One that raises fails the item, with the cost a `TerminalError` carries, unless the database was
 lost under it, or a statement lost a deadlock or a serialization conflict to another transaction
 (`conflicted`): then the item is given back to be tried again, so a turn or a pass is never left
@@ -112,6 +113,13 @@ class Later:
     at: datetime
 
 
+@dataclass(frozen=True)
+class Settled:
+    """The Worker settled its item itself, under its lease, in a unit of its own: an
+    Orchestrator's turn (`jobs.orchestrator`), whose submissions commit with its end. Nothing is
+    left for the gate to record."""
+
+
 class TerminalError(Exception):
     """A Worker's item failed for good after spending `cost` dollars (None: unknown): raised,
     the item ends failed with its cost, as `Done` ends one done with it."""
@@ -121,7 +129,7 @@ class TerminalError(Exception):
         self.cost = cost
 
 
-type Result = Done | Later
+type Result = Done | Later | Settled
 # A Worker runs one item of its kind and says how it ended; None is `Done()`.
 type Worker = Callable[[WorkItem], Awaitable[Result | None]]
 
@@ -493,6 +501,8 @@ class WorkGate:
         elif isinstance(result := handler.result(), Later):
             at = result.at
             await self._change("wait", lambda unit: queue.again(unit, item, at))
+        elif isinstance(result, Settled):
+            pass
         else:
             cost, kept = (None, None) if result is None else (result.cost, result.result)
             await self._change(

@@ -1,11 +1,12 @@
 """Work items (docs/specs/architecture/a2-work-gate.md, "Work items"): one attempt at one unit
-of work, as the Work gate records, admits and leases it; and the lane each is admitted in
-(docs/specs/architecture/a3-lanes.md, "Lanes")."""
+of work, as the Work gate records, admits and leases it; the lane each is admitted in
+(docs/specs/architecture/a3-lanes.md, "Lanes"); and a parent's children and waits, as its
+Orchestrator's turns read them (ibid., "The Orchestrator")."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -73,3 +74,42 @@ class WorkItem:
     priority: int = 0  # its place in line among those due: the lowest first
     result: Any = None
     cancel_asked: datetime | None = None
+
+
+# The `not_before` of a parent that waits on its children with no deadline: only the unit that
+# ends the last of them makes it due again.
+NEVER = datetime(9999, 12, 31, tzinfo=UTC)
+
+
+class Release(StrEnum):
+    """How a parent's wait was released."""
+
+    CHILDREN = "children"  # every child it waits on ended
+    DEADLINE = "deadline"  # its deadline passed first; the children still open run on
+
+
+@dataclass(frozen=True)
+class Child:
+    """A parent's child item as its turn reads it. `outcome` (and `result`, `error`) is None
+    while it is open, or when the wait it was read at was released by its deadline before it
+    ended, as that release recorded, whatever it did since."""
+
+    id: int
+    kind: str
+    key: str
+    outcome: Outcome | None = None
+    result: Any = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Waited:
+    """A wait of a parent's, named in its body: on `children`, until they have all ended or
+    `deadline` passes. `released` says how it was, None while it holds; `left_open`, the
+    children still open when its deadline released it."""
+
+    name: str
+    children: tuple[int, ...]
+    deadline: datetime | None
+    released: Release | None
+    left_open: frozenset[int] = frozenset()
