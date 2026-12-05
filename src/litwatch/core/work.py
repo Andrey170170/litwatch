@@ -35,10 +35,12 @@ class Lane(StrEnum):
 
 # The kinds outside the owner lane, by the names their stores give them (`jobs.commands` for
 # the CLI's). A3's P3 routes jobs by subtype and Deep passes by purpose; until then, by kind,
-# and Deep passes stay in the owner lane, so one never takes a text pass's place.
+# and Deep passes stay in the owner lane, so one never takes a text pass's place. The CLI's
+# nightly stays there too while the run lock keeps one nightly at a time: a scheduled one left
+# running by a `serve` killed, which a `serve` without the schedule never takes back, must not
+# hold it out.
 _LANES = {
     "nightly": Lane.NIGHTLY,
-    "command:nightly": Lane.NIGHTLY,
     "fulltext": Lane.PASSES,
     "deliver": Lane.DELIVERIES,
 }

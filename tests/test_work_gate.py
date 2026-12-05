@@ -760,9 +760,22 @@ async def test_a_unit_holding_an_item_keeps_it_from_a_takeover(conn: Session, db
     assert await probed(conn) == [1]  # the unit's write, under its lease, committed
 
 
-async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Session, db):
+async def test_a_heartbeat_held_off_by_a_unit_goes_through_once_it_ends(conn: Session, db):
+    """A unit fenced on the item holds its row: the beat finds it held and tries again shortly,
+    within the lease, rather than wait on it; once the unit ends, the lease is renewed."""
     attempts: list[int] = []
     started = asyncio.Event()
+    gate = WorkGate(db, lease=timedelta(seconds=6), poll=60)
+    held_off = asyncio.Event()
+    renew = gate.renew
+
+    async def renewing(item: WorkItem) -> bool | None:
+        renewed = await renew(item)
+        if renewed is None:
+            held_off.set()
+        return renewed
+
+    gate.renew = renewing
 
     async def worker(item: WorkItem) -> None:
         attempts.append(item.attempts)
@@ -771,7 +784,7 @@ async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Ses
 
     submitted = await submit(db, "fulltext", "1")
     # A lease long enough to let the unit go well within it, renewed every two seconds.
-    async with serving(WorkGate(db, lease=timedelta(seconds=6), poll=60), {"fulltext": worker}):
+    async with serving(gate, {"fulltext": worker}):
         async with asyncio.timeout(WAIT):
             await started.wait()
         held = await item(conn, submitted.id)
@@ -787,7 +800,8 @@ async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Ses
         unit = asyncio.create_task(writing())
         async with asyncio.timeout(WAIT):
             await inside.wait()
-        await until(lambda: waiting_on_a_lock(conn, "SELECT 1 FROM work_items"), "the beat waits")
+        async with asyncio.timeout(WAIT):
+            await held_off.wait()  # the beat found the row held, and waits for nothing
         finish.set()
         async with asyncio.timeout(WAIT):
             await unit
@@ -901,6 +915,39 @@ async def test_a_worker_stopped_for_its_lease_finishes_its_cleanup_as_the_gate_s
         async with asyncio.timeout(WAIT):
             await cleaning.wait()
     assert cleaned.is_set()
+
+
+async def test_a_renewal_waits_for_no_unit_fenced_on_its_item(conn: Session, db, other):
+    """A unit holding the item's row (its Worker's, fenced and waiting on a lock of its own)
+    makes the renewal say so at once, its Work gate connection given back, not wait for it;
+    once the row is free, the renewal confirms the lease."""
+    gate = WorkGate(db)
+    await submit(db, "fulltext", "1")
+    item = await take(gate, ["fulltext"])
+    assert item is not None
+    async with other.transaction():
+        await other.execute("SELECT 1 FROM work_items WHERE id = %s FOR UPDATE", (item.id,))
+        async with asyncio.timeout(5):
+            assert await gate.renew(item) is None
+    assert await gate.renew(item) is True
+
+
+async def test_an_upkeep_that_fails_holds_back_no_claim(conn: Session, db):
+    started = asyncio.Event()
+
+    async def failing() -> None:
+        raise psycopg.OperationalError("the connection is lost")
+
+    await submit(db, "fulltext", "1")
+    gate = WorkGate(db, poll=60)
+    task = asyncio.create_task(gate.run({"fulltext": finished(started)}, upkeep=[failing]))
+    try:
+        async with asyncio.timeout(WAIT):
+            await started.wait()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def test_a_stopping_gate_returns_once_a_renewal_in_flight_has_ended(

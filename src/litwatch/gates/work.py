@@ -224,7 +224,7 @@ class WorkGate:
         self._wake = asyncio.Event()
         self._waiting = False
         # Renewals cut off at their lease's end, kept until they have unwound.
-        self._unwinding: set[asyncio.Task[bool]] = set()
+        self._unwinding: set[asyncio.Task[bool | None]] = set()
         self._keys: Mapping[str, Collection[str]] | None = None  # as `run` was given them
         # The items running here, each with what is set when its owner asks to cancel it.
         self._running: dict[int, asyncio.Event] = {}
@@ -264,11 +264,15 @@ class WorkGate:
         """Wait for the renewals cut off at their lease's end (`_heartbeat`) to unwind."""
         await asyncio.gather(*self._unwinding, return_exceptions=True)
 
-    async def renew(self, item: WorkItem) -> bool:
-        """Renew the lease on `item`; False when it is lost."""
+    async def renew(self, item: WorkItem) -> bool | None:
+        """Renew the lease on `item`; False when it is lost, None when a unit fenced on it holds
+        its row (its Worker's), to be tried again shortly."""
         assert item.lease_token is not None  # a taken item has its lease
-        async with self._write("renew") as unit:
-            return await queue.renew(unit, item.id, item.lease_token, self.lease)
+        try:
+            async with self._write("renew") as unit:
+                return await queue.renew(unit, item.id, item.lease_token, self.lease)
+        except psycopg.errors.LockNotAvailable:
+            return None
 
     async def take_back(self, kinds: list[str]) -> list[WorkItem]:
         """Take back the items of `kinds` whose lease expired."""
@@ -310,7 +314,12 @@ class WorkGate:
                             await self._cancels()
                             await self.take_back(kinds)
                             for each in upkeep:
-                                await each()
+                                try:
+                                    await each()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:  # its own failure holds back no claim
+                                    log.exception("work: upkeep failed")
                             while await self._claim(kinds, workers, supervisors):
                                 pass
                             async with self.db.read("work: next wait", work_gate=True) as unit:
@@ -522,14 +531,17 @@ class WorkGate:
     ) -> None:
         """Renew the item's lease every third of it. Each renewal, from asking the pool for a
         connection to its commit, must confirm the lease before the lease last confirmed lapses
-        (counted from `since`, a time no later than the lease's start). When a renewal fails,
+        (counted from `since`, a time no later than the lease's start); one that finds the row
+        held by its Worker's unit is tried again shortly, within that lease. When a renewal fails,
         finds the lease lost, or the lease lapses first, set `lost` and cancel the handler at
         once."""
         clock = asyncio.get_running_loop().time
         lease = self.lease.total_seconds()
+        busy = False
         while True:
             lapses = since + lease
-            await asyncio.sleep(max(0.0, since + lease / 3 - clock()))
+            due = clock() + RETRY_SECONDS if busy else since + lease / 3
+            await asyncio.sleep(max(0.0, min(due, lapses) - clock()))
             asked = clock()
             renewal = asyncio.create_task(self.renew(item))
             try:
@@ -546,9 +558,12 @@ class WorkGate:
             if (error := renewal.exception()) is not None:
                 log.warning("work: renewing item %s's lease failed: %s", item.id, error)
                 break
-            if not renewal.result():
+            renewed = renewal.result()
+            if renewed is False:
                 break
-            since = asked
+            busy = renewed is None  # its Worker's unit holds the row: again shortly
+            if not busy:
+                since = asked
         lost.set()
         _stop(handler, "its lease was lost")
 
