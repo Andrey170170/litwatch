@@ -74,7 +74,7 @@ async def test_a_schema_whose_migration_failed_is_dropped_when_the_next_is_built
         before = await schemas(conn)
         await conn.execute("CREATE TABLE probe (id int PRIMARY KEY)")  # the next is built afresh
 
-    async def broken(conn):
+    async def broken(conn: sessions.Session) -> None:
         raise RuntimeError("a migration that fails")
 
     with monkeypatch.context() as patch:

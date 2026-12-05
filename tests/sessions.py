@@ -140,7 +140,8 @@ async def clean(dsn: str) -> AsyncGenerator[Session]:
     global _shared
     if _shared is not None:
         async with await connect(_shared.dsn, _shared.name) as conn:
-            if _shared.dsn == dsn and await _fingerprint(conn) == _shared.print:
+            built = _shared.print is not None and _shared.dsn == dsn
+            if built and await _fingerprint(conn) == _shared.print:
                 await _empty(conn)
                 conn.test_dsn, conn.test_schema = dsn, _shared.name
                 yield conn
