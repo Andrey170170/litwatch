@@ -14,7 +14,7 @@ edit commits at once and settles its papers again as work. Decisions from the sh
 - **The nightly is one item that does everything inside itself.** Its stages leave no record of their own, and it
   works its text passes inline, looking every 30 seconds until the digests' deadline.
 - **A taxonomy edit settles every paper it reaches in one transaction** under the exclusive taxonomy lock: up to
-  6,777 for a Field, with every page that loads the taxonomy waiting behind it.
+  6,777 for a Field, with every other write that takes the taxonomy lock waiting behind it.
 - **One pool of 10 connections serves everything,** and nothing keeps connections for lease heartbeats or requests
   (V9's first night, `notes/v9-pool-exhaustion-2026-11-30.md`).
 
@@ -45,13 +45,16 @@ pattern, built on the Work gate's own rows.
 - Its children are keyed by parent and step, so a replay submits nothing twice. Its body is deterministic: it decides
   only from its children's outcomes and its inputs, the night's deadline among them, never from the clock mid-way.
 - **Fan-in is kept in the database.** Each child records its parent; the unit that ends a parent's last open child
-  makes the parent due again. A step with a deadline also sets it as the parent's earliest run time, so the parent
-  wakes when its children end or the deadline passes, whichever comes first.
+  makes the parent due again. A wait with a deadline also sets it as the parent's earliest run time, so the parent
+  wakes when its children end or the deadline passes, whichever comes first. The Work gate records how the wait was
+  released, by its children ending or by the deadline, and replay goes on from that record: past the deadline the
+  parent moves on, and what is still open runs on without it.
 - **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline. Its text-passes step
-  waits until the passes its steps queued have ended, or the deadline has passed; then the digests are written. The
-  30-second polling goes.
-- **A failed step does not stop the night** (Q8). A step that ends failed, after the gate's retries for a lost
-  database or a conflict, is recorded, the later steps run on what exists, the digests are still written, and the
+  reconciles the queue and makes failed passes ready again, as today, and the digests then wait as digests.md's
+  "Timing" sets out: for the Focus Briefs and Area Weight re-checks the night queued, until each has finished, failed
+  or gone terminal, or until the deadline, passes already under way at it finishing first. The 30-second polling
+  goes.
+- **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, the digests are still written, and the
   nightly ends done with failures, naming the step. That is today's rule for an incomplete intake, made general.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
@@ -67,12 +70,15 @@ today's per-kind limits hold:
 |---|---|---|
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
 | **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly; its calls are normal calls, not in the night's batches |
-| **background** | re-runs, replays | gives way to the nightly (pipeline.md, section 10): no chunk starts while a nightly is due or its grade or text-passes step is open |
+| **background** | re-runs, replays | gives way to the nightly (pipeline.md, section 10): from the moment a nightly is due until its text-passes step's wait is released, no new chunk starts, between the nightly's turns too |
 | **passes** | full-text and Deep passes | four text passes at once, the nightly's first; background Deep work no longer takes the share a due nightly needs |
 | **deliveries** | integration deliveries | one per integration |
 
 - Concurrent writes stay safe through the per-paper locks; spend is governed as today (the monthly budgets alert, a
   re-run's ceiling stops it), whichever lanes run at once.
+- **Work that overlaps records once.** A Process job's steps and the nightly's can pick the same paper. A result or
+  failure is recorded only if the paper is still due for that step when its write unit runs; the other is dropped.
+  Its model call may have been paid for twice, which is accepted.
 - **The pool has lanes too.** Lease heartbeats and the Work gate's bookkeeping, and API requests, each keep a share
   of connections, so a wide step cannot make a heartbeat or a page wait toward the pool's timeout.
 - **Admission is decided in Postgres** (Q12): capacity, priority and barriers under row locks, never in one
@@ -84,16 +90,19 @@ today's per-kind limits hold:
 **An edit commits at once, and settling its papers again is work** (Q9, Q13):
 
 - The edit's unit saves the tree under the exclusive taxonomy lock and submits the papers it reaches as settling
-  work in chunks, in the owner lane, each chunk under per-paper locks only. A Field-sized edit returns in under a
+  work in chunks, in the owner lane. The exclusive lock ends with the Save's unit; each chunk takes the shared taxonomy
+  lock and its papers' locks, in the gate's usual order. A Field-sized edit returns in under a
   second.
 - While its chunks run, lists show the papers' old standing, and the class's Taxonomy row and its topic page show a
   "re-sorting" chip, in the current status styling, gone when the last chunk ends.
-- A second edit submits a fresh set, and the first edit's chunks still pending are dropped. Settling reads current
-  state, so that is safe.
+- A second edit submits the papers it reaches too. Nothing pending is dropped: a paper already waiting to settle is
+  not submitted twice, and settling reads current state, so each paper settles against the newest tree.
 - Reordering topics and importing YAML take the same path.
-- **Re-sorting is not regrading.** Settling calls no model; it only queues a Brief for a paper that newly qualifies,
-  as today. Regrading happens only through the re-run offer, which stays deferrable (offered, tonight, dismissed).
-  Save commits with no confirmation step, and says how many papers re-sort.
+- **Re-sorting is not regrading.** Settling applies the existing standing, library and pass rules and calls no
+  model; the passes it queues or withdraws are those it would today. Regrading happens only through the re-run
+  offer, which stays deferrable (offered, tonight, dismissed). Save commits with no confirmation step, and the offer's
+  first line says how many papers re-sort (DESIGN.md, "The re-run offer": "Saved. Re-sorting 953 papers; papers it
+  brings in show ungraded until a re-run grades them.").
 
 ## The taxonomy write API
 

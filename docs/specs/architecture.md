@@ -100,8 +100,9 @@ One gate per shared resource. Nothing reaches the resource except through its ga
   as child work and appears in the log as a parent with children. Its barriers are kept in Postgres: the unit that
   ends its last open child, or a step's deadline, makes it due again, and it runs another short turn. The Model gate
   gathers many items' calls into one provider batch.
-- **A taxonomy edit commits at once,** and re-settling the affected papers is submitted as work in chunks, with
-  per-paper locks only. For seconds to a minute, lists show the old standing and the class says it is re-sorting.
+- **A taxonomy edit commits at once,** and re-settling the affected papers is submitted as work in chunks, each
+  under the shared taxonomy lock and its papers' locks. For seconds to a minute, lists show the old standing and
+  the class says it is re-sorting.
 - **Events stay as they are:** append-only facts in the outbox, written in the same transaction as their data; the
   contract integrations read, the Notion export's included, does not change. Delivering them becomes work items, one
   batch of events for one integration each, with its result in the log.
