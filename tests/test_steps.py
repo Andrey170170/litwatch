@@ -251,7 +251,7 @@ async def test_a_call_with_no_answer_never_moves_down_nor_counts(conn: Session, 
         await night(conn, models, LISTED)
     assert await calls_for(conn, A.id, "analyse") == [ANALYSE[0]] * (FAILED_RUNS + 1)
     (failure,) = await rows(conn, "SELECT * FROM step_failures WHERE paper_id = %s", A.id)
-    assert (failure["failed_runs"], failure["refused"]) == (0, [])
+    assert (failure["step"], failure["failed_runs"], failure["refused"]) == ("analysis", 0, [])
     assert failure["last_error"].startswith("timeout")
     assert await in_read(conn, failures.stuck, "analysis", FAILED_RUNS) == []
 

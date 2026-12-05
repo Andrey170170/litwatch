@@ -652,13 +652,11 @@ async def test_the_nightly_reconcile_is_not_cut_short_by_the_limit(db: Session, 
         opinions={},
     )
     await in_write(db, verdicts.add, found)  # and no settle
+    text_passes = "SELECT * FROM fulltext_passes WHERE paper_id = %s AND kind <> 'deep'"
+    assert await (await db.execute(text_passes, (other.id,))).fetchall() == []
     monkeypatch.setattr(fulltext, "archive_for", lambda config: None)  # queued, not worked
     await nightly.run(gate, CONFIG, fetch=False, limit=1, models=Writer().gate(CONFIG))
-    (row,) = await (
-        await db.execute(
-            "SELECT * FROM fulltext_passes WHERE paper_id = %s AND kind <> 'deep'", (other.id,)
-        )
-    ).fetchall()
+    (row,) = await (await db.execute(text_passes, (other.id,))).fetchall()
     assert (row["kind"], row["reason"], row["state"]) == ("brief", "focus", "awaiting_text")
 
 

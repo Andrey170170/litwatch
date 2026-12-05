@@ -2205,6 +2205,12 @@
         "startColumn": 30,
         "endColumn": 70,
         "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 19,
+        "lineCount": 1
       }
     ],
     "tests/test_fulltext.py": [

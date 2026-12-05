@@ -1,8 +1,8 @@
 """Deep card passes: which papers get one and when (the owner's request, Unsave and Area picks
 included), working one against the archive and a fake deep service, the usage each attempt
-records, the lease and a worker that dies mid-job, the service's failures and the paper's, no
-daily cap, revisions, and what the API shows. A Deep read: its format tag, its figures and
-their endpoint, its reviews in the trace, its `review` note on Needs you."""
+records, the lease and a worker that dies mid-job, the service's failures and the paper's,
+revisions, and what the API shows. A Deep read: its format tag, its figures and their
+endpoint, its reviews in the trace, its `review` note on Needs you."""
 
 import asyncio
 import contextlib
@@ -1108,13 +1108,10 @@ async def test_a_submission_the_service_refused_is_tried_again_after_the_pause(d
     assert made["usage"] == USAGE and fake.started == 1
 
 
-@pytest.mark.parametrize(
-    ("status", "said"),
-    [(422, "paper.id, paper.title, and paper.body are required")],
-)
 async def test_a_submission_the_service_turns_down_for_what_it_is_counts_and_pauses_nothing(
-    db: Session, status, said
+    db: Session,
 ):
+    status, said = 422, "paper.id, paper.title, and paper.body are required"
     await grade(db, Fit.CENTRAL)
     await grade(db, Fit.CENTRAL, Q.id)
     fake = FakeDeep(DONE)

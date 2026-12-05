@@ -720,7 +720,6 @@ async def test_serve_delivers_its_own_turns_and_ends_and_wakes_none_of_the_other
         assert first["attempts"] == 2  # taken back from the dead process, and run again
         ids += await emit(conn, events.PAPER_SAVED)
         await until(delivered, "the next event is posted too")
-    assert hook.http.is_closed and deep.client.http.is_closed  # every integration, as it ends
     for name in (gone.name, deep.name):
         (left,) = await turns(conn, name)  # and none made since
         assert (left["state"], left["outcome"], left["error"]) == (
@@ -752,6 +751,43 @@ async def test_a_turn_no_one_serves_ends_once_its_lease_lapses(conn: Session):
     (turn,) = await turns(conn, "gone")
     assert (turn["state"], turn["outcome"], turn["error"]) == ("ended", "failed", queue.UNSERVED)
     assert [t["state"] for t in await items_of(conn, "other", "x")] == ["pending"]
+
+
+async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_integration(
+    monkeypatch,
+):
+    deep = Deep(DeepClient("http://deep.test"))
+    recorder = Recorder()
+    closed = []
+
+    async def aclose():
+        closed.append(recorder.name)
+
+    recorder.aclose = aclose
+    served, given = {}, {}
+
+    async def run(gate, workers, *, keys=None, supersede=False, upkeep=()):
+        served.update(workers)
+        given.update(keys or {})
+        gate.registered.set()  # as its `workers` row is written
+        await asyncio.Event().wait()
+
+    async def sweep(worker):
+        pass  # no database here
+
+    monkeypatch.setattr(WorkGate, "run", run)
+    monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    # No database, and so no Model gate's journal: no batches to recover.
+    models = ModelGate(Models(), {})
+    app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])
+    app.state.db = contextlib.nullcontext()  # no database: the gate the lifespan opens
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+    # Deliveries, and the commands every `serve` runs.
+    assert [k for k in served if not k.startswith("command:")] == [outbox.DELIVERY]
+    assert list(served[outbox.DELIVERY].loaded.values()) == [recorder]
+    assert given == {outbox.DELIVERY: [recorder.name]}  # its own integrations' turns alone
+    assert deep.client.http.is_closed and closed == ["recorder"]
 
 
 class Closing(Recorder):
