@@ -48,8 +48,9 @@ PICK = "pick"
 AWAITING_TOO_LONG = timedelta(days=7)
 # A pass awaiting its text is tried again this long after, when the archive is asked again.
 TEXT_WAIT = timedelta(seconds=30)
-# Text passes worked at once: a wave's `brief` calls and archive reads, and the text passes'
-# work items the service runs at once.
+# Text passes worked at once by a wave (inline, as the nightly and `litwatch fulltext` work
+# them): its `brief` calls and archive reads. The passes' work items the service runs at once
+# are the passes lane's capacity, as many (migration 0057).
 TEXT_WAVE = 4
 # The nightly reconcile also looks at verdicts and labels this recent, whose settle may have
 # been missed: more than a night, so a missed trigger costs at most one.

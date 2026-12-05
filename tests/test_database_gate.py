@@ -22,6 +22,7 @@ from litwatch.gates.database import (
     LateLockError,
     NestingError,
     PoolTimeoutError,
+    Shares,
     WriteUnit,
     outside_unit,
 )
@@ -592,7 +593,9 @@ async def test_a_gate_that_cannot_reach_its_database_fails_to_open():
 
 
 async def test_a_unit_that_gets_no_connection_fails_naming_itself(conn: Session):
-    async with DatabaseGate(conn.test_dsn, conn.test_schema, max_size=1, timeout=0.2) as db:
+    async with DatabaseGate(
+        conn.test_dsn, conn.test_schema, shares=Shares(1, 1, 1), timeout=0.2
+    ) as db:
         holder = Held(db.write("the holder"))
         await holder.opened()
         with pytest.raises(PoolTimeoutError, match="unit 'the starved' waited 0.2s"):

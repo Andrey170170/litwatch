@@ -25,7 +25,7 @@ from litwatch.core.budget import CallStart, Found
 from litwatch.core.fulltext import LEASE
 from litwatch.core.work import ItemState, WorkItem
 from litwatch.gates.context import Work, working
-from litwatch.gates.database import LOCKS, DatabaseGate
+from litwatch.gates.database import LOCKS, DatabaseGate, Shares
 from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run
 from litwatch.llm import (
@@ -760,18 +760,21 @@ async def test_a_step_wider_than_the_pool_queues_its_bookkeeping_and_leaves_the_
     conn: Session,
 ):
     """A batching step has every call in flight (`Gateway.width`), each with its journal's
-    units: they queue for their share of the pool, untimed, so none fails for want of a
-    connection, all join one batch, and another unit (a lease's heartbeat) still gets one."""
+    units: they queue for their turns in the Workers' share of the pool, untimed, so none fails
+    for want of a connection, all join one batch, and another Worker's unit still gets one."""
     n = 200
-    async with DatabaseGate(conn.test_dsn, conn.test_schema, max_size=4, timeout=0.5) as small:
-        # Unbounded, n units of 20 ms on 4 connections queue for 1 s, past the 0.5 s timeout.
+    shares = Shares(work_gate=1, workers=4, rest=1)
+    async with DatabaseGate(conn.test_dsn, conn.test_schema, shares=shares, timeout=0.5) as small:
+        # Unbounded, n units of 20 ms on the Workers' 4 queue for 1 s, past the 0.5 s timeout.
         journal = Slow(small, await started(conn, "nightly"), n, seconds=0.02)
         gw, anthropic, _, _ = batching(journal)
         asked = [asyncio.create_task(gw.ask("brief", ask(i))) for i in range(n)]
         try:
             await until(lambda: journal.slept >= 20)
-            async with small.write("lease heartbeat") as unit:
-                await unit.execute("SELECT 1")
+            worker = WorkItem(0, "test", "test", "test", ItemState.RUNNING, datetime.now(UTC), 1)
+            with working(Work(worker)):
+                async with small.read("a worker's unit") as unit:
+                    await unit.execute("SELECT 1")
             assert journal.slept < n  # the step's bookkeeping was still queued meanwhile
             answers = await asyncio.wait_for(asyncio.gather(*asked), 30)
         finally:  # a failure leaves no call holding the schema the fixture drops

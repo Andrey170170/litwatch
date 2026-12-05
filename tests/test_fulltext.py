@@ -1023,6 +1023,24 @@ async def test_a_pass_the_owner_took_from_a_rerun_is_submitted_by_the_reruns_nex
     assert item["not_before"] < c.lease_until - timedelta(minutes=20)  # not left on the lease
 
 
+async def test_any_four_due_text_passes_run_at_once_whatever_their_ids(db: Session, gate):
+    """The service runs as many text passes' items at once as a wave works (`TEXT_WAVE`), any
+    of them: passes whose ids once shared one of four slots (1, 5, 9, 13) run together, and a
+    fifth waits for one of them (docs/plans/a3-lanes.md, D1)."""
+    ids = [1, 5, 9, 13, 17]
+    for revision, pass_id in enumerate(ids, start=1):
+        await db.execute(
+            "INSERT INTO fulltext_passes (id, paper_id, paper_revision, kind, reason, priority) "
+            "VALUES (%s, %s, %s, 'brief', 'focus', %s)",
+            (pass_id, P.id, revision, TEXT_PRIORITY),
+        )
+        await in_write(db, fulltext_store.submit, pass_id)
+    work_gate = WorkGate(gate)
+    taken = [await work_gate._take([fulltext_store.TEXT_WORK]) for _ in range(TEXT_WAVE + 1)]
+    assert [int(t[0].key) for t in taken if t] == ids[:TEXT_WAVE]
+    assert taken[-1] is None
+
+
 async def test_the_sweep_submits_only_the_passes_a_claim_may_take(db: Session):
     dropped = paper("2610.00002", title="Dismissed", abstract="Dismissed.", version=1)
     await in_write(db, papers_store.upsert, [dropped])

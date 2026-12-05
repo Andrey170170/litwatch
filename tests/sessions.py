@@ -93,14 +93,16 @@ async def schema(dsn: str) -> AsyncIterator[Session]:
 class _Shared:
     dsn: str
     name: str
-    print: str | None  # its catalog as migrated (`_FINGERPRINT`); None until it is
+    seeded: tuple[str, ...]  # the tables a fresh migrate leaves rows in, kept as it left them
+    print: str | None  # its catalog and seeds as migrated (`_fingerprint`); None until it is
 
 
 # The run's schema from `clean`, once it made one.
 _shared: _Shared | None = None
 
 # What a test could change in the schema itself: its relations, columns, constraints, indexes,
-# triggers, functions and applied migrations. `clean` builds the schema afresh when it moved.
+# triggers and functions, and the rows the migrations seed. `clean` builds the schema afresh when
+# it moved.
 _FINGERPRINT = """
 SELECT md5(string_agg(item, E'\\n' ORDER BY item)) AS print FROM (
     SELECT format('rel %s %s', relname, relkind) FROM pg_class
@@ -125,24 +127,24 @@ SELECT md5(string_agg(item, E'\\n' ORDER BY item)) AS print FROM (
     UNION ALL
     SELECT format('fn %s %s', p.oid::regprocedure, md5(p.prosrc)) FROM pg_proc p
     WHERE p.pronamespace = current_schema()::regnamespace
-    UNION ALL
-    SELECT format('mig %s', version) FROM schema_migrations
+    {seeds}
 ) items(item)
 """
 
 
 @asynccontextmanager
 async def clean(dsn: str) -> AsyncGenerator[Session]:
-    """A connection to the run's migrated schema of `dsn`'s database, every table emptied and
-    its identities restarted: what a new schema from `schema` holds, without migrating one for
-    every test. A test that changed the schema itself leaves it to be built afresh, here, before
-    the next. `drop_shared` drops it at the end of the run."""
+    """A connection to the run's migrated schema of `dsn`'s database, every table emptied but
+    those the migrations seed (`schema_migrations`, `lanes`), its identities restarted: what a new
+    schema from `schema` holds, without migrating one for every test. A test that changed the
+    schema itself, or a seeded row, leaves it to be built afresh, here, before the next.
+    `drop_shared` drops it at the end of the run."""
     global _shared
     if _shared is not None:
         async with await connect(_shared.dsn, _shared.name) as conn:
             built = _shared.print is not None and _shared.dsn == dsn
-            if built and await _fingerprint(conn) == _shared.print:
-                await _empty(conn)
+            if built and await _fingerprint(conn, _shared.seeded) == _shared.print:
+                await _empty(conn, _shared.seeded)
                 conn.test_dsn, conn.test_schema = dsn, _shared.name
                 yield conn
                 return
@@ -152,10 +154,11 @@ async def clean(dsn: str) -> AsyncGenerator[Session]:
     name = "test_" + uuid4().hex
     async with await connect(dsn) as admin:
         await admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
-    _shared = _Shared(dsn, name, None)  # a migration that fails leaves it to be dropped
+    _shared = _Shared(dsn, name, (), None)  # a migration that fails leaves it to be dropped
     async with await connect(dsn, name) as conn:
         await store.migrate(conn)
-        _shared = _Shared(dsn, name, await _fingerprint(conn))
+        seeded = await _seeded(conn)
+        _shared = _Shared(dsn, name, seeded, await _fingerprint(conn, seeded))
         conn.test_dsn, conn.test_schema = dsn, name
         yield conn
 
@@ -169,22 +172,44 @@ def drop_shared() -> None:
         _shared = None
 
 
-async def _fingerprint(conn: Session) -> str:
-    """`_FINGERPRINT`, or nothing where a test dropped the migrations' own table."""
+async def _tables(conn: Session, kept: tuple[str, ...] = ()) -> list[str]:
+    rows = await (
+        await conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+            "AND tablename <> ALL(%s) ORDER BY tablename",
+            [list(kept)],
+        )
+    ).fetchall()
+    return [r["tablename"] for r in rows]
+
+
+async def _seeded(conn: Session) -> tuple[str, ...]:
+    """The tables a fresh migrate left rows in."""
+    seeded = []
+    for table in await _tables(conn):
+        has = sql.SQL("SELECT EXISTS (SELECT FROM {}) AS has").format(sql.Identifier(table))
+        if (await (await conn.execute(has)).fetchone())["has"]:
+            seeded.append(table)
+    return tuple(seeded)
+
+
+async def _fingerprint(conn: Session, seeded: tuple[str, ...]) -> str:
+    """`_FINGERPRINT` with the rows of the `seeded` tables, or nothing where a test dropped one."""
+    seeds = sql.SQL(" ").join(
+        sql.SQL("UNION ALL SELECT format('row %s %s', {}, t::text) FROM {} t").format(
+            sql.Literal(table), sql.Identifier(table)
+        )
+        for table in seeded
+    )
+    query = sql.SQL(_FINGERPRINT).format(seeds=seeds)
     try:
-        return (await (await conn.execute(_FINGERPRINT)).fetchone())["print"]
+        return (await (await conn.execute(query)).fetchone())["print"]
     except psycopg.errors.UndefinedTable:
         return ""
 
 
-async def _empty(conn: Session) -> None:
-    rows = await (
-        await conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
-            "AND tablename <> 'schema_migrations'"
-        )
-    ).fetchall()
-    tables = sql.SQL(", ").join(sql.Identifier(r["tablename"]) for r in rows)
+async def _empty(conn: Session, kept: tuple[str, ...]) -> None:
+    tables = sql.SQL(", ").join(sql.Identifier(t) for t in await _tables(conn, kept))
     await conn.execute(sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(tables))
 
 
@@ -246,8 +271,8 @@ class Bridge(DatabaseGate):
         pass
 
     @asynccontextmanager
-    async def _connection(self, name: str) -> AsyncIterator[Connection]:
-        del name  # every unit's connection is the one given
+    async def _connection(self, name: str, share: str) -> AsyncIterator[Connection]:
+        del name, share  # every unit's connection is the one given
         _idle(self._conn)
         yield self._conn
 

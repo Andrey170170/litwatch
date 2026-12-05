@@ -20,11 +20,15 @@ network calls (`HELD_ACROSS_CALLS`) are not units: `db.held` keeps each on a con
 own, outside the pool; so does `db.startup` the migration lock, and `db.listen` the Work gate's
 LISTEN.
 
-A unit opened `bounded` is one of a class that can come many at once (the Model gate's call
-journal, one per model call however wide a step fans out): it first waits its turn among at most
-half the pool's such units (at least one), so they never hold the rest, which the API, the
-Work gate's leases and every other unit keep. Waiting for its turn is load, not a lost database:
-it does not count toward the unit's wait for a connection (`timeout`).
+The pool is shared out (`Shares`), so no class of unit can make another wait toward the
+timeout however wide a step fans out: the Work gate's own units (its takes, lease renewals and
+settlings, opened `work_gate`) keep a share of their own; the Workers' units (opened under a work
+context, or `bounded`) are capped at theirs; every other unit (the API's requests, startup) has
+the rest. A unit waits for a place in its share, then for its connection, the two within its
+`timeout`. A unit opened `bounded` is one of a class that can come many at once (the Model
+gate's call journal, one per model call): it first waits its turn among at most half the
+Workers' share (at least one), so they never hold the rest of it. Waiting for its turn is load,
+not a lost database: it does not count toward the unit's `timeout`.
 
 A write unit opened under a work context (`gates.context.working`, set by the Work gate for a
 work item's task) is fenced: before its locks, it takes the item's row `FOR KEY SHARE`, then
@@ -394,14 +398,37 @@ async def _fence(unit: WriteUnit, work: Work) -> None:
 # -- the gate --------------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Shares:
+    """How many of the pool's connections each class of unit may hold at once (the module's
+    docstring); the pool is their sum. With Postgres's default `max_connections` of 100, a
+    `serve` (its pool, its listener, a session lock) and a few CLI commands fit well within."""
+
+    work_gate: int = 2  # the Work gate's own units
+    workers: int = 8  # work items' units, the bounded ones among them
+    rest: int = 4  # every other unit: requests, startup
+
+    @property
+    def size(self) -> int:
+        return self.work_gate + self.workers + self.rest
+
+
+# `serve`'s pool, and every process's: 14 connections (docs/plans/a3-lanes.md).
+POOL = Shares()
+
+type _Share = Literal["work_gate", "workers", "rest"]
+
+
 class DatabaseGate:
     """One pool of connections to one database, and the units and locks on it. One per process;
     open it before use and close it at the end (`async with DatabaseGate(dsn) as db`).
 
-    `schema` puts every connection's search path on that schema (tests' throwaway ones). A unit
-    waits `timeout` seconds for a connection, then fails with `PoolTimeoutError`. Units opened
-    `bounded` are open at most half the pool at once, at least one. The pool's connections and
-    the session locks' run with JIT off (`_configure`); the listener only listens.
+    `schema` puts every connection's search path on that schema (tests' throwaway ones). The
+    pool holds `shares.size` connections, shared out by `shares`. A unit waits `timeout`
+    seconds for a place in its share and a connection, then fails with `PoolTimeoutError`.
+    Units opened `bounded` are open at most half the Workers' share at once, at least one. The
+    pool's connections and the session locks' run with JIT off (`_configure`); the listener only
+    listens.
     """
 
     def __init__(
@@ -410,17 +437,22 @@ class DatabaseGate:
         schema: str | None = None,
         *,
         min_size: int = 1,
-        max_size: int = 10,
+        shares: Shares = POOL,
         timeout: float = 30.0,
     ) -> None:
         self._dsn, self._schema, self.timeout = dsn, schema, timeout
-        self._turns = asyncio.Semaphore(max(1, max_size // 2))
+        self._turns = asyncio.Semaphore(max(1, shares.workers // 2))
+        self._shares: dict[_Share, tuple[asyncio.Semaphore, int]] = {
+            "work_gate": (asyncio.Semaphore(shares.work_gate), shares.work_gate),
+            "workers": (asyncio.Semaphore(shares.workers), shares.workers),
+            "rest": (asyncio.Semaphore(shares.rest), shares.rest),
+        }
         self._pool = AsyncConnectionPool[Connection](
             dsn,
             connection_class=psycopg.AsyncConnection[dict[str, Any]],
             kwargs={"row_factory": dict_row, "autocommit": True},
             min_size=min_size,
-            max_size=max_size,
+            max_size=shares.size,
             open=False,
             configure=self._configure,
             # A connection the server dropped (a restart) is replaced when it is asked for.
@@ -464,30 +496,54 @@ class DatabaseGate:
         for untimed. Nothing for an unbounded one."""
         return self._turns if bounded else nullcontext()
 
-    @asynccontextmanager
-    async def _connection(self, name: str) -> AsyncIterator[Connection]:
-        """A connection from the pool for the unit `name`."""
-        try:
-            conn = await self._pool.getconn(self.timeout)
-        except PoolTimeout as exc:
-            # Why is not known here: every connection in use, or none to be had from the server.
-            raise PoolTimeoutError(
-                f"unit {name!r} waited {self.timeout:g}s for a connection "
-                f"from the pool of {self._pool.max_size} and got none"
-            ) from exc
-        try:
-            yield conn
-        finally:
-            await self._pool.putconn(conn)
+    @staticmethod
+    def _share(*, work_gate: bool, bounded: bool) -> _Share:
+        """The share a unit opened now takes its connection from (the module's docstring)."""
+        if work_gate:
+            return "work_gate"
+        return "workers" if bounded or current_work() is not None else "rest"
 
     @asynccontextmanager
-    async def read(self, name: str, *, bounded: bool = False) -> AsyncIterator[ReadUnit]:
+    async def _connection(self, name: str, share: _Share) -> AsyncIterator[Connection]:
+        """A connection from the pool for the unit `name`, once its `share` has room: the two
+        waited for within the gate's `timeout`."""
+        places, of = self._shares[share]
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + self.timeout
+        # Why is not known here: the share in use, or no connection to be had from the server.
+        starved = (
+            f"unit {name!r} waited {self.timeout:g}s for a connection from the pool of "
+            f"{self._pool.max_size} ({share}: {of}) and got none"
+        )
+        try:
+            async with asyncio.timeout_at(deadline):
+                await places.acquire()
+        except TimeoutError as exc:
+            raise PoolTimeoutError(starved) from exc
+        try:
+            try:
+                conn = await self._pool.getconn(max(deadline - clock(), 0.0))
+            except PoolTimeout as exc:
+                raise PoolTimeoutError(starved) from exc
+            try:
+                yield conn
+            finally:
+                await self._pool.putconn(conn)
+        finally:
+            places.release()
+
+    @asynccontextmanager
+    async def read(
+        self, name: str, *, bounded: bool = False, work_gate: bool = False
+    ) -> AsyncIterator[ReadUnit]:
         """A read unit: a repeatable-read, read-only transaction, so every read in it sees one
         snapshot and Postgres refuses a write. It takes no advisory lock. `bounded`: it waits
-        its turn among the bounded units first (the module's docstring)."""
+        its turn among the bounded units first; `work_gate`: it is the Work gate's own (the
+        module's docstring)."""
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
-        async with self._turn(bounded), self._connection(name) as conn:
+        share = self._share(work_gate=work_gate, bounded=bounded)
+        async with self._turn(bounded), self._connection(name, share) as conn:
             unit = ReadUnit(name, conn)
             async with _entered(unit), conn.transaction():
                 await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -502,6 +558,7 @@ class DatabaseGate:
         papers: Iterable[str] = (),
         locks: Iterable[Named] = (),
         bounded: bool = False,
+        work_gate: bool = False,
     ) -> AsyncIterator[WriteUnit]:
         """A write unit: a transaction that takes the locks named here as it opens, in the
         gate's order whatever order they are named in, commits at the end of the block and
@@ -511,7 +568,7 @@ class DatabaseGate:
         `"shared"` for a write that settles them, `"exclusive"` for a taxonomy edit, which may
         lock more as it finds them (`WriteUnit.lock_papers`). `locks` are the others, by name,
         or name and argument (`("rerun", topic)`). `bounded`: it waits its turn among the bounded
-        units first (the module's docstring)."""
+        units first; `work_gate`: it is the Work gate's own (the module's docstring)."""
         if taxonomy not in (None, "shared", "exclusive"):
             raise ValueError(f"the taxonomy lock is shared or exclusive, not {taxonomy!r}")
         if isinstance(papers, str):
@@ -523,7 +580,8 @@ class DatabaseGate:
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
         work = current_work()
-        async with self._turn(bounded), self._connection(name) as conn:
+        share = self._share(work_gate=work_gate, bounded=bounded)
+        async with self._turn(bounded), self._connection(name, share) as conn:
             unit = WriteUnit(name, conn, taxonomy)
             async with _entered(unit), conn.transaction():
                 if work is not None:
@@ -627,5 +685,6 @@ class DatabaseGate:
         if mine is not None and mine.name != name:
             raise ValueError(f"the hold given is {mine.name!r}'s, not {name!r}'s")
         params = (lock.key, mine.pid if mine else None)
-        async with self._connection(f"held_elsewhere {name}") as conn:
+        share = self._share(work_gate=False, bounded=False)
+        async with self._connection(f"held_elsewhere {name}", share) as conn:
             return (await (await conn.execute(query, params)).fetchone())["held"]
