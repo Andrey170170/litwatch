@@ -7,7 +7,7 @@ durable state, under a timeout, never on time alone."""
 import asyncio
 import contextlib
 import functools
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import LiteralString, cast
@@ -36,10 +36,19 @@ from litwatch.gates.database import (
 )
 from litwatch.gates.work import SYSTEM, Done, Later, TerminalError, Worker, WorkGate
 from litwatch.store import work as queue
-from tests.sessions import Session, in_read, sibling, staged
-from tests.working import WAIT, serving, until
+from tests.sessions import Session, sibling, staged
+from tests.working import (
+    SHORT,
+    WAIT,
+    item,
+    passed,
+    serving,
+    state_is,
+    take,
+    until,
+    waiting_on_a_lock,
+)
 
-SHORT = timedelta(seconds=1.5)  # a lease that lapses within a test
 LONG = timedelta(minutes=5)  # one that does not
 # The statement of a claim that waits for another claim in its lane (`queue.take`).
 LANE_LOCK = "SELECT 1 FROM lanes"
@@ -48,44 +57,6 @@ LANE_LOCK = "SELECT 1 FROM lanes"
 async def submit(db: DatabaseGate, kind: str, key: str, **kwargs) -> WorkItem:
     async with db.write("submit") as unit:
         return await queue.submit(unit, kind, key, **kwargs)
-
-
-async def take(gate: WorkGate, kinds: list[str]) -> WorkItem | None:
-    """The gate's next claim, leased as `run` leases it."""
-    taken = await gate._take(kinds)
-    return None if taken is None else taken[0]
-
-
-async def item(conn: Session, item_id: int) -> WorkItem:
-    found = await in_read(conn, queue.get, item_id)
-    assert found is not None
-    return found
-
-
-def state_is(conn: Session, item_id: int, state: ItemState) -> Callable[[], Awaitable[bool]]:
-    async def check() -> bool:
-        return (await item(conn, item_id)).state == state
-
-    return check
-
-
-async def passed(conn: Session, at: datetime | None) -> bool:
-    """Whether the database's clock is past `at`, a lease's end."""
-    assert at is not None
-    row = await (await conn.execute("SELECT clock_timestamp() > %s AS ok", (at,))).fetchone()
-    return row["ok"]
-
-
-async def waiting_on_a_lock(conn: Session, statement: str) -> bool:
-    """Whether a backend runs `statement…` and waits on a lock."""
-    row = await (
-        await conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
-            "AND wait_event_type = 'Lock' AND query LIKE %s) AS ok",
-            (statement + "%",),
-        )
-    ).fetchone()
-    return row["ok"]
 
 
 @pytest.fixture
@@ -567,6 +538,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     for index in (
         "work_items_pending",  # the due items
         "work_items_admitted",  # whether their admission runs
+        "work_items_turns",  # or a parent holds it between turns
         "work_items_lane_running",  # how many of a lane's items run
     ):
         assert index in item, item

@@ -18,7 +18,8 @@ fails, finds the lease lost, or does not confirm it before it lapses, cancels th
 whatever the Worker returns after that is ignored. An item whose lease expires (its process
 died, or lost the database) is taken back and run again, by this process or another.
 
-A Worker returns how the item ended: `Done` (or None), or `Later` to have it wait and run again.
+A Worker returns how the item ended: `Done` (or None), `Later` to have it wait and run again,
+or `Settled` when it settled the item itself, in its own unit (an Orchestrator's turn).
 One that raises fails the item, with the cost a `TerminalError` carries, unless the database was
 lost under it, or a statement lost a deadlock or a serialization conflict to another transaction
 (`conflicted`): then the item is given back to be tried again, so a turn or a pass is never left
@@ -112,6 +113,13 @@ class Later:
     at: datetime
 
 
+@dataclass(frozen=True)
+class Settled:
+    """The Worker settled its item itself, under its lease, in a unit of its own: an
+    Orchestrator's turn (`jobs.orchestrator`), whose submissions commit with its end. Nothing is
+    left for the gate to record."""
+
+
 class TerminalError(Exception):
     """A Worker's item failed for good after spending `cost` dollars (None: unknown): raised,
     the item ends failed with its cost, as `Done` ends one done with it."""
@@ -121,7 +129,7 @@ class TerminalError(Exception):
         self.cost = cost
 
 
-type Result = Done | Later
+type Result = Done | Later | Settled
 # A Worker runs one item of its kind and says how it ended; None is `Done()`.
 type Worker = Callable[[WorkItem], Awaitable[Result | None]]
 
@@ -132,6 +140,12 @@ _SESSION_ENDED = ("25P03", "25P04")
 
 def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
+
+
+def failure(exc: BaseException) -> tuple[str, Decimal | None]:
+    """How an item its Worker's `exc` failed ends: the error recorded, and the cost a
+    `TerminalError` names (None: unknown)."""
+    return _describe(exc), exc.cost if isinstance(exc, TerminalError) else None
 
 
 def database_lost(exc: BaseException) -> bool:
@@ -205,6 +219,16 @@ def _cancelled(unit: WriteUnit, item: WorkItem) -> Awaitable[bool]:
     return queue.end(unit, item, Outcome.FAILED, error=queue.CANCELLED, live=False)
 
 
+def _settled(handler: asyncio.Task) -> bool:
+    """Whether the Worker settled its item itself (`Settled`)."""
+    return (
+        handler.done()
+        and not handler.cancelled()
+        and handler.exception() is None
+        and isinstance(handler.result(), Settled)
+    )
+
+
 def _reap(item: WorkItem, handler: asyncio.Task) -> None:
     """Log the error a Worker stopped by the gate raised as it stopped, if it raised one."""
     if not handler.cancelled() and (error := handler.exception()) is not None:
@@ -257,7 +281,8 @@ class WorkGate:
                 since = asyncio.get_running_loop().time()
                 return await queue.stamp(unit, claimed, self.lease), since
         except psycopg.errors.UniqueViolation:
-            # Another process took one for the same admission at once; its settling wakes us.
+            # Another process took one for the same admission at once, or a parent holding it
+            # between turns since (`work_items_turns`); its settling wakes us.
             return None
 
     async def _unwound(self) -> None:
@@ -418,9 +443,11 @@ class WorkGate:
                 _reap(item, handler)
                 if cancelling.is_set():
                     await self._change("cancel", lambda unit: _cancelled(unit, item))
-                elif not lost.is_set():
+                elif not lost.is_set() and not _settled(handler):
                     await self._give_back(item)
                 raise
+            if _settled(handler):  # its lease went with it: a renewal since finds none
+                return
             if lost.is_set():
                 log.warning("work: %s %s (item %s) stopped: its lease is lost", *_name(item))
                 _reap(item, handler)
@@ -482,18 +509,16 @@ class WorkGate:
             await self._change("try again", lambda unit: queue.again(unit, item, after=wait))
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
-            failure, spent = (
-                _describe(error),
-                error.cost if isinstance(error, TerminalError) else None,
-            )
+            failed, spent = failure(error)
             await self._change(
                 "fail",
-                lambda unit: queue.end(unit, item, Outcome.FAILED, error=failure, cost=spent),
+                lambda unit: queue.end(unit, item, Outcome.FAILED, error=failed, cost=spent),
             )
         elif isinstance(result := handler.result(), Later):
             at = result.at
             await self._change("wait", lambda unit: queue.again(unit, item, at))
         else:
+            assert not isinstance(result, Settled)  # `_run` returns before settling it
             cost, kept = (None, None) if result is None else (result.cost, result.result)
             await self._change(
                 "end", lambda unit: queue.end(unit, item, Outcome.DONE, cost=cost, result=kept)

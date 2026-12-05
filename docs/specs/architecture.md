@@ -46,7 +46,7 @@ rules.
 | **Adapter** | A client for one external service (OAI, DBLP, Zotero, Notion, the deep service): a Contract into an HTTP request through the Fetch gate, the reply back into Records. | Fetch gate, Records, Contracts |
 | **Service** | One use case, composed from the roles above and other Services. Owns no resource, has no SQL, holds no lock. | Policies, Prompts, Adapters, Gates, Repositories through Database-gate units, other Services |
 | **Worker** | Takes a work item from the Work gate, runs one Service, reports how it ended. No business rules. | Work gate, Services |
-| **Orchestrator** | A multi-step flow, such as the nightly: submits its steps as child work, in short turns replayed from its children's records, and is woken when they end. Does no work, and holds no lock or lease between turns. | Work gate, Repositories through read units |
+| **Orchestrator** | A multi-step flow, such as the nightly: submits its steps as child work, in short turns replayed from its children's records, and is woken when they end. Does no work, and holds no lock or lease between turns. | Work gate, Repositories through its turn's unit, which commits its submissions with the turn's end |
 | **Entry** | API routes, CLI commands, the MCP server: parse the input, call one Service, shape the output. | Services; read-only units and Repositories for plain reads |
 
 - **Services may call Services** as long as the calls form no cycle.
