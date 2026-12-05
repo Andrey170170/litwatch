@@ -1,0 +1,62 @@
+"""The run's shared schema (`sessions.clean`): every test finds it as a fresh migrate leaves it."""
+
+import os
+
+import pytest
+
+from litwatch.store import runs
+from tests import sessions
+from tests.sessions import in_write
+
+
+@pytest.fixture
+def dsn() -> str:
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("needs a disposable TEST_DATABASE_URL")
+    return dsn
+
+
+async def rows_left(conn: sessions.Session) -> dict[str, int]:
+    tables = await (
+        await conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+            "AND tablename <> 'schema_migrations'"
+        )
+    ).fetchall()
+    counts = {}
+    for t in tables:
+        row = await (await conn.execute(f'SELECT count(*) AS n FROM "{t["tablename"]}"')).fetchone()
+        counts[t["tablename"]] = row["n"]
+    return {name: n for name, n in counts.items() if n}
+
+
+async def test_the_next_test_finds_every_table_empty_and_its_ids_restarted(dsn):
+    async with sessions.clean(dsn) as conn:
+        first = await in_write(conn, runs.start, "test")
+        await in_write(conn, runs.start, "test")
+        assert await rows_left(conn)
+    async with sessions.clean(dsn) as conn:
+        assert await rows_left(conn) == {}
+        assert await in_write(conn, runs.start, "test") == first
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "CREATE TABLE probe (id int PRIMARY KEY)",
+        "ALTER TABLE papers ADD CONSTRAINT reject_paper CHECK (id <> 'x')",
+        "ALTER TABLE papers ALTER COLUMN title DROP NOT NULL",
+        "DELETE FROM schema_migrations WHERE version = 1",
+    ],
+)
+async def test_a_schema_a_test_changed_is_built_afresh_for_the_next(dsn, change):
+    async with sessions.clean(dsn) as conn:
+        changed = conn.test_schema
+        await conn.execute(change)
+    async with sessions.clean(dsn) as conn:
+        rebuilt = conn.test_schema
+    async with sessions.clean(dsn) as conn:
+        kept = conn.test_schema
+    assert rebuilt != changed
+    assert kept == rebuilt

@@ -1,13 +1,15 @@
-"""The tests' own sessions: a connection to a test's schema, a second one beside it, a gate
-whose units run on a given connection (`Bridge`), and a store function called in a unit of its
-own on one (`in_read`, `in_write`). Only tests hold a connection; the code reaches the database
-through the Database gate's pool (`gates.database`)."""
+"""The tests' own sessions: a connection to the run's schema, emptied for each test (`clean`),
+or to a new one (`schema`), a second one beside it, a gate whose units run on a given connection
+(`Bridge`), and a store function called in a unit of its own on one (`in_read`, `in_write`).
+Only tests hold a connection; the code reaches the database through the Database gate's pool
+(`gates.database`)."""
 
 from __future__ import annotations
 
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Concatenate
 from uuid import uuid4
 
@@ -85,6 +87,107 @@ async def schema(dsn: str) -> AsyncIterator[Session]:
                 yield conn
         finally:
             await admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
+
+
+@dataclass(frozen=True)
+class _Shared:
+    dsn: str
+    name: str
+    print: str  # its catalog as migrated (`_FINGERPRINT`)
+
+
+# The run's schema from `clean`, once it made one.
+_shared: _Shared | None = None
+
+# What a test could change in the schema itself: its relations, columns, constraints, indexes,
+# triggers, functions and applied migrations. `clean` builds the schema afresh when it moved.
+_FINGERPRINT = """
+SELECT md5(string_agg(item, E'\\n' ORDER BY item)) AS print FROM (
+    SELECT format('rel %s %s', relname, relkind) FROM pg_class
+    WHERE relnamespace = current_schema()::regnamespace
+    UNION ALL
+    SELECT format('col %s.%s %s %s %s', c.relname, a.attname,
+                  format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                  pg_get_expr(d.adbin, d.adrelid))
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE c.relnamespace = current_schema()::regnamespace AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT format('con %s %s %s', conrelid::regclass, conname, pg_get_constraintdef(oid))
+    FROM pg_constraint WHERE connamespace = current_schema()::regnamespace
+    UNION ALL
+    SELECT format('idx %s', pg_get_indexdef(i.indexrelid)) FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace = current_schema()::regnamespace
+    UNION ALL
+    SELECT format('trg %s %s', pg_get_triggerdef(t.oid), t.tgenabled) FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    WHERE c.relnamespace = current_schema()::regnamespace AND NOT t.tgisinternal
+    UNION ALL
+    SELECT format('fn %s %s', p.oid::regprocedure, md5(p.prosrc)) FROM pg_proc p
+    WHERE p.pronamespace = current_schema()::regnamespace
+    UNION ALL
+    SELECT format('mig %s', version) FROM schema_migrations
+) items(item)
+"""
+
+
+@asynccontextmanager
+async def clean(dsn: str) -> AsyncGenerator[Session]:
+    """A connection to the run's migrated schema of `dsn`'s database, every table emptied and
+    its identities restarted: what a new schema from `schema` holds, without migrating one for
+    every test. A test that changed the schema itself leaves it to be built afresh, here, before
+    the next. `drop_shared` drops it at the end of the run."""
+    global _shared
+    if _shared is not None:
+        async with await connect(_shared.dsn, _shared.name) as conn:
+            if _shared.dsn == dsn and await _fingerprint(conn) == _shared.print:
+                await _empty(conn)
+                conn.test_dsn, conn.test_schema = dsn, _shared.name
+                yield conn
+                return
+        async with await connect(_shared.dsn) as admin:
+            await admin.execute(_drop(_shared.name))
+        _shared = None
+    name = "test_" + uuid4().hex
+    async with await connect(dsn) as admin:
+        await admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
+    async with await connect(dsn, name) as conn:
+        await store.migrate(conn)
+        _shared = _Shared(dsn, name, await _fingerprint(conn))
+        conn.test_dsn, conn.test_schema = dsn, name
+        yield conn
+
+
+def drop_shared() -> None:
+    """Drop the run's schema from `clean`, if it made one."""
+    global _shared
+    if _shared is not None:
+        with psycopg.connect(_shared.dsn, autocommit=True) as admin:
+            admin.execute(_drop(_shared.name))
+        _shared = None
+
+
+async def _fingerprint(conn: Session) -> str:
+    """`_FINGERPRINT`, or nothing where a test dropped the migrations' own table."""
+    try:
+        return (await (await conn.execute(_FINGERPRINT)).fetchone())["print"]
+    except psycopg.errors.UndefinedTable:
+        return ""
+
+
+async def _empty(conn: Session) -> None:
+    rows = await (
+        await conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+            "AND tablename <> 'schema_migrations'"
+        )
+    ).fetchall()
+    tables = sql.SQL(", ").join(sql.Identifier(r["tablename"]) for r in rows)
+    await conn.execute(sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(tables))
+
+
+def _drop(name: str) -> sql.Composed:
+    return sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name))
 
 
 def _dsn(conn: Connection) -> str:

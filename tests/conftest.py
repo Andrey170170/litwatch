@@ -1,4 +1,4 @@
-"""Shared fixtures: a migrated database in a throwaway schema, a few topics and papers, and an
+"""Shared fixtures: a migrated database, emptied for each test, a few topics and papers, and an
 arXiv that stays slow."""
 
 import asyncio
@@ -145,13 +145,18 @@ def no_host_services(monkeypatch):
 
 @pytest.fixture
 async def conn() -> AsyncIterator[sessions.Session]:
-    """A connection to an empty, migrated schema. Skips without `TEST_DATABASE_URL`, which
-    must name a disposable database, never a production one."""
+    """A connection to an empty, migrated schema: the run's own, emptied (`sessions.clean`).
+    Skips without `TEST_DATABASE_URL`, which must name a disposable database, never a
+    production one."""
     dsn = os.environ.get("TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("needs a disposable TEST_DATABASE_URL")
-    async with sessions.schema(dsn) as c:
+    async with sessions.clean(dsn) as c:
         yield c
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    sessions.drop_shared()
 
 
 @pytest.fixture

@@ -85,7 +85,7 @@ a fixed seed (positives are always all replayed, since every recall number is ov
 TEST_DATABASE_URL=postgresql://…/disposable uv run pytest
 ```
 
-Tests that need PostgreSQL create and drop their own schema and are skipped without the
+Tests that need PostgreSQL share one migrated schema, emptied before each test, and are skipped without the
 variable. Never point it at a database you care about.
 
 ## License
