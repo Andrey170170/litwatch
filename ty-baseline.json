@@ -2011,12 +2011,6 @@
         "lineCount": 1
       },
       {
-        "rule": "invalid-argument-type",
-        "startColumn": 52,
-        "endColumn": 56,
-        "lineCount": 1
-      },
-      {
         "rule": "not-subscriptable",
         "startColumn": 11,
         "endColumn": 60,
@@ -2060,12 +2054,6 @@
       }
     ],
     "tests/test_digests.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 68,
-        "lineCount": 1
-      },
       {
         "rule": "missing-union-attribute",
         "startColumn": 14,
@@ -4307,12 +4295,6 @@
         "lineCount": 1
       },
       {
-        "rule": "invalid-argument-type",
-        "startColumn": 35,
-        "endColumn": 75,
-        "lineCount": 1
-      },
-      {
         "rule": "missing-union-attribute",
         "startColumn": 17,
         "endColumn": 32,
@@ -4384,32 +4366,32 @@
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 84,
-        "endColumn": 91,
+        "startColumn": 88,
+        "endColumn": 95,
         "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 84,
-        "endColumn": 91,
+        "startColumn": 88,
+        "endColumn": 95,
         "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 84,
-        "endColumn": 91,
+        "startColumn": 88,
+        "endColumn": 95,
         "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 84,
-        "endColumn": 91,
+        "startColumn": 88,
+        "endColumn": 95,
         "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 84,
-        "endColumn": 91,
+        "startColumn": 88,
+        "endColumn": 95,
         "lineCount": 1
       },
       {

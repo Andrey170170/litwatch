@@ -637,17 +637,6 @@ async def test_the_library_says_whether_the_owner_or_the_grades_chose(conn: Sess
     assert "library" not in only
 
 
-async def test_a_paper_the_archive_cannot_be_asked_for_is_an_error_not_a_missing_paper(
-    conn: Session,
-):
-    await settling.save_tree(conn, TREE)
-    flaky = Flaky()
-    flaky.down = True
-    async with serving(mcp_app(conn, flaky)) as http:
-        text, failed = await call(http, "get_paper", paper_id="2610.05555")
-    assert failed and "The archive did not answer" in text
-
-
 async def test_digests_list_by_topic_and_read_in_full(conn: Session, shelves):
     _, landmark, agents, _ = shelves
     day = date(2026, 10, 14)
@@ -711,8 +700,9 @@ async def test_the_monitor_counts_calls_and_degrades_mcp_only_while_calls_fail(
         assert (await mcp_status())["status"] == "healthy"
         assert (await call(http, "get_paper", paper_id="2610.05555"))[1] is False  # not found
         assert (await mcp_status())["status"] == "healthy"
-        flaky.down = True
-        assert (await call(http, "get_paper", paper_id="2610.05555"))[1] is True
+        flaky.down = True  # an error, not a missing paper
+        text, failed = await call(http, "get_paper", paper_id="2610.05555")
+        assert failed is True and "The archive did not answer" in text
         degraded = await mcp_status()
         assert degraded["status"] == "degraded"
         assert degraded["reason"].startswith("1 calls failed in the last hour (get_paper 1)")

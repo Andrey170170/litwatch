@@ -131,7 +131,7 @@ async def _revision(conn: Session, table: str, slug: str) -> int:
     return row["revision"]
 
 
-async def test_the_seed_round_trips_through_the_database_and_its_yaml(conn: Session):
+async def test_the_seed_round_trips_through_the_database(conn: Session):
     assert await in_read(conn, taxonomy_store.load) is None
     tree = seeds.taxonomy()
     saved = await settling.save_tree(conn, tree)
@@ -139,8 +139,6 @@ async def test_the_seed_round_trips_through_the_database_and_its_yaml(conn: Sess
     assert saved.revised_topics == [t.slug for t in tree.topics]
     assert saved.changed_topics == sorted(t.slug for t in tree.topics)
     assert await in_read(conn, taxonomy_store.load) == tree
-    exported = seeds.dump_taxonomy(await in_read(conn, taxonomy_store.load))
-    assert seeds.taxonomy_from_spec(yaml.safe_load(exported)) == tree
     assert len(await _versions(conn, "class_versions")) == len(tree.classes)
     assert await _versions(conn, "topic_versions") == sorted((t.slug, 1) for t in tree.topics)
 

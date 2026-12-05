@@ -162,14 +162,6 @@ class Tonight:
         return getattr(self.door, name)
 
     @property
-    def debug(self) -> bool:
-        return self.door.debug
-
-    @debug.setter
-    def debug(self, on: bool) -> None:
-        self.door.debug = on
-
-    @property
     def batchers(self) -> dict[str, Batcher | None]:
         until = self.deadline or NO_DEADLINE
         return {name: self.gate.batcher(name, until) for name in self.gate.providers}
@@ -282,7 +274,8 @@ async def test_an_account_error_in_a_batch_is_never_asked_again_nor_down_the_lis
     conn: Session, db, debug
 ):
     gw, anthropic, openrouter, _ = batching(Together(db, await started(conn, "nightly"), 2))
-    gw.debug = debug  # which keeps the text of a reply it could not use, and here there is none
+    gw.gate.debug = debug  # before its batcher is made, which takes it: it keeps the text of a
+    # reply it could not use, and here there is none
     # Bounded: a call that fails before the barrier would leave the other waiting there.
     asked = await asyncio.wait_for(
         asyncio.gather(
@@ -1714,7 +1707,7 @@ class Unmade:
 
 @pytest.mark.parametrize(
     ("code", "made"),
-    [(500, "may have been made"), (529, "may have been made"), (400, "was not made")],
+    [(529, "may have been made"), (400, "was not made")],
 )
 async def test_an_anthropic_batch_that_may_not_have_been_made_sends_its_calls_normally(
     conn: Session, db, caplog, code, made

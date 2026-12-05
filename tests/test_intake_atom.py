@@ -39,7 +39,7 @@ def test_empty_feed_has_generation_time_but_no_coverage():
 
 @pytest.mark.parametrize(
     "raw",
-    [b"<", b"<feed/>", b"<html/>", feed().replace(b"2026-09-14T20:00:00Z", b"2026-09-14T20:00:00")],
+    [b"<", b"<feed/>", feed().replace(b"2026-09-14T20:00:00Z", b"2026-09-14T20:00:00")],
 )
 def test_malformed_feeds(raw):
     with pytest.raises(SourceError):

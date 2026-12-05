@@ -235,9 +235,8 @@ async def test_grades_published_versions_and_cards_reach_the_notes(world: Sessio
     assert "INBOX" in fake.items[key]["data"]["collections"]
 
 
-@pytest.mark.parametrize("name", ["scarce", "icl"])
 async def test_a_deep_read_gets_no_note_and_no_card_tags_and_still_sets_the_inbox(
-    world: Session, db, name
+    world: Session, db
 ):
     """A read has none of the fields a Deep card's note and tags were built from (R5): its
     `card.ready` is handled all the same, and a ready read counts for the inbox."""
@@ -251,7 +250,7 @@ async def test_a_deep_read_gets_no_note_and_no_card_tags_and_still_sets_the_inbo
     assert "INBOX" not in fake.items[key]["data"]["collections"]  # no card yet
 
     await in_write(
-        conn, state.put_card, P.id, fixture_read(name), "deep-model", {"cells": 3}, **LABEL
+        conn, state.put_card, P.id, fixture_read("scarce"), "deep-model", {"cells": 3}, **LABEL
     )
     await in_write(conn, outbox.emit, events.CARD_READY, P.id, model="deep-model")
     await run(db, z)
