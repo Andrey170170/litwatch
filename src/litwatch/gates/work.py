@@ -265,8 +265,8 @@ class WorkGate:
         await asyncio.gather(*self._unwinding, return_exceptions=True)
 
     async def renew(self, item: WorkItem) -> bool | None:
-        """Renew the lease on `item`; False when it is lost, None when a unit fenced on it holds
-        its row (its Worker's), to be tried again shortly."""
+        """Renew the lease on `item`; False when it is lost, None when a unit holds its row for a
+        change, to be tried again shortly."""
         assert item.lease_token is not None  # a taken item has its lease
         try:
             async with self._write("renew") as unit:
@@ -532,7 +532,7 @@ class WorkGate:
         """Renew the item's lease every third of it. Each renewal, from asking the pool for a
         connection to its commit, must confirm the lease before the lease last confirmed lapses
         (counted from `since`, a time no later than the lease's start); one that finds the row
-        held by its Worker's unit is tried again shortly, within that lease. When a renewal fails,
+        held for a change is tried again shortly, within that lease. When a renewal fails,
         finds the lease lost, or the lease lapses first, set `lost` and cancel the handler at
         once."""
         clock = asyncio.get_running_loop().time
@@ -561,7 +561,7 @@ class WorkGate:
             renewed = renewal.result()
             if renewed is False:
                 break
-            busy = renewed is None  # its Worker's unit holds the row: again shortly
+            busy = renewed is None  # a unit holds the row for a change: again shortly
             if not busy:
                 since = asked
         lost.set()

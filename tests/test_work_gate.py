@@ -760,22 +760,12 @@ async def test_a_unit_holding_an_item_keeps_it_from_a_takeover(conn: Session, db
     assert await probed(conn) == [1]  # the unit's write, under its lease, committed
 
 
-async def test_a_heartbeat_held_off_by_a_unit_goes_through_once_it_ends(conn: Session, db):
-    """A unit fenced on the item holds its row: the beat finds it held and tries again shortly,
-    within the lease, rather than wait on it; once the unit ends, the lease is renewed."""
+async def test_a_heartbeat_renews_the_lease_through_a_unit_fenced_on_the_item(conn: Session, db):
+    """A unit fenced on the item (its Worker's, which may wait on a lock of its own) holds the
+    row `FOR KEY SHARE`; the beat renews the lease beside it, waiting for it no more than for
+    its connection."""
     attempts: list[int] = []
     started = asyncio.Event()
-    gate = WorkGate(db, lease=timedelta(seconds=6), poll=60)
-    held_off = asyncio.Event()
-    renew = gate.renew
-
-    async def renewing(item: WorkItem) -> bool | None:
-        renewed = await renew(item)
-        if renewed is None:
-            held_off.set()
-        return renewed
-
-    gate.renew = renewing
 
     async def worker(item: WorkItem) -> None:
         attempts.append(item.attempts)
@@ -783,8 +773,8 @@ async def test_a_heartbeat_held_off_by_a_unit_goes_through_once_it_ends(conn: Se
         await asyncio.Event().wait()
 
     submitted = await submit(db, "fulltext", "1")
-    # A lease long enough to let the unit go well within it, renewed every two seconds.
-    async with serving(gate, {"fulltext": worker}):
+    # A short lease, renewed every second: the unit outlasts it.
+    async with serving(WorkGate(db, lease=timedelta(seconds=3), poll=60), {"fulltext": worker}):
         async with asyncio.timeout(WAIT):
             await started.wait()
         held = await item(conn, submitted.id)
@@ -800,13 +790,6 @@ async def test_a_heartbeat_held_off_by_a_unit_goes_through_once_it_ends(conn: Se
         unit = asyncio.create_task(writing())
         async with asyncio.timeout(WAIT):
             await inside.wait()
-        async with asyncio.timeout(WAIT):
-            await held_off.wait()  # the beat found the row held, and waits for nothing
-        finish.set()
-        async with asyncio.timeout(WAIT):
-            await unit
-        assert not await passed(conn, held.lease_until)  # let go within the lease
-
         leases = [held.lease_until]
 
         async def extended_twice() -> bool:
@@ -817,7 +800,10 @@ async def test_a_heartbeat_held_off_by_a_unit_goes_through_once_it_ends(conn: Se
                 leases.append(now.lease_until)
             return len(leases) == 3
 
-        await until(extended_twice, "the lease renewed twice")
+        await until(extended_twice, "the lease renewed twice while the unit is open")
+        finish.set()
+        async with asyncio.timeout(WAIT):
+            await unit
         assert leases == sorted(leases) and attempts == [1]  # one lease, one run, extended
 
 
@@ -917,18 +903,19 @@ async def test_a_worker_stopped_for_its_lease_finishes_its_cleanup_as_the_gate_s
     assert cleaned.is_set()
 
 
-async def test_a_renewal_waits_for_no_unit_fenced_on_its_item(conn: Session, db, other):
-    """A unit holding the item's row (its Worker's, fenced and waiting on a lock of its own)
-    makes the renewal say so at once, its Work gate connection given back, not wait for it;
-    once the row is free, the renewal confirms the lease."""
+async def test_a_renewal_waits_for_no_unit_holding_its_item(conn: Session, db, other):
+    """A unit fenced on the item (`FOR KEY SHARE`) is renewed beside; one holding its row for a
+    change makes the renewal say so at once, its Work gate connection given back, not wait for
+    it; once the row is free, the renewal confirms the lease."""
     gate = WorkGate(db)
     await submit(db, "fulltext", "1")
     item = await take(gate, ["fulltext"])
     assert item is not None
-    async with other.transaction():
-        await other.execute("SELECT 1 FROM work_items WHERE id = %s FOR UPDATE", (item.id,))
-        async with asyncio.timeout(5):
-            assert await gate.renew(item) is None
+    for lock, renewed in (("FOR KEY SHARE", True), ("FOR UPDATE", None)):
+        async with other.transaction():
+            await other.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item.id,))
+            async with asyncio.timeout(5):
+                assert await gate.renew(item) is renewed
     assert await gate.renew(item) is True
 
 

@@ -456,12 +456,11 @@ async def stamp(unit: WriteUnit, item: WorkItem, lease: timedelta) -> WorkItem:
 
 
 async def _held(
-    unit: WriteUnit, item_id: int, token: UUID, *, live: bool, nowait: bool = False
+    unit: WriteUnit, item_id: int, token: UUID, *, live: bool, lock: LiteralString = "FOR UPDATE"
 ) -> dict[str, Any] | None:
-    """Lock the item's row and say whether `token` holds it, its lease unexpired with `live`:
-    when it does, the clock's reading (`at`) and whether the item was resubmitted; None when it
-    does not. With `nowait`, a row another unit holds raises `LockNotAvailable` at once."""
-    lock = "FOR UPDATE NOWAIT" if nowait else "FOR UPDATE"
+    """Lock the item's row (`lock`) and say whether `token` holds it, its lease unexpired with
+    `live`: when it does, the clock's reading (`at`) and whether the item was resubmitted; None
+    when it does not."""
     await unit.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
     row = await (
         await unit.execute(
@@ -476,10 +475,11 @@ async def _held(
 
 async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) -> bool:
     """Renew the lease `token` on the item for `lease` from now. False when it is no longer
-    held: it expired or was taken back. A unit fenced on the item (its Worker's, which may wait
-    on a lock of its own) raises `LockNotAvailable` instead of being waited for, so a renewal
-    never holds one of the Work gate's few connections while it waits."""
-    held = await _held(unit, item_id, token, live=True, nowait=True)
+    held: it expired or was taken back. Its lock, `FOR NO KEY UPDATE`, goes beside a unit fenced
+    on the item (`FOR KEY SHARE`: its Worker's, which may wait on a lock of its own); a unit
+    holding the row for a change raises `LockNotAvailable` at once instead of being waited for,
+    so a renewal never holds one of the Work gate's few connections while it waits."""
+    held = await _held(unit, item_id, token, live=True, lock="FOR NO KEY UPDATE NOWAIT")
     if held is None:
         return False
     await unit.execute(
