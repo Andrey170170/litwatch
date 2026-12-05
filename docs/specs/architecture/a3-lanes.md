@@ -93,9 +93,10 @@ today's per-kind limits hold:
 - The edit's unit saves the tree under the exclusive taxonomy lock and submits the papers it reaches as settling
   work in chunks, in the owner lane. The exclusive lock ends with the Save's unit; each chunk takes the shared taxonomy
   lock and its papers' locks, in the gate's usual order. A Field-sized edit returns in under a second. A chunk that
-  fails is tried again as any work item is, and its papers count as still re-sorting until they settle.
+  fails is tried again, whatever the error, and one that keeps failing is shown to the owner; its papers count as
+  still re-sorting until they settle.
 - While its chunks run, lists show the papers' old standing, and the class's Taxonomy row and its topic page show a
-  "re-sorting" chip, in the current status styling, gone when the last chunk ends.
+  "re-sorting" chip, in the current status styling, gone once every paper the edit reached has settled.
 - A second edit submits the papers it reaches too. Nothing pending is dropped: a paper already waiting to settle is
   not submitted twice, and settling reads current state, so each paper settles against the newest tree.
 - Reordering topics and importing YAML take the same path.
