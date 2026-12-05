@@ -104,9 +104,13 @@ class Child:
 
 @dataclass(frozen=True)
 class Waited:
-    """A wait of a parent's, named in its body, as replay reads it: `released` says how it was,
-    None while it holds; `left_open`, the children still open when its deadline released it."""
+    """A wait of a parent's, named in its body, as recorded when it was first reached: on
+    `children`, until they have all ended or `deadline` passes. `released` says how it was,
+    None while it holds; `left_open`, the children with no end by the deadline that released
+    it. Replay reads its answer from this record alone."""
 
     name: str
+    children: tuple[int, ...]
+    deadline: datetime | None
     released: Release | None
     left_open: frozenset[int] = frozenset()

@@ -275,9 +275,11 @@ nightly, the taxonomy write API, the topic editor's note.
   run in the nightly lane (capacity 1) while a second nightly waits.
 - A parent waiting with no deadline is pending with `not_before` at `core.work.NEVER`; anything that lists pending
   items by when they are due (the Jobs page in A4, a health check of overdue work) reads that as waiting, not due.
-- `end` gives a resubmitted item's successor no parent, and a wait holds the ids it was given: adopted passes whose
-  items are resubmitted (D2) need the successor adopted into the current wait (`store.work.record_wait`).
+- A wait's children are those it was first reached with; a child resubmitted while it runs has its successor take its
+  place in the current wait (`end`), so the wait follows the pass, not its item (D2). An item adopted after the wait
+  was first reached is in no wait: adopt before the wait.
 - The run a parent owns is opened by `Turn.run` and closed in its last turn, in the unit that ends the parent
-  (`Turn.unit`), with what else must commit with that end (the `tonight` jobs' release).
+  (`Turn.unit`), with what else must commit with that end (the `tonight` jobs' release, under the `tonight` lock the
+  nightly's `OrchestratorWorker` declares, `locks=`).
 - A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops, or taken
   back, ends it failed today. Its resume rule needs `once` to spare a parent.

@@ -8,14 +8,19 @@
 ALTER TABLE work_items ADD COLUMN turns boolean NOT NULL DEFAULT false;
 -- A turn reads its parent's children; the unit that ends a child finds its parent by its row.
 CREATE INDEX work_items_parent ON work_items (parent_id) WHERE parent_id IS NOT NULL;
--- The parents that may hold their admission, which every take reads.
-CREATE INDEX work_items_turns ON work_items (admission) WHERE turns AND state <> 'ended';
+-- The parents holding their admission, which every take reads: one per admission, whichever
+-- process claimed it, as `work_items_admitted` keeps one running item, so a claim that raced a
+-- parent's first one fails here even once that parent is pending again between turns.
+CREATE UNIQUE INDEX work_items_turns ON work_items (admission)
+    WHERE turns AND state <> 'ended' AND attempts > 0;
 
--- A parent's waits, each named in its body, on the set of its children `children`, until they
--- have all ended or `deadline` passes. A wait is released once, and says how (`released`): by
--- its children, in the unit that ends the last of them, or by its deadline, in the turn that
--- finds it passed, which records the children it left open (`left_open`). Replayed, a turn reads
--- the same answer from it. A parent waits on one wait at a time: its current one, unreleased.
+-- A parent's waits, each named in its body and recorded when first reached, on the set of its
+-- children `children` (a child's successor takes its place), until they have all ended or
+-- `deadline` passes. A wait is released once, under the parent's row lock, by whichever unit
+-- finds it over (a child's end or a turn), and says how (`released`): by its children, before
+-- its deadline; by its deadline, recording the children with no end by it (`left_open`).
+-- Replayed, a turn reads the same answer from it. A parent waits on one wait at a time: its
+-- current one, unreleased.
 CREATE TABLE work_waits (
     parent_id    bigint NOT NULL REFERENCES work_items (id),
     name         text NOT NULL,

@@ -19,20 +19,21 @@ could run the next turn.
 
 The body decides only from its children's outcomes and its scope (the night's deadline among
 them), never from the clock, and calls no model: it is sequential code that orchestrates,
-replayed each turn. A deadline passed is decided by the turn and recorded with the wait, which
-replay reads back. A child keyed by its parent and step (a lasting key) is submitted once
+replayed each turn. Whether a wait is over is decided from timestamps under the parent's row
+lock, by whichever unit finds it so (a child's end, or a turn), and recorded with the wait,
+which replay reads back. A child keyed by its parent and step (a lasting key) is submitted once
 however often its turn replays; a failed child returns its outcome and the body goes on. The
 last turn's unit, which ends the parent, is also where what must commit with that end goes
-(closing the parent's run, `Turn.run`)."""
+(closing the parent's run, `Turn.run`), under the locks its Orchestrator declares."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
-from litwatch.core.work import NEVER, Child, Outcome, Release, Waited, WorkItem
-from litwatch.gates.database import DatabaseGate, LeaseLostError, WriteUnit
+from litwatch.core.work import NEVER, Child, Outcome, Waited, WorkItem
+from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, WriteUnit
 from litwatch.gates.work import Settled
 from litwatch.store import runs
 from litwatch.store import work as queue
@@ -55,69 +56,60 @@ class Turn:
         self,
         unit: WriteUnit,
         item: WorkItem,
-        now: datetime,
         children: Sequence[Child],
         waits: Sequence[Waited],
         run_id: int | None,
     ) -> None:
-        self.unit, self.item, self.now = unit, item, now
+        self.unit, self.item = unit, item
         self._by_id = {c.id: c for c in children}
-        self._by_key = {(c.kind, c.key): c for c in children}
+        prefix = f"{item.id}:"
+        self._steps = {c.key.removeprefix(prefix): c for c in children if c.key.startswith(prefix)}
         self._waits = {w.name: w for w in waits}
         self._run_id = run_id
 
     @classmethod
     async def begin(cls, unit: WriteUnit, item: WorkItem) -> Turn:
-        now, run_id = await queue.lock_parent(unit, item)
+        run_id = await queue.lock_parent(unit, item)
         children = await queue.children(unit, item.id)
-        return cls(unit, item, now, children, await queue.waits(unit, item.id), run_id)
+        return cls(unit, item, children, await queue.waits(unit, item.id), run_id)
 
     async def submit(self, name: str, scope: dict[str, Any], *, kind: str | None = None) -> Child:
         """The child of step `name`, of `kind` (`name` when not given), as it stands: submitted
-        now, with `scope`, if it has none. Keyed by its parent and step, for good."""
+        now, with `scope`, if it has none. Keyed by its parent and step alone, for good: a step
+        keeps the kind it was first submitted with, and naming another raises."""
         kind = name if kind is None else kind
-        key = f"{self.item.id}:{name}"
-        if (found := self._by_key.get((kind, key))) is not None:
+        if (found := self._steps.get(name)) is not None:
+            if found.kind != kind:
+                raise ValueError(f"step {name!r} is of kind {found.kind!r}, not {kind!r}")
             return found
+        key = f"{self.item.id}:{name}"
         submitted = await queue.submit(
             self.unit, kind, key, scope=scope, lasting=True, parent=self.item.id
         )
         child = Child(id=submitted.id, kind=kind, key=key)
-        self._by_id[child.id] = self._by_key[kind, key] = child
+        self._by_id[child.id] = self._steps[name] = child
         return child
 
     async def wait(
         self, name: str, children: Sequence[Child], *, deadline: datetime | None = None
     ) -> list[Child]:
-        """The parent's wait `name` on `children` (its own), until `deadline`: returns them once
-        it is released, those it left open without an outcome, or raises `Wait`. Released by
-        its children, or found past its deadline with some still open, as recorded, whatever
-        they did since."""
+        """The parent's wait `name` on `children` (its own), until `deadline`, as recorded the
+        first time it is reached (`store.work.record_wait`): once it is released, its children
+        as the record says, those its deadline left open without an outcome, whatever they did
+        since and whatever this call names; while it holds, `Wait`. A wait over already when
+        first reached is recorded released at once."""
         waited = self._waits.get(name)
-        if waited is not None and waited.released is not None:
-            return [self._as_released(c.id, waited) for c in children]
-        current = [self._by_id[c.id] for c in children]
-        left_open = [c.id for c in current if c.outcome is None]
-        ids = [c.id for c in current]
-        if not left_open:
-            if waited is not None:  # every end committed before this turn locked the parent
-                await queue.record_wait(
-                    self.unit, self.item.id, name, ids, deadline=deadline, released=Release.CHILDREN
-                )
-            return current
-        if deadline is not None and self.now >= deadline:
-            await queue.record_wait(
-                self.unit,
-                self.item.id,
-                name,
-                ids,
-                deadline=deadline,
-                released=Release.DEADLINE,
-                left_open=left_open,
-            )
-            return current
-        await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
-        raise Wait(deadline)
+        if waited is None:
+            ids = [c.id for c in children]
+            await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
+        if waited is None or waited.released is None:
+            released = await queue.release_wait(self.unit, self.item.id)
+            if released is None:
+                raise Wait(deadline if waited is None else waited.deadline)
+            if released.name != name:
+                raise RuntimeError(f"released wait {released.name!r}, not {name!r}")
+            self._waits[name] = waited = released
+        return [self._as_released(child_id, waited) for child_id in waited.children]
 
     async def step(
         self,
@@ -152,13 +144,15 @@ type Body = Callable[[Turn], Awaitable[Any]]
 
 
 class OrchestratorWorker:
-    """Runs a parent's turns by `body`, which returns the parent's result once it is done."""
+    """Runs a parent's turns by `body`, which returns the parent's result once it is done. Each
+    turn's unit opens with `locks` (`DatabaseGate.write`): those what the last turn writes with
+    the parent's end needs (the nightly's release of its `tonight` jobs)."""
 
-    def __init__(self, db: DatabaseGate, body: Body) -> None:
-        self.db, self.body = db, body
+    def __init__(self, db: DatabaseGate, body: Body, *, locks: Iterable[Named] = ()) -> None:
+        self.db, self.body, self.locks = db, body, tuple(locks)
 
     async def __call__(self, item: WorkItem) -> Settled:
-        async with self.db.write(f"{item.kind}: turn") as unit:
+        async with self.db.write(f"{item.kind}: turn", locks=self.locks) as unit:
             turn = await Turn.begin(unit, item)
             try:
                 result = await self.body(turn)

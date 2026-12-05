@@ -213,6 +213,16 @@ def _cancelled(unit: WriteUnit, item: WorkItem) -> Awaitable[bool]:
     return queue.end(unit, item, Outcome.FAILED, error=queue.CANCELLED, live=False)
 
 
+def _settled(handler: asyncio.Task) -> bool:
+    """Whether the Worker settled its item itself (`Settled`)."""
+    return (
+        handler.done()
+        and not handler.cancelled()
+        and handler.exception() is None
+        and isinstance(handler.result(), Settled)
+    )
+
+
 def _reap(item: WorkItem, handler: asyncio.Task) -> None:
     """Log the error a Worker stopped by the gate raised as it stopped, if it raised one."""
     if not handler.cancelled() and (error := handler.exception()) is not None:
@@ -265,7 +275,8 @@ class WorkGate:
                 since = asyncio.get_running_loop().time()
                 return await queue.stamp(unit, claimed, self.lease), since
         except psycopg.errors.UniqueViolation:
-            # Another process took one for the same admission at once; its settling wakes us.
+            # Another process took one for the same admission at once, or a parent holding it
+            # between turns since (`work_items_turns`); its settling wakes us.
             return None
 
     async def _unwound(self) -> None:
@@ -426,9 +437,11 @@ class WorkGate:
                 _reap(item, handler)
                 if cancelling.is_set():
                     await self._change("cancel", lambda unit: _cancelled(unit, item))
-                elif not lost.is_set():
+                elif not lost.is_set() and not _settled(handler):
                     await self._give_back(item)
                 raise
+            if _settled(handler):  # its lease went with it: a renewal since finds none
+                return
             if lost.is_set():
                 log.warning("work: %s %s (item %s) stopped: its lease is lost", *_name(item))
                 _reap(item, handler)

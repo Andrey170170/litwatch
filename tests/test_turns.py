@@ -17,6 +17,7 @@ from litwatch.core.work import NEVER, ItemState, Lane, Outcome, Release, Waited,
 from litwatch.gates.database import DatabaseGate, Query, WriteUnit
 from litwatch.gates.work import Done, Settled, WorkGate
 from litwatch.jobs.orchestrator import Body, OrchestratorWorker, Turn
+from litwatch.store import jobs as jobs_store
 from litwatch.store import runs
 from litwatch.store import work as queue
 from tests.sessions import Session, in_read, sibling, staged
@@ -36,6 +37,7 @@ PARENT = "test:parent"
 A, B = "test:a", "test:b"  # the children's kinds, each its own admission
 # The statement with which the unit that ends a child waits for its parent's row (`_fan_in`).
 FAN_IN = "SELECT 1 FROM work_items WHERE id = $1 FOR NO KEY UPDATE"
+LANE_LOCK = "SELECT 1 FROM lanes"  # a claim waiting for another in its lane (`queue.take`)
 
 
 class Killed(Exception):  # noqa: N818 - a death, simulated
@@ -73,6 +75,45 @@ async def on_time_or_late(turn: Turn) -> str:
     return after.key
 
 
+async def both_by(turn: Turn) -> list[str | None]:
+    a = await turn.submit("a", {}, kind=A)
+    b = await turn.submit("b", {}, kind=B)
+    return [c.outcome for c in await turn.wait("both", [a, b], deadline=deadline(turn))]
+
+
+async def at_once(turn: Turn) -> str:
+    a = await turn.step("a", {}, kind=A)
+    await turn.wait("nothing", [])
+    await turn.wait("a again", [a])
+    return "done"
+
+
+async def adopting(turn: Turn) -> list[int]:
+    """Waits on the parent's children of kind `A`, items adopted into it, not its steps."""
+    adopted = [c for c in await queue.children(turn.unit, turn.item.id) if c.kind == A]
+    return [c.id for c in await turn.wait("adopted", adopted)]
+
+
+async def probe(turn: Turn) -> list[list[Any]]:
+    """Waits on the children of kind `A` still open as it reaches the wait: none, on a replay
+    after `a` ended."""
+    await turn.submit("a", {}, kind=A)
+    still_open = [
+        c
+        for c in await queue.children(turn.unit, turn.item.id)
+        if c.kind == A and c.outcome is None
+    ]
+    got = await turn.wait("cutoff", still_open, deadline=deadline(turn))
+    await turn.step("after", {}, kind=B)
+    return [[c.id, c.outcome] for c in got]
+
+
+async def releasing(turn: Turn) -> str:
+    await turn.step("a", {}, kind=A)
+    await jobs_store.release(turn.unit)  # the nightly's last turn, under its `tonight` lock
+    return "released"
+
+
 async def counted(turn: Turn) -> int:
     run_id = await turn.run("test")
     a = await turn.step("a", {}, kind=A)
@@ -89,16 +130,17 @@ async def submit_parent(db: DatabaseGate, key: str = "1", **kwargs: Any) -> Work
         return await queue.submit(unit, PARENT, key, turns=True, **kwargs)
 
 
-async def run_turn(gate: WorkGate, taken: WorkItem, body: Body) -> None:
+async def run_turn(gate: WorkGate, taken: WorkItem, body: Body, **kwargs: Any) -> None:
     """A turn of `taken`, run as the gate runs a Worker."""
-    assert isinstance(await gate._handle(taken, OrchestratorWorker(gate.db, body)), Settled)
+    worker = OrchestratorWorker(gate.db, body, **kwargs)
+    assert isinstance(await gate._handle(taken, worker), Settled)
 
 
-async def turn(gate: WorkGate, body: Body) -> WorkItem:
+async def turn(gate: WorkGate, body: Body, **kwargs: Any) -> WorkItem:
     """The parent's next turn, taken and run as the gate takes and runs it."""
     taken = await take(gate, [PARENT])
     assert taken is not None
-    await run_turn(gate, taken, body)
+    await run_turn(gate, taken, body, **kwargs)
     return taken
 
 
@@ -497,3 +539,141 @@ async def test_turns_read_by_their_indexes(conn: Session, db, monkeypatch):
         assert "Seq Scan on work_waits" not in plan, (query, plan)
     (read,) = [plan for query, plan in plans if "WHERE parent_id = %s ORDER BY id" in query]
     assert "work_items_parent" in read, read
+
+
+# -- late ends, records, successors, locks and races -----------------------------------------------
+
+
+async def test_a_child_ending_past_the_deadline_before_the_parents_turn_is_left_open(
+    conn: Session, db
+):
+    """`a` ends after its wait's deadline, before the parent's turn at it: the end releases the
+    wait by its deadline, `a` left open, and the parent takes the late branch."""
+    gate = WorkGate(db)
+    at = await clock(conn, 1.5)
+    parent = await submit_parent(db, scope={"deadline": at.isoformat()})
+    await turn(gate, on_time_or_late)
+    a = await take(gate, [A])
+    assert a is not None
+    await until(lambda: passed(conn, at), "the deadline passed")
+    await end_in(gate, a)
+    assert [(w.name, w.released, w.left_open) for w in await waits_of(conn, parent.id)] == [
+        ("a", Release.DEADLINE, frozenset({a.id}))
+    ]
+    assert await due(conn, parent.id)
+    await turn(gate, on_time_or_late)
+    await run_child(gate, B)
+    await turn(gate, on_time_or_late)
+    assert (await item(conn, parent.id)).result == f"{parent.id}:late"
+
+
+async def test_of_two_children_the_one_ending_past_the_deadline_is_left_open(conn: Session, db):
+    gate = WorkGate(db)
+    at = await clock(conn, 1.5)
+    parent = await submit_parent(db, scope={"deadline": at.isoformat()})
+    await turn(gate, both_by)
+    await run_child(gate, A)  # on time
+    b = await take(gate, [B])
+    assert b is not None
+    await until(lambda: passed(conn, at), "the deadline passed")
+    await end_in(gate, b)
+    assert [(w.released, w.left_open) for w in await waits_of(conn, parent.id)] == [
+        (Release.DEADLINE, frozenset({b.id}))
+    ]
+    await turn(gate, both_by)
+    assert (await item(conn, parent.id)).result == ["done", None]
+
+
+async def test_a_wait_over_when_first_reached_is_recorded_released(conn: Session, db):
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    await turn(gate, at_once)
+    await run_child(gate, A)
+    await turn(gate, at_once)
+    assert (await item(conn, parent.id)).outcome == Outcome.DONE
+    assert [(w.name, w.released) for w in await waits_of(conn, parent.id)] == [
+        ("a", Release.CHILDREN),
+        ("a again", Release.CHILDREN),
+        ("nothing", Release.CHILDREN),
+    ]
+
+
+async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: Session, db):
+    """The adopted item ends with a resubmission open: its successor is the parent's child, in
+    its place in the wait, so the wait holds until the successor ends."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    async with db.write("adopt") as unit:
+        await queue.submit(unit, A, "pass", parent=parent.id)
+    await turn(gate, adopting)
+    first = await take(gate, [A])
+    assert first is not None
+    async with db.write("asked again") as unit:
+        await queue.submit(unit, A, "pass")
+    await end_in(gate, first)
+    (successor,) = [
+        r["id"]
+        for r in await (
+            await conn.execute(
+                "SELECT id FROM work_items WHERE parent_id = %s AND state = 'pending'",
+                (parent.id,),
+            )
+        ).fetchall()
+    ]
+    assert [(w.children, w.released) for w in await waits_of(conn, parent.id)] == [
+        ((successor,), None)
+    ]
+    assert not await due(conn, parent.id)
+
+    await run_child(gate, A)
+    assert await due(conn, parent.id)
+    await turn(gate, adopting)
+    assert (await item(conn, parent.id)).result == [successor]
+
+
+async def test_a_released_waits_replay_answers_from_its_record(conn: Session, db):
+    """The deadline leaves `a` open and the parent goes on; `a` ends; the replay, whose call
+    now names no child, answers as the release did: `a`, with no outcome."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db, scope={"deadline": (await clock(conn, -60)).isoformat()})
+    await turn(gate, probe)
+    a = await run_child(gate, A)
+    assert not await due(conn, parent.id)
+    await run_child(gate, B)
+    await turn(gate, probe)
+    found = await item(conn, parent.id)
+    assert (found.outcome, found.result) == (Outcome.DONE, [[a.id, None]])
+
+
+async def test_a_turn_opens_with_the_locks_its_orchestrator_declares(conn: Session, db):
+    """The last turn releases the `tonight` jobs in the unit that ends the parent, which needs
+    the `tonight` lock the Orchestrator declares."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    await turn(gate, releasing, locks=["tonight"])
+    await run_child(gate, A)
+    await turn(gate, releasing, locks=["tonight"])
+    found = await item(conn, parent.id)
+    assert (found.outcome, found.result) == (Outcome.DONE, "released")
+
+
+async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_its_admission(
+    conn: Session, db
+):
+    """Another process claims parent `first` and, in the same transaction, sends it back to
+    pending, as its first turn does; this claim, which chose `second` before that committed,
+    waits for the lane, then finds the admission held and claims nothing."""
+    gate = WorkGate(db)
+    first = await submit_parent(db, "first", admission="once")
+    second = await submit_parent(db, "second", admission="once")
+    async with await sibling(conn) as other:
+        async with other.transaction():
+            peers = await queue.take(staged(other), [PARENT], SHORT)
+            assert peers is not None and peers.id == first.id
+            assert await queue.again(staged(other), peers, NEVER)
+            mine = asyncio.create_task(take(gate, [PARENT]))
+            await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits for the lane")
+        async with asyncio.timeout(WAIT):
+            assert await mine is None
+    found = await item(conn, second.id)
+    assert (found.state, found.attempts) == (ItemState.PENDING, 0)
