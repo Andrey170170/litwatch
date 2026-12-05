@@ -1,6 +1,6 @@
 # A3. Lanes and the Orchestrator
 
-Status (2026-12-04): **shaped**; the plan is next. This is milestone A3 of [the architecture](../architecture.md):
+Status (2026-12-04): **planned** ([`plans/a3-lanes.md`](../../plans/a3-lanes.md)); the build is next. This is milestone A3 of [the architecture](../architecture.md):
 the run lock goes, the Work gate admits work by lane, the nightly becomes an Orchestrator of steps, and a taxonomy
 edit commits at once and settles its papers again as work. Decisions from the shaping talk of 2026-11-28 to
 2026-12-04 (Q1–Q14).
@@ -21,13 +21,15 @@ edit commits at once and settles its papers again as work. Decisions from the sh
 ## Steps
 
 **A step is one stage of the pipeline run over a scope of papers** (Q3, Q6): intake, classify, analyse, grade, text
-passes, digests. Its scope is every paper due for it, or a list of paper ids. A step is one work item, with its own
-record and counts, so each stage of a night can be read and timed on its own. Today's order holds: a step works all
+passes, digests. Its scope is every paper due for it, or a list of paper ids. A step is one Service with one result
+shape, its counts and timings; in the nightly it is one work item with its own record, so each stage of a night can
+be read and timed on its own. Today's order holds: a step works all
 its papers before the next starts.
 
 - The nightly submits the six steps in that order.
-- A Process job runs classify, analyse and grade on its papers; a re-run runs grade, then text passes, on its scope
-  under its ceiling. The same work is the same step, with the same counts, wherever it runs.
+- A job chunk runs the same step Services inline, keeping its chunk machinery (plan, D3): a Process job's chunk
+  runs classify, analyse and grade on its papers; a re-run's runs grade, then text passes, on its scope under its
+  ceiling. The same work is the same step, with the same counts, wherever it runs.
 - Steps are defined in code. There is no format for declaring workflows: a new workflow is a new Orchestrator.
 
 This amends architecture.md, which grouped classification, analysis and grading as one step.
@@ -134,9 +136,10 @@ right after A3 (Q1): neither touches lanes.
   pool keeps its shares;
 - a taxonomy edit commits at once and its papers settle as work; the taxonomy write API is built;
 - the folded items are merged;
-- one weekday night checks it (Q5): a Process job and a Write again finish while that night's nightly runs; a
-  Field-sized taxonomy edit returns in under a second and its re-sorting chip clears; `serve` restarted mid-night
-  resumes without redoing the steps that ended.
+- `serve` restarted mid-night resumes without redoing the steps that ended, shown on a batching sandbox nightly
+  (plan, D4);
+- one weekday night checks it (Q5): a Process job and a Write again finish while that night's nightly runs, and a
+  Field-sized taxonomy edit returns in under a second and its re-sorting chip clears.
 
 ## Not in A3
 

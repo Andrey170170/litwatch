@@ -14,7 +14,7 @@ it are merged. A note leaves `docs/notes/` once every item it holds is merged.
 The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)): V9 failed on its first
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3, below,
-is shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)); its plan is next.
+is planned ([`plans/a3-lanes.md`](plans/a3-lanes.md)); the build is next.
 
 ## The rework
 
@@ -66,7 +66,8 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 ### A3. Lanes and the Orchestrator
 
-Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)); blueprint, then drive.
+Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and planned
+([`plans/a3-lanes.md`](plans/a3-lanes.md)); drive next.
 
 - **Lanes in the pool.** One pool of 10 serves every Worker, the API, the Work gate's lease heartbeats and the
   Model gate's bookkeeping. Since 2026-11-30 the bookkeeping takes at most a share of it, but nothing keeps
