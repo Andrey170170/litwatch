@@ -41,10 +41,10 @@ def _not_from_store() -> None:
 
 
 class Session(psycopg.AsyncConnection[dict[str, Any]]):
-    """A test's connection. One made by `schema` names its database and schema, for the gates
-    a test opens on them. A store function handed one raises (`SessionInStoreError`). Typed so
-    that ty checks what a test hands to litwatch, and not the SQL a test checks the database
-    with itself, whose rows it reads as it knows them."""
+    """A test's connection. One made by `clean` or `schema` names its database and schema, for
+    the gates a test opens on them. A store function handed one raises (`SessionInStoreError`).
+    Typed so that ty checks what a test hands to litwatch, and not the SQL a test checks the
+    database with itself, whose rows it reads as it knows them."""
 
     test_dsn: str
     test_schema: str
@@ -93,7 +93,7 @@ async def schema(dsn: str) -> AsyncIterator[Session]:
 class _Shared:
     dsn: str
     name: str
-    print: str  # its catalog as migrated (`_FINGERPRINT`)
+    print: str | None  # its catalog as migrated (`_FINGERPRINT`); None until it is
 
 
 # The run's schema from `clean`, once it made one.
@@ -151,6 +151,7 @@ async def clean(dsn: str) -> AsyncGenerator[Session]:
     name = "test_" + uuid4().hex
     async with await connect(dsn) as admin:
         await admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
+    _shared = _Shared(dsn, name, None)  # a migration that fails leaves it to be dropped
     async with await connect(dsn, name) as conn:
         await store.migrate(conn)
         _shared = _Shared(dsn, name, await _fingerprint(conn))
