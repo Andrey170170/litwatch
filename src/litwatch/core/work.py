@@ -34,12 +34,12 @@ class Lane(StrEnum):
 
 
 # The kinds outside the owner lane, by the names their stores give them (`jobs.commands` for
-# the CLI's). A3's P3 routes jobs by subtype and Deep passes by purpose; until then, by kind.
+# the CLI's). A3's P3 routes jobs by subtype and Deep passes by purpose; until then, by kind,
+# and Deep passes stay in the owner lane, so one never takes a text pass's place.
 _LANES = {
     "nightly": Lane.NIGHTLY,
     "command:nightly": Lane.NIGHTLY,
     "fulltext": Lane.PASSES,
-    "deep": Lane.PASSES,
     "deliver": Lane.DELIVERIES,
 }
 

@@ -8,7 +8,8 @@
 -- - owner: more than its kinds' admissions that can run at once (a job's chunk, a find, a link
 --   re-check, the scheduler, a publication lookup) and the owner's commands beside them;
 -- - background: a re-run's chunk and a replay's, once P3 routes them here; empty until then;
--- - passes: any four passes at once, where text passes had four fixed slots by id;
+-- - passes: any four text passes at once, where they had four fixed slots by id (Deep passes
+--   stay in the owner lane, one at a time, until P3 routes them by purpose);
 -- - deliveries: more than the integrations that react to events, one turn each.
 CREATE TABLE lanes (
     name      text PRIMARY KEY,
@@ -23,9 +24,9 @@ INSERT INTO lanes (name, capacity) VALUES
 ALTER TABLE work_items ADD COLUMN lane text NOT NULL DEFAULT 'owner' REFERENCES lanes (name);
 UPDATE work_items SET lane = CASE
         WHEN kind IN ('nightly', 'command:nightly') THEN 'nightly'
-        WHEN kind IN ('fulltext', 'deep') THEN 'passes'
+        WHEN kind = 'fulltext' THEN 'passes'
         ELSE 'deliveries' END
-    WHERE kind IN ('nightly', 'command:nightly', 'fulltext', 'deep', 'deliver');
+    WHERE kind IN ('nightly', 'command:nightly', 'fulltext', 'deliver');
 -- A text pass's item is admitted by its pass alone now (`store.fulltext`), no longer by one of
 -- four slots: an open one leaves its slot. No two running items share a slot, so no two share
 -- an admission along the way.

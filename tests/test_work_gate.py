@@ -458,32 +458,37 @@ async def running_in(conn: Session, lane: str) -> list[str]:
 async def test_a_lane_admits_up_to_its_capacity_and_its_admissions_hold_inside_it(
     conn: Session, db
 ):
-    """The passes lane runs four items at once, whichever kinds and admissions: two Deep passes
-    still run one at a time (their `deep` admission), and a full lane holds back no other lane."""
+    """The passes lane runs four items at once, whichever their admissions: two items of one
+    admission still run one at a time, and a full lane holds back no other lane."""
     gate = WorkGate(db)
-    for key in ("1", "2"):
-        await submit(db, "deep", key)
-    for n in range(1, 6):
+    await submit(db, "fulltext", "1", admission="fulltext:shared")
+    await submit(db, "fulltext", "2", admission="fulltext:shared")
+    for n in range(3, 7):
         await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
     await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
-    kinds = ["deep", "fulltext", "deliver"]
+    kinds = ["fulltext", "deliver"]
     taken = [await take(gate, kinds) for _ in range(5)]
     assert [f"{t.kind} {t.key}" if t else None for t in taken] == [
-        "deep 1",
         "fulltext 1",
-        "fulltext 2",
-        "fulltext 3",
+        "fulltext 3",  # `fulltext 2` waits for `fulltext 1`'s admission
+        "fulltext 4",
+        "fulltext 5",
         "deliver webhook:1",  # another lane's, though passes is full
     ]
     assert await take(gate, kinds) is None
-    assert await running_in(conn, "passes") == ["deep 1", "fulltext 1", "fulltext 2", "fulltext 3"]
+    assert await running_in(conn, "passes") == [
+        "fulltext 1",
+        "fulltext 3",
+        "fulltext 4",
+        "fulltext 5",
+    ]
 
-    ended = taken[1]
+    ended = taken[0]
     assert ended is not None
     async with db.write("end") as unit:
         assert await queue.end(unit, ended, Outcome.DONE)
-    again = await take(gate, kinds)  # the lane has room; `deep 2` still waits for `deep 1`
-    assert again is not None and (again.kind, again.key) == ("fulltext", "4")
+    again = await take(gate, kinds)  # the lane has room, and `fulltext 2`'s admission is free
+    assert again is not None and (again.kind, again.key) == ("fulltext", "2")
     assert await take(gate, kinds) is None
 
 
