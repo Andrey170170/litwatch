@@ -1,8 +1,10 @@
 """A Work gate in a test: waiting on what must happen (`until`), serving a gate's Workers for a
-block (`serving`), reading a key's work items back (`items_of`), and running the jobs' chunks
-through a gate (`chunks`, `step`, `work_out`), or killed in one (`killed`), beside a scheduled
-nightly (`nightly_due`); work run as a work item (`in_an_item`); `litwatch serve`'s app with
-its Work gate running (`served`); and a `litwatch` command through its real CLI (`command`)."""
+block (`serving`), its next claim (`take`), an item, its state and its lease read back (`item`,
+`state_is`, `passed`), a backend waiting on a lock (`waiting_on_a_lock`), reading a key's work
+items back (`items_of`), and running the jobs' chunks through a gate (`chunks`, `step`,
+`work_out`), or killed in one (`killed`), beside a scheduled nightly (`nightly_due`); work run
+as a work item (`in_an_item`); `litwatch serve`'s app with its Work gate running (`served`); and
+a `litwatch` command through its real CLI (`command`)."""
 
 import asyncio
 import contextlib
@@ -19,7 +21,7 @@ from typer.testing import Result as Ran
 
 from litwatch.api import create_app
 from litwatch.config import Config, Schedule
-from litwatch.core.work import WorkItem
+from litwatch.core.work import ItemState, WorkItem
 from litwatch.gates import work as work_gate
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
@@ -30,6 +32,7 @@ from litwatch.store import work as queue
 from tests.sessions import Bridge, Session, in_read
 
 WAIT = 10.0  # how long a test waits on something that must happen
+SHORT = timedelta(seconds=1.5)  # a lease that lapses within a test
 # The schedule on, but no fire near now (29 February only), so `serve` submits none.
 
 
@@ -329,3 +332,41 @@ async def state_of(conn: Session, item_id: int) -> dict[str, Any]:
     ).fetchone()
     assert found is not None
     return found
+
+
+async def take(gate: WorkGate, kinds: list[str]) -> WorkItem | None:
+    """The gate's next claim, leased as `run` leases it."""
+    taken = await gate._take(kinds)
+    return None if taken is None else taken[0]
+
+
+async def item(conn: Session, item_id: int) -> WorkItem:
+    found = await in_read(conn, queue.get, item_id)
+    assert found is not None
+    return found
+
+
+def state_is(conn: Session, item_id: int, state: ItemState) -> Callable[[], Awaitable[bool]]:
+    async def check() -> bool:
+        return (await item(conn, item_id)).state == state
+
+    return check
+
+
+async def passed(conn: Session, at: datetime | None) -> bool:
+    """Whether the database's clock is past `at`, a lease's end."""
+    assert at is not None
+    row = await (await conn.execute("SELECT clock_timestamp() > %s AS ok", (at,))).fetchone()
+    return row["ok"]
+
+
+async def waiting_on_a_lock(conn: Session, statement: str) -> bool:
+    """Whether a backend runs `statement…` and waits on a lock."""
+    row = await (
+        await conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+            "AND wait_event_type = 'Lock' AND query LIKE %s) AS ok",
+            (statement + "%",),
+        )
+    ).fetchone()
+    return row["ok"]
