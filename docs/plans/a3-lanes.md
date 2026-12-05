@@ -285,12 +285,24 @@ nightly, the taxonomy write API, the topic editor's note.
   place in the current wait (`end`), when it is one of that wait's children, so the wait follows the pass, not its
   item (D2). A released wait's record is never rewritten. An item adopted after the wait was first reached is in no
   wait: adopt before the wait.
+- The first digest wait names the night's passes by their latest adopted items, resolved from the pass keys under the
+  parent's lock in the turn that first records it: an adopted item may have handed off to a successor before the wait
+  exists, and `_follow` only updates a wait that exists.
+- Adopting a pass already pending is an explicit update of that row under its lock, its parent and batch routing set
+  together and its retry timing (`not_before`) kept: `submit(parent=…)` on an existing pending item leaves its parent
+  and scope as they were.
+- With scheduling off, `serve` still serves the scheduled nightly parents already started (their kind registered),
+  while fires not yet started stay off: a started parent holds its admission (`work_items_turns`), which would
+  otherwise be stranded.
+- A turn that fails for good ends the parent failed in a unit of its own, opened with the Orchestrator's `locks`, after
+  its `finish` (`OrchestratorWorker(…, finish=)`): the nightly's closes its run with the error and releases the
+  `tonight` jobs there. A retryable failure gives the turn back for replay.
 - The run a parent owns is opened by `Turn.run(kind, window)` on its first turn (replay finds the record) and closed
   in its last turn, in the unit that ends the parent (`Turn.unit`), with what else must commit with that end (the
   `tonight` jobs' release, under the `tonight` lock the nightly's `OrchestratorWorker` declares, `locks=`).
 - A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops
   (`WorkGate._give_back`), or one stopped by a lost database (`WorkGate._settle`), ends it failed, and one whose lease
-  expired is ended failed by `store.work._retire_commands`. Its resume rule needs a retry policy that spares a parent,
+  expired is ended failed by `store.work._retire_commands`, each without the Orchestrator's `finish`. Its resume rule needs a retry policy that spares a parent,
   kept apart from command cancellation: `once` also has the supervisor install the running command's cancel listener
   (`WorkGate._run`, `_stop_when`), and `again` end a command whose owner asked to cancel it, so Ctrl-C on a CLI
   nightly must keep cancelling it during a turn and between turns.

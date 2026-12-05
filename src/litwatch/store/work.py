@@ -891,9 +891,11 @@ async def _follow(unit: WriteUnit, parent_id: int, ended: int, successor: int) -
 
 async def lock_parent(unit: WriteUnit, item: WorkItem) -> int | None:
     """Lock the row of the parent whose turn this unit runs, to the unit's end, so no child of
-    it ends meanwhile (`_fan_in` waits). Returns the run the parent owns, if it opened one
-    (`link_run`)."""
-    await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR UPDATE", (item.id,))
+    it ends meanwhile (`_fan_in` waits). `FOR NO KEY UPDATE`, not `FOR UPDATE`: a write to a
+    child's row checks its `parent_id` with `FOR KEY SHARE` on the parent (a child taken, or
+    adopted), which need not wait for the turn. Returns the run the parent owns, if it opened
+    one (`link_run`)."""
+    await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR NO KEY UPDATE", (item.id,))
     row = await (
         await unit.execute("SELECT run_id FROM work_items WHERE id = %s", (item.id,))
     ).fetchone()
@@ -958,35 +960,56 @@ async def release_wait(unit: WriteUnit, parent_id: int, *, by_deadline: bool) ->
     """Release the parent's current wait if it is over, as things stand when this decides it,
     under the parent's row lock, which the caller holds, so no child of it ends meanwhile: by
     `children` when every one of them has ended, whether or not its deadline has passed; else,
-    with `by_deadline` (the parent's own turn), by `deadline` once that has passed by the clock
-    read now, recording the children not ended then (`left_open`) and those of them running
-    then (`in_flight`). The wait as released, or None while it holds. Replay reads its answer
-    from this record alone."""
-    row = await (
-        await unit.execute(
-            "SELECT w.name, COALESCE(w.deadline <= clock_timestamp(), false) AS passed, "
-            "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
-            "AND x.state <> 'ended' ORDER BY x.id) AS open, "
-            "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
-            "AND x.state = 'running' ORDER BY x.id) AS running "
-            "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL",
-            (parent_id,),
-        )
-    ).fetchone()
+    with `by_deadline` (the parent's own turn), by `deadline` once that has passed, recording
+    the children not ended then (`left_open`) and those of them running then (`in_flight`).
+    The wait as released, or None while it holds. Replay reads its answer from this record
+    alone.
+
+    One statement decides, and its instant is its own start (`statement_timestamp()`, also
+    the release's `released_at`), taken at or just before its snapshot: a child that started
+    running by the deadline is in the snapshot whenever the deadline has passed at that
+    instant, so it is never missed from `in_flight`. The clock read later in the statement
+    (`clock_timestamp()`) could pass the deadline after the snapshot, missing a child that
+    started in between. Without `by_deadline` (a child's end) it asks only whether a child is
+    still open."""
+    if by_deadline:
+        row = await (
+            await unit.execute(
+                "SELECT w.name, statement_timestamp() AS at, "
+                "COALESCE(w.deadline <= statement_timestamp(), false) AS passed, "
+                "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
+                "AND x.state <> 'ended' ORDER BY x.id) AS open, "
+                "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
+                "AND x.state = 'running' ORDER BY x.id) AS running "
+                "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL",
+                (parent_id,),
+            )
+        ).fetchone()
+    else:
+        row = await (
+            await unit.execute(
+                "SELECT w.name, statement_timestamp() AS at, false AS passed, "
+                "'{}'::bigint[] AS open, '{}'::bigint[] AS running "
+                "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM work_items x WHERE x.id = ANY(w.children) "
+                "AND x.state <> 'ended')",
+                (parent_id,),
+            )
+        ).fetchone()
     if row is None:
         return None
     if not row["open"]:
         released, left_open, in_flight = Release.CHILDREN, [], []
-    elif by_deadline and row["passed"]:
+    elif row["passed"]:
         released, left_open, in_flight = Release.DEADLINE, row["open"], row["running"]
     else:
         return None
     done = await (
         await unit.execute(
-            "UPDATE work_waits SET released = %s, released_at = clock_timestamp(), "
-            "left_open = %s, in_flight = %s WHERE parent_id = %s AND name = %s "
+            "UPDATE work_waits SET released = %s, released_at = %s, left_open = %s, "
+            "in_flight = %s WHERE parent_id = %s AND name = %s "
             "RETURNING name, children, deadline, released, left_open, in_flight",
-            (released, left_open, in_flight, parent_id, row["name"]),
+            (released, row["at"], left_open, in_flight, parent_id, row["name"]),
         )
     ).fetchone()
     assert done is not None  # the row read under the parent's lock

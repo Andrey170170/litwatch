@@ -7,15 +7,17 @@ two sessions meet, a test waits on what Postgres shows, never on time alone."""
 
 import asyncio
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, LiteralString, cast
 
+import psycopg
 import pytest
 from psycopg.abc import Params
 
 from litwatch.core import work as work_core
 from litwatch.core.work import NEVER, ItemState, Lane, Outcome, Release, Waited, WorkItem
 from litwatch.gates.database import DatabaseGate, Query, WriteUnit
-from litwatch.gates.work import Done, Settled, WorkGate
+from litwatch.gates.work import Done, Settled, TerminalError, WorkGate
 from litwatch.jobs.orchestrator import Body, OrchestratorWorker, Turn
 from litwatch.store import jobs as jobs_store
 from litwatch.store import runs
@@ -41,8 +43,9 @@ LANE_LOCK = "SELECT 1 FROM lanes"  # a claim waiting for another in its lane (`q
 WINDOW = (datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC))  # a harvest's
 
 
-class Killed(Exception):  # noqa: N818 - a death, simulated
-    """The process dies here: its unit rolls back, and its lease lapses."""
+class Killed(BaseException):  # noqa: N818 - a death, simulated
+    """The process dies here: its unit rolls back, and its lease lapses. Not an `Exception`, so
+    no Worker's handling of a failure (an Orchestrator's `finish`) runs after it."""
 
 
 # -- the test Orchestrator's bodies ----------------------------------------------------------------
@@ -135,6 +138,21 @@ async def counted(turn: Turn) -> int:
     b = await turn.step("b", {}, kind=B)
     await runs.finish(turn.unit, run_id, counts={"papers": a.result["papers"] + b.result["papers"]})
     return run_id
+
+
+async def breaking(turn: Turn) -> None:
+    """Opens its run and steps `a`; once `a` ended, submits `b` and fails for good."""
+    await turn.run("test", WINDOW)
+    await turn.step("a", {}, kind=A)
+    await turn.submit("b", {}, kind=B)
+    raise TerminalError("the night cannot go on", cost=Decimal("0.25"))
+
+
+async def finishing(turn: Turn, error: Exception) -> None:
+    """The nightly's failed end: its run closed with the error, its `tonight` jobs released."""
+    assert turn.run_id is not None
+    await runs.finish(turn.unit, turn.run_id, error=str(error))
+    await jobs_store.release(turn.unit)
 
 
 # -- helpers ---------------------------------------------------------------------------------------
@@ -652,6 +670,57 @@ async def test_a_childs_end_past_the_deadline_leaves_the_deadline_release_to_the
     assert (await item(conn, parent.id)).result == [None, "done"]
 
 
+async def test_a_deadline_release_is_decided_at_the_instant_of_its_snapshot(
+    conn: Session, db, monkeypatch
+):
+    """The parent's turn, early, reads its children before the deadline, and its statement is
+    held there while `a` starts running and the deadline passes. Decided by the clock read
+    after, the wait would be released by its deadline with `a` missing from `in_flight`; decided
+    at its statement's start, it holds, and the turn at the deadline marks `a` in flight."""
+    await conn.execute("CREATE TABLE pause (id int PRIMARY KEY)")
+    await conn.execute("INSERT INTO pause VALUES (1)")
+    execute = WriteUnit.execute
+
+    async def paused(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
+        if isinstance(query, str) and query.startswith("SELECT w.name") and "ARRAY(" in query:
+            # The pause comes after the statement's snapshot, before its select list is read.
+            query = cast(
+                LiteralString,
+                query.replace(
+                    "FROM work_waits w",
+                    "FROM (SELECT id FROM pause FOR UPDATE) held, work_waits w",
+                ),
+            )
+        return await execute(self, query, params, **kwargs)
+
+    gate = WorkGate(db)
+    at = await clock(conn, 2)
+    parent = await submit_parent(db, scope={"deadline": at.isoformat()})
+    await turn(gate, in_flight_by)
+    await wake(conn, parent.id)
+    early = await take(gate, [PARENT])
+    assert early is not None
+    async with await sibling(conn) as other:
+        async with other.transaction():
+            await other.execute("SELECT id FROM pause FOR UPDATE")
+            with monkeypatch.context() as patched:
+                patched.setattr(WriteUnit, "execute", paused)
+                turning = asyncio.create_task(run_turn(gate, early, in_flight_by))
+                await until(lambda: waiting_on_a_lock(conn, "SELECT w.name"), "the turn reads")
+                a = await take(gate, [A])
+                assert a is not None
+                await until(lambda: passed(conn, at), "the deadline passed")
+        async with asyncio.timeout(WAIT):
+            await turning
+    assert [w.released for w in await waits_of(conn, parent.id)] == [None]
+
+    await turn(gate, in_flight_by)
+    assert [(w.released, w.in_flight) for w in await waits_of(conn, parent.id)] == [
+        (Release.DEADLINE, frozenset({a.id}))
+    ]
+    assert (await item(conn, parent.id)).result == [[None, True], [None, False]]
+
+
 async def test_a_wait_over_when_first_reached_is_recorded_released(conn: Session, db):
     gate = WorkGate(db)
     parent = await submit_parent(db)
@@ -727,6 +796,53 @@ async def test_a_turn_opens_with_the_locks_its_orchestrator_declares(conn: Sessi
     await turn(gate, releasing, locks=["tonight"])
     found = await item(conn, parent.id)
     assert (found.outcome, found.result) == (Outcome.DONE, "released")
+
+
+async def test_a_turn_failing_for_good_ends_the_parent_through_its_finish(conn: Session, db):
+    """The turn after `a` ended fails for good: what it wrote rolls back (`b`), and the parent
+    ends failed, with the error's cost, in the unit where its Orchestrator's `finish` closes the
+    run and releases the `tonight` jobs, under the lock it declares."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    kwargs: dict[str, Any] = {"locks": ["tonight"], "finish": finishing}
+    await turn(gate, breaking, **kwargs)
+    await run_child(gate, A)
+    await turn(gate, breaking, **kwargs)
+
+    found = await item(conn, parent.id)
+    assert (found.state, found.outcome) == (ItemState.ENDED, Outcome.FAILED)
+    assert found.error == "TerminalError: the night cannot go on"
+    cost = await (
+        await conn.execute("SELECT cost FROM work_items WHERE id = %s", (parent.id,))
+    ).fetchone()
+    assert cost["cost"] == Decimal("0.25")
+    assert [key for _, key, _ in await children_of(conn, parent.id)] == [f"{parent.id}:a"]
+    (run,) = await (await conn.execute("SELECT finished_at, error FROM runs")).fetchall()
+    assert run["finished_at"] is not None and run["error"] == "the night cannot go on"
+    assert not await alive(conn)
+
+
+async def test_a_turn_failing_retryably_is_given_back_without_its_finish(conn: Session, db):
+    """A turn that lost a deadlock leaves the parent to the gate, which tries it again: no
+    `finish`, no end."""
+    finished: list[Exception] = []
+
+    async def deadlocked(turn: Turn) -> None:
+        await turn.run("test")
+        raise psycopg.errors.DeadlockDetected("lost a deadlock")
+
+    async def noting(turn: Turn, error: Exception) -> None:
+        finished.append(error)
+
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    taken = await take(gate, [PARENT])
+    assert taken is not None
+    with pytest.raises(psycopg.errors.DeadlockDetected):
+        await gate._handle(taken, OrchestratorWorker(db, deadlocked, finish=noting))
+    assert finished == []
+    assert (await item(conn, parent.id)).state == ItemState.RUNNING
+    assert await (await conn.execute("SELECT id FROM runs")).fetchall() == []
 
 
 async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_its_admission(

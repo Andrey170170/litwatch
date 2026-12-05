@@ -142,6 +142,12 @@ def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def failure(exc: BaseException) -> tuple[str, Decimal | None]:
+    """How an item its Worker's `exc` failed ends: the error recorded, and the cost a
+    `TerminalError` names (None: unknown)."""
+    return _describe(exc), exc.cost if isinstance(exc, TerminalError) else None
+
+
 def database_lost(exc: BaseException) -> bool:
     """Whether `exc` says the database went away under the work (its connection dropped, the
     server shut down or ended the session, the pool had none to give), not that a statement
@@ -503,13 +509,10 @@ class WorkGate:
             await self._change("try again", lambda unit: queue.again(unit, item, after=wait))
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
-            failure, spent = (
-                _describe(error),
-                error.cost if isinstance(error, TerminalError) else None,
-            )
+            failed, spent = failure(error)
             await self._change(
                 "fail",
-                lambda unit: queue.end(unit, item, Outcome.FAILED, error=failure, cost=spent),
+                lambda unit: queue.end(unit, item, Outcome.FAILED, error=failed, cost=spent),
             )
         elif isinstance(result := handler.result(), Later):
             at = result.at
