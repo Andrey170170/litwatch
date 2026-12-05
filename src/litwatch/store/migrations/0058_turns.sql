@@ -10,17 +10,19 @@ ALTER TABLE work_items ADD COLUMN turns boolean NOT NULL DEFAULT false;
 CREATE INDEX work_items_parent ON work_items (parent_id) WHERE parent_id IS NOT NULL;
 -- The parents holding their admission, which every take reads: one per admission, whichever
 -- process claimed it, as `work_items_admitted` keeps one running item, so a claim that raced a
--- parent's first one fails here even once that parent is pending again between turns.
+-- parent's first one fails here even once that parent is pending again between turns. A
+-- parent's admission is for parents alone: this keeps a claim from racing another parent's.
 CREATE UNIQUE INDEX work_items_turns ON work_items (admission)
     WHERE turns AND state <> 'ended' AND attempts > 0;
 
 -- A parent's waits, each named in its body and recorded when first reached, on the set of its
 -- children `children` (a child's successor takes its place), until they have all ended or
--- `deadline` passes. A wait is released once, under the parent's row lock, by whichever unit
--- finds it over (a child's end or a turn), and says how (`released`): by its children, before
--- its deadline; by its deadline, recording the children with no end by it (`left_open`).
--- Replayed, a turn reads the same answer from it. A parent waits on one wait at a time: its
--- current one, unreleased.
+-- `deadline` passes. A wait is released once, under the parent's row lock, recording how
+-- things stood then (`released`): by its children, once every one has ended, in the unit that
+-- ends the last of them or the turn that finds them ended; by its deadline, in the parent's own
+-- turn past it, with the children still open then (`left_open`) and those of them running then
+-- (`in_flight`). Replayed, a turn reads the same answer from it. A parent waits on one wait at
+-- a time: its current one, unreleased.
 CREATE TABLE work_waits (
     parent_id    bigint NOT NULL REFERENCES work_items (id),
     name         text NOT NULL,
@@ -30,6 +32,7 @@ CREATE TABLE work_waits (
     released     text CHECK (released IN ('children', 'deadline')),
     released_at  timestamptz,
     left_open    bigint[] NOT NULL DEFAULT '{}',
+    in_flight    bigint[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (parent_id, name),
     CHECK ((released IS NULL) = (released_at IS NULL))
 );

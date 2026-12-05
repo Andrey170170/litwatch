@@ -19,12 +19,13 @@ could run the next turn.
 
 The body decides only from its children's outcomes and its scope (the night's deadline among
 them), never from the clock, and calls no model: it is sequential code that orchestrates,
-replayed each turn. Whether a wait is over is decided from timestamps under the parent's row
-lock, by whichever unit finds it so (a child's end, or a turn), and recorded with the wait,
-which replay reads back. A child keyed by its parent and step (a lasting key) is submitted once
-however often its turn replays; a failed child returns its outcome and the body goes on. The
-last turn's unit, which ends the parent, is also where what must commit with that end goes
-(closing the parent's run, `Turn.run`), under the locks its Orchestrator declares."""
+replayed each turn. A wait is released under the parent's row lock, as things stand then, and
+recorded, and replay reads that record back: by its children, in whichever unit finds them all
+ended (a child's end, or a turn); by its deadline, in the parent's own turn, due at it. A child
+keyed by its parent and step (a lasting key) is submitted once however often its turn replays;
+a failed child returns its outcome and the body goes on. The last turn's unit, which ends the
+parent, is also where what must commit with that end goes (closing the parent's run,
+`Turn.run`), under the locks its Orchestrator declares."""
 
 from __future__ import annotations
 
@@ -95,15 +96,18 @@ class Turn:
     ) -> list[Child]:
         """The parent's wait `name` on `children` (its own), until `deadline`, as recorded the
         first time it is reached (`store.work.record_wait`): once it is released, its children
-        as the record says, those its deadline left open without an outcome, whatever they did
-        since and whatever this call names; while it holds, `Wait`. A wait over already when
-        first reached is recorded released at once."""
+        as the record says, whatever they did since and whatever this call names, those its
+        deadline left open without an outcome and marked `in_flight` if they were running then;
+        while it holds, `Wait`. Released by its children once they have all ended, deadline or
+        not; by its deadline, in this turn, once that has passed with some still open
+        (`store.work.release_wait`). A wait over already when first reached is recorded
+        released at once."""
         waited = self._waits.get(name)
         if waited is None:
             ids = [c.id for c in children]
             await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
         if waited is None or waited.released is None:
-            released = await queue.release_wait(self.unit, self.item.id)
+            released = await queue.release_wait(self.unit, self.item.id, by_deadline=True)
             if released is None:
                 raise Wait(deadline if waited is None else waited.deadline)
             if released.name != name:
@@ -125,18 +129,20 @@ class Turn:
         (waited,) = await self.wait(name, [child], deadline=deadline)
         return waited
 
-    async def run(self, kind: str) -> int:
-        """The run of `kind` the parent owns, opened in this turn if it has none: one run across
-        its turns, alive until the parent ends (`store.runs.ALIVE`)."""
+    async def run(self, kind: str, window: tuple[datetime, datetime] | None = None) -> int:
+        """The run of `kind` the parent owns, opened in this turn, over `window` (a nightly's
+        harvest window), if it has none: one run across its turns, alive until the parent ends
+        (`store.runs.ALIVE`). A replay finds it, as it was opened."""
         if self._run_id is None:
-            self._run_id = await runs.start(self.unit, kind)
+            self._run_id = await runs.start(self.unit, kind, *(window or (None, None)))
             await queue.link_run(self.unit, self.item, self._run_id)
         return self._run_id
 
     def _as_released(self, child_id: int, waited: Waited) -> Child:
         child = self._by_id[child_id]
         if child_id in waited.left_open:
-            return Child(id=child.id, kind=child.kind, key=child.key)
+            flight = child_id in waited.in_flight
+            return Child(id=child.id, kind=child.kind, key=child.key, in_flight=flight)
         return child
 
 

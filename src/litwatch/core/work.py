@@ -91,8 +91,9 @@ class Release(StrEnum):
 @dataclass(frozen=True)
 class Child:
     """A parent's child item as its turn reads it. `outcome` (and `result`, `error`) is None
-    while it is open, or when the wait it was read at was released by its deadline before it
-    ended, as that release recorded, whatever it did since."""
+    while it is open, or when the wait it was read at was released by its deadline while it
+    was open, as that release recorded, whatever it did since; `in_flight`, then, whether it
+    was running at that release (a pass under way at the cutoff, which may still finish)."""
 
     id: int
     kind: str
@@ -100,17 +101,20 @@ class Child:
     outcome: Outcome | None = None
     result: Any = None
     error: str | None = None
+    in_flight: bool = False
 
 
 @dataclass(frozen=True)
 class Waited:
     """A wait of a parent's, named in its body, as recorded when it was first reached: on
     `children`, until they have all ended or `deadline` passes. `released` says how it was,
-    None while it holds; `left_open`, the children with no end by the deadline that released
-    it. Replay reads its answer from this record alone."""
+    None while it holds: by its children, or by its deadline, with the children still open at
+    that release (`left_open`) and those of them running then (`in_flight`). Replay reads its
+    answer from this record alone."""
 
     name: str
     children: tuple[int, ...]
     deadline: datetime | None
     released: Release | None
     left_open: frozenset[int] = frozenset()
+    in_flight: frozenset[int] = frozenset()

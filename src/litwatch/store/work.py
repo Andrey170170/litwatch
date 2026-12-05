@@ -14,11 +14,12 @@ waited.
 A parent item, run in turns by an Orchestrator (`jobs.orchestrator`), keeps its children's
 records here too: its children (`parent_id`) and its waits on them (`work_waits`). Ending a
 child and deciding its parent's wake are serialized on the parent's row: the unit that ends a
-child locks it after the child's, and makes the parent due when its current wait is over: no
-child of it still open, or its deadline passed (`_fan_in`); a turn holds it for its whole unit
-(`lock_parent`) and releases a wait it finds over the same way (`release_wait`). Every path
-that ends an item that may be a child goes through `_fan_in`: `end` and `done_elsewhere` (the
-others end only commands and deliveries, never children)."""
+child locks it after the child's, and makes the parent due when no child of its current wait
+is still open (`_fan_in`); a turn holds it for its whole unit (`lock_parent`), and releases a
+wait whose children have all ended, or whose deadline has passed (`release_wait`). A release
+records how things stood when it was made, which replay reads. Every path that ends an item
+that may be a child goes through `_fan_in`: `end` and `done_elsewhere` (the others end only
+commands and deliveries, never children)."""
 
 from __future__ import annotations
 
@@ -78,7 +79,9 @@ _WANTED = (
 # Whether pending item `w` may be admitted as things stand: no item of its admission runs, nor
 # holds it between turns (a parent, once taken, until it ends), and its lane runs fewer items
 # than its capacity. `take` makes sure of the lane under the lane's lock. A parent between turns
-# runs nothing, so it takes no room in its lane: its children run in theirs.
+# runs nothing, so it takes no room in its lane: its children run in theirs. A parent's
+# admission is for parents alone: `work_items_turns` keeps a claim from racing a parent's, but
+# only another parent's.
 _ADMITTED = (
     "NOT EXISTS (SELECT 1 FROM work_items r WHERE r.admission = w.admission "
     "AND r.state = 'running') "
@@ -336,7 +339,9 @@ async def done_elsewhere(
                 "WHERE id = %s",
                 (found["id"],),
             )
-            await _fan_in(unit, row["parent_id"])
+            if row["parent_id"] is not None:
+                await _hold_parent(unit, row["parent_id"])
+                await _fan_in(unit, row["parent_id"])
             return
         if row["state"] == "running":
             await unit.execute(
@@ -561,7 +566,8 @@ async def end(
         assert successor is not None  # the insert returns it
         if parent is not None:
             await _follow(unit, parent, item.id, successor["id"])
-    await _fan_in(unit, parent)
+    if parent is not None:
+        await _fan_in(unit, parent)
     await _notify(unit, item.kind)
     return True
 
@@ -833,25 +839,6 @@ async def migrated(unit: ReadUnit) -> bool:
 # -- a parent's children and waits (`jobs.orchestrator`) -------------------------------------------
 
 
-# Release the parent's current wait if it is over, by the clock read as it is decided (under
-# the parent's row lock, in a statement of its own): every child of it has ended, or its
-# deadline has passed. The record follows from timestamps alone, whoever decides: past its
-# deadline it is released `deadline`, leaving open every child with no end by the deadline (one
-# that ended after it included); before it, `children`, leaving none open.
-_RELEASE = (
-    "UPDATE work_waits w SET "
-    "released = CASE WHEN w.deadline <= c.at THEN 'deadline' ELSE 'children' END, "
-    "released_at = c.at, "
-    "left_open = CASE WHEN w.deadline <= c.at THEN ARRAY(SELECT x.id FROM work_items x "
-    "WHERE x.id = ANY(w.children) AND (x.ended_at IS NULL OR x.ended_at > w.deadline) "
-    "ORDER BY x.id) ELSE '{}' END "
-    "FROM (SELECT clock_timestamp() AS at) c "
-    "WHERE w.parent_id = %s AND w.released IS NULL AND (w.deadline <= c.at OR NOT EXISTS ("
-    "SELECT 1 FROM work_items x WHERE x.id = ANY(w.children) AND x.state <> 'ended')) "
-    "RETURNING w.name, w.children, w.deadline, w.released, w.left_open"
-)
-
-
 def _waited(row: dict[str, Any]) -> Waited:
     return Waited(
         name=row["name"],
@@ -859,6 +846,7 @@ def _waited(row: dict[str, Any]) -> Waited:
         deadline=row["deadline"],
         released=None if row["released"] is None else Release(row["released"]),
         left_open=frozenset(row["left_open"]),
+        in_flight=frozenset(row["in_flight"]),
     )
 
 
@@ -868,18 +856,16 @@ async def _hold_parent(unit: WriteUnit, parent_id: int) -> None:
     await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR NO KEY UPDATE", (parent_id,))
 
 
-async def _fan_in(unit: WriteUnit, parent_id: int | None) -> None:
-    """In the unit that ends a child of `parent_id` (none when None), after the child's row:
-    lock the parent's row, then release its current wait if it is over (`_RELEASE`), making
-    the parent due at once, notified. The release is decided in a statement of its own, which
-    sees every end committed while the lock was waited for: two children ending at once take
-    turns on the parent's row, the earlier sees the later still open, the later sees the
-    earlier's end and releases the wait. A child a released wait left open is in no current
-    wait, and holds up none."""
-    if parent_id is None:
-        return
-    await _hold_parent(unit, parent_id)
-    if await release_wait(unit, parent_id) is None:
+async def _fan_in(unit: WriteUnit, parent_id: int) -> None:
+    """In the unit that ends a child of `parent_id`, after the child's row and then the
+    parent's (`_hold_parent`): release the parent's current wait by its children if every one
+    of them has ended (`release_wait`), making the parent due at once, notified. A deadline is
+    never released here: the parent's own turn, due at it, does. The release is decided in a
+    statement of its own, which sees every end committed while the lock was waited for: two
+    children ending at once take turns on the parent's row, the earlier sees the later still
+    open, the later sees the earlier's end and releases the wait. A child a released wait left
+    open is in no current wait, and holds up none."""
+    if await release_wait(unit, parent_id, by_deadline=False) is None:
         return
     woken = await (
         await unit.execute(
@@ -894,11 +880,12 @@ async def _fan_in(unit: WriteUnit, parent_id: int | None) -> None:
 
 async def _follow(unit: WriteUnit, parent_id: int, ended: int, successor: int) -> None:
     """The successor of the parent's child `ended` takes its place in the parent's current
-    wait, so the wait follows the work, not its item. Under the parent's row lock."""
+    wait, when `ended` is one of its children, so the wait follows the work, not its item. A
+    released wait's record stays as it is. Under the parent's row lock."""
     await unit.execute(
-        "UPDATE work_waits SET children = array_replace(children, %s, %s) "
-        "WHERE parent_id = %s AND released IS NULL",
-        (ended, successor, parent_id),
+        "UPDATE work_waits SET children = array_replace(children, %(ended)s, %(successor)s) "
+        "WHERE parent_id = %(parent)s AND released IS NULL AND %(ended)s = ANY(children)",
+        {"ended": ended, "successor": successor, "parent": parent_id},
     )
 
 
@@ -940,7 +927,7 @@ async def waits(unit: ReadUnit, parent_id: int) -> list[Waited]:
     """The parent's waits, released or not."""
     rows = await (
         await unit.execute(
-            "SELECT name, children, deadline, released, left_open FROM work_waits "
+            "SELECT name, children, deadline, released, left_open, in_flight FROM work_waits "
             "WHERE parent_id = %s ORDER BY waited_at, name",
             (parent_id,),
         )
@@ -967,8 +954,40 @@ async def record_wait(
     )
 
 
-async def release_wait(unit: WriteUnit, parent_id: int) -> Waited | None:
-    """Release the parent's current wait if it is over (`_RELEASE`), under the parent's row
-    lock, which the caller holds; the wait as released, or None while it holds."""
-    row = await (await unit.execute(_RELEASE, (parent_id,))).fetchone()
-    return None if row is None else _waited(row)
+async def release_wait(unit: WriteUnit, parent_id: int, *, by_deadline: bool) -> Waited | None:
+    """Release the parent's current wait if it is over, as things stand when this decides it,
+    under the parent's row lock, which the caller holds, so no child of it ends meanwhile: by
+    `children` when every one of them has ended, whether or not its deadline has passed; else,
+    with `by_deadline` (the parent's own turn), by `deadline` once that has passed by the clock
+    read now, recording the children not ended then (`left_open`) and those of them running
+    then (`in_flight`). The wait as released, or None while it holds. Replay reads its answer
+    from this record alone."""
+    row = await (
+        await unit.execute(
+            "SELECT w.name, COALESCE(w.deadline <= clock_timestamp(), false) AS passed, "
+            "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
+            "AND x.state <> 'ended' ORDER BY x.id) AS open, "
+            "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
+            "AND x.state = 'running' ORDER BY x.id) AS running "
+            "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL",
+            (parent_id,),
+        )
+    ).fetchone()
+    if row is None:
+        return None
+    if not row["open"]:
+        released, left_open, in_flight = Release.CHILDREN, [], []
+    elif by_deadline and row["passed"]:
+        released, left_open, in_flight = Release.DEADLINE, row["open"], row["running"]
+    else:
+        return None
+    done = await (
+        await unit.execute(
+            "UPDATE work_waits SET released = %s, released_at = clock_timestamp(), "
+            "left_open = %s, in_flight = %s WHERE parent_id = %s AND name = %s "
+            "RETURNING name, children, deadline, released, left_open, in_flight",
+            (released, left_open, in_flight, parent_id, row["name"]),
+        )
+    ).fetchone()
+    assert done is not None  # the row read under the parent's lock
+    return _waited(done)

@@ -514,9 +514,8 @@ class WorkGate:
         elif isinstance(result := handler.result(), Later):
             at = result.at
             await self._change("wait", lambda unit: queue.again(unit, item, at))
-        elif isinstance(result, Settled):
-            pass
         else:
+            assert not isinstance(result, Settled)  # `_run` returns before settling it
             cost, kept = (None, None) if result is None else (result.cost, result.result)
             await self._change(
                 "end", lambda unit: queue.end(unit, item, Outcome.DONE, cost=cost, result=kept)

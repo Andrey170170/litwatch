@@ -6,7 +6,7 @@ turns; and it holds its admission across turns while its children run. On real P
 two sessions meet, a test waits on what Postgres shows, never on time alone."""
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
 
 import pytest
@@ -38,6 +38,7 @@ A, B = "test:a", "test:b"  # the children's kinds, each its own admission
 # The statement with which the unit that ends a child waits for its parent's row (`_fan_in`).
 FAN_IN = "SELECT 1 FROM work_items WHERE id = $1 FOR NO KEY UPDATE"
 LANE_LOCK = "SELECT 1 FROM lanes"  # a claim waiting for another in its lane (`queue.take`)
+WINDOW = (datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC))  # a harvest's
 
 
 class Killed(Exception):  # noqa: N818 - a death, simulated
@@ -81,6 +82,20 @@ async def both_by(turn: Turn) -> list[str | None]:
     return [c.outcome for c in await turn.wait("both", [a, b], deadline=deadline(turn))]
 
 
+async def in_flight_by(turn: Turn) -> list[list[Any]]:
+    a = await turn.submit("a", {}, kind=A)
+    b = await turn.submit("b", {}, kind=B)
+    got = await turn.wait("both", [a, b], deadline=deadline(turn))
+    return [[c.outcome, c.in_flight] for c in got]
+
+
+async def looked_late(turn: Turn) -> str | None:
+    """Looks again at `a`, ended, past a deadline that has passed already."""
+    a = await turn.step("a", {}, kind=A)
+    (looked,) = await turn.wait("look", [a], deadline=deadline(turn))
+    return looked.outcome
+
+
 async def at_once(turn: Turn) -> str:
     a = await turn.step("a", {}, kind=A)
     await turn.wait("nothing", [])
@@ -115,7 +130,7 @@ async def releasing(turn: Turn) -> str:
 
 
 async def counted(turn: Turn) -> int:
-    run_id = await turn.run("test")
+    run_id = await turn.run("test", WINDOW)
     a = await turn.step("a", {}, kind=A)
     b = await turn.step("b", {}, kind=B)
     await runs.finish(turn.unit, run_id, counts={"papers": a.result["papers"] + b.result["papers"]})
@@ -169,6 +184,15 @@ async def children_of(conn: Session, parent_id: int) -> list[tuple[str, str, str
         )
     ).fetchall()
     return [(r["kind"], r["key"], r["state"]) for r in rows]
+
+
+async def children_of_ids(conn: Session, parent_id: int) -> list[int]:
+    rows = await (
+        await conn.execute(
+            "SELECT id FROM work_items WHERE parent_id = %s ORDER BY id", (parent_id,)
+        )
+    ).fetchall()
+    return [r["id"] for r in rows]
 
 
 async def waits_of(conn: Session, parent_id: int) -> list[Waited]:
@@ -415,9 +439,9 @@ async def test_a_kill_at_any_turn_boundary_loses_or_repeats_nothing(
 
 
 async def test_a_parents_run_reads_alive_between_turns(conn: Session, db):
-    """The run a parent opens is one run across its turns, alive while the parent has not
-    ended, with no lease held between turns, and closed by its last turn with its steps'
-    counts summed."""
+    """The run a parent opens is one run across its turns, over the window its first turn
+    gave, alive while the parent has not ended, with no lease held between turns, and closed by
+    its last turn with its steps' counts summed."""
     gate = WorkGate(db)
     parent = await submit_parent(db)
     await turn(gate, counted)
@@ -432,8 +456,11 @@ async def test_a_parents_run_reads_alive_between_turns(conn: Session, db):
     await run_child(gate, B, result={"papers": 3})
     await turn(gate, counted)
 
-    rows = await (await conn.execute("SELECT id, finished_at, counts FROM runs")).fetchall()
+    rows = await (
+        await conn.execute("SELECT id, finished_at, counts, window_from, window_to FROM runs")
+    ).fetchall()
     assert len(rows) == 1 and rows[0]["finished_at"] is not None
+    assert (rows[0]["window_from"], rows[0]["window_to"]) == WINDOW
     assert rows[0]["counts"] == {"papers": 5}
     assert (await item(conn, parent.id)).result == rows[0]["id"]
     assert not await alive(conn)
@@ -544,11 +571,11 @@ async def test_turns_read_by_their_indexes(conn: Session, db, monkeypatch):
 # -- late ends, records, successors, locks and races -----------------------------------------------
 
 
-async def test_a_child_ending_past_the_deadline_before_the_parents_turn_is_left_open(
+async def test_a_child_ending_past_the_deadline_before_the_parents_turn_has_ended(
     conn: Session, db
 ):
-    """`a` ends after its wait's deadline, before the parent's turn at it: the end releases the
-    wait by its deadline, `a` left open, and the parent takes the late branch."""
+    """`a` ends after its wait's deadline, before the parent's turn at it: the wait is released
+    as things stand then, by its children, and the parent takes the on-time branch."""
     gate = WorkGate(db)
     at = await clock(conn, 1.5)
     parent = await submit_parent(db, scope={"deadline": at.isoformat()})
@@ -558,30 +585,71 @@ async def test_a_child_ending_past_the_deadline_before_the_parents_turn_is_left_
     await until(lambda: passed(conn, at), "the deadline passed")
     await end_in(gate, a)
     assert [(w.name, w.released, w.left_open) for w in await waits_of(conn, parent.id)] == [
-        ("a", Release.DEADLINE, frozenset({a.id}))
+        ("a", Release.CHILDREN, frozenset())
     ]
     assert await due(conn, parent.id)
     await turn(gate, on_time_or_late)
     await run_child(gate, B)
     await turn(gate, on_time_or_late)
-    assert (await item(conn, parent.id)).result == f"{parent.id}:late"
+    assert (await item(conn, parent.id)).result == f"{parent.id}:on time"
 
 
-async def test_of_two_children_the_one_ending_past_the_deadline_is_left_open(conn: Session, db):
+async def test_a_wait_whose_children_ended_before_it_is_reached_past_its_deadline_has_ended(
+    conn: Session, db
+):
+    """`a` ends after the deadline, which has passed when the wait on it is first reached: the
+    wait is released by its children, `a` with its outcome."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db, scope={"deadline": (await clock(conn, -60)).isoformat()})
+    await turn(gate, looked_late)
+    await run_child(gate, A)
+    await turn(gate, looked_late)
+    found = await item(conn, parent.id)
+    assert (found.outcome, found.result) == (Outcome.DONE, "done")
+    assert [(w.name, w.released) for w in await waits_of(conn, parent.id)] == [
+        ("a", Release.CHILDREN),
+        ("look", Release.CHILDREN),
+    ]
+
+
+async def test_a_deadline_release_marks_the_children_running_at_it_in_flight(conn: Session, db):
+    """At the deadline `a` runs and `b` has not started: both are left open, `a` in flight, on
+    the record and on the answer; `a` ending after changes neither."""
+    gate = WorkGate(db)
+    at = await clock(conn, 1.5)
+    parent = await submit_parent(db, scope={"deadline": at.isoformat()})
+    await turn(gate, in_flight_by)
+    a = await take(gate, [A])
+    assert a is not None
+    await until(lambda: passed(conn, at), "the deadline passed")
+    await turn(gate, in_flight_by)
+    await end_in(gate, a)
+
+    b = (await children_of_ids(conn, parent.id))[1]
+    assert [(w.released, w.left_open, w.in_flight) for w in await waits_of(conn, parent.id)] == [
+        (Release.DEADLINE, frozenset({a.id, b}), frozenset({a.id}))
+    ]
+    assert (await item(conn, parent.id)).result == [[None, True], [None, False]]
+
+
+async def test_a_childs_end_past_the_deadline_leaves_the_deadline_release_to_the_parent(
+    conn: Session, db
+):
+    """`b` ends past the deadline with `a` still open: its end releases nothing, and the
+    parent's turn, due at the deadline, releases the wait by it, as things stand then."""
     gate = WorkGate(db)
     at = await clock(conn, 1.5)
     parent = await submit_parent(db, scope={"deadline": at.isoformat()})
     await turn(gate, both_by)
-    await run_child(gate, A)  # on time
-    b = await take(gate, [B])
-    assert b is not None
     await until(lambda: passed(conn, at), "the deadline passed")
-    await end_in(gate, b)
-    assert [(w.released, w.left_open) for w in await waits_of(conn, parent.id)] == [
-        (Release.DEADLINE, frozenset({b.id}))
-    ]
+    await run_child(gate, B)
+    assert [w.released for w in await waits_of(conn, parent.id)] == [None]
     await turn(gate, both_by)
-    assert (await item(conn, parent.id)).result == ["done", None]
+    a = (await children_of_ids(conn, parent.id))[0]
+    assert [(w.released, w.left_open) for w in await waits_of(conn, parent.id)] == [
+        (Release.DEADLINE, frozenset({a}))
+    ]
+    assert (await item(conn, parent.id)).result == [None, "done"]
 
 
 async def test_a_wait_over_when_first_reached_is_recorded_released(conn: Session, db):
@@ -599,8 +667,9 @@ async def test_a_wait_over_when_first_reached_is_recorded_released(conn: Session
 
 
 async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: Session, db):
-    """The adopted item ends with a resubmission open: its successor is the parent's child, in
-    its place in the wait, so the wait holds until the successor ends."""
+    """The adopted item ends, before the wait on it is released, with a resubmission open: its
+    successor is the parent's child, in its place in the wait, so the wait holds until the
+    successor ends, and the release records the successor."""
     gate = WorkGate(db)
     parent = await submit_parent(db)
     async with db.write("adopt") as unit:
@@ -629,6 +698,9 @@ async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: S
     assert await due(conn, parent.id)
     await turn(gate, adopting)
     assert (await item(conn, parent.id)).result == [successor]
+    assert [(w.children, w.released) for w in await waits_of(conn, parent.id)] == [
+        ((successor,), Release.CHILDREN)
+    ]
 
 
 async def test_a_released_waits_replay_answers_from_its_record(conn: Session, db):

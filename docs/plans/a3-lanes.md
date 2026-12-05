@@ -275,11 +275,22 @@ nightly, the taxonomy write API, the topic editor's note.
   run in the nightly lane (capacity 1) while a second nightly waits.
 - A parent waiting with no deadline is pending with `not_before` at `core.work.NEVER`; anything that lists pending
   items by when they are due (the Jobs page in A4, a health check of overdue work) reads that as waiting, not due.
+- A wait is released as a snapshot under the parent's row lock (`store.work.release_wait`), and replay reads that
+  record alone. By `children` when every child has ended, whether or not its deadline has passed, in whichever unit
+  finds that (a child's end, or a turn). By `deadline` only in the parent's own turn, due at the deadline: the
+  children not ended then are `left_open`, and those of them running then are `in_flight`, on the replayed answer as
+  `Child.in_flight`. A pass running at the cutoff can still finish; the nightly can wait on those `in_flight`
+  children in a second wait with a short deadline of its own before it writes on without them.
 - A wait's children are those it was first reached with; a child resubmitted while it runs has its successor take its
-  place in the current wait (`end`), so the wait follows the pass, not its item (D2). An item adopted after the wait
-  was first reached is in no wait: adopt before the wait.
-- The run a parent owns is opened by `Turn.run` and closed in its last turn, in the unit that ends the parent
-  (`Turn.unit`), with what else must commit with that end (the `tonight` jobs' release, under the `tonight` lock the
-  nightly's `OrchestratorWorker` declares, `locks=`).
-- A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops, or taken
-  back, ends it failed today. Its resume rule needs `once` to spare a parent.
+  place in the current wait (`end`), when it is one of that wait's children, so the wait follows the pass, not its
+  item (D2). A released wait's record is never rewritten. An item adopted after the wait was first reached is in no
+  wait: adopt before the wait.
+- The run a parent owns is opened by `Turn.run(kind, window)` on its first turn (replay finds the record) and closed
+  in its last turn, in the unit that ends the parent (`Turn.unit`), with what else must commit with that end (the
+  `tonight` jobs' release, under the `tonight` lock the nightly's `OrchestratorWorker` declares, `locks=`).
+- A CLI nightly (`command:nightly`) is tried once (`store.work.once`): a turn given back as `serve` stops
+  (`WorkGate._give_back`), or one stopped by a lost database (`WorkGate._settle`), ends it failed, and one whose lease
+  expired is ended failed by `store.work._retire_commands`. Its resume rule needs a retry policy that spares a parent,
+  kept apart from command cancellation: `once` also has the supervisor install the running command's cancel listener
+  (`WorkGate._run`, `_stop_when`), and `again` end a command whose owner asked to cancel it, so Ctrl-C on a CLI
+  nightly must keep cancelling it during a turn and between turns.
