@@ -884,7 +884,7 @@ async def children(unit: ReadUnit, parent_id: int) -> list[Child]:
             id=r["id"],
             kind=r["kind"],
             key=r["key"],
-            outcome=Outcome(r["outcome"]) if r["outcome"] else None,
+            outcome=None if r["outcome"] is None else Outcome(r["outcome"]),
             result=r["result"],
             error=r["error"],
         )
@@ -896,7 +896,7 @@ async def waits(unit: ReadUnit, parent_id: int) -> list[Waited]:
     """The parent's waits, released or not."""
     rows = await (
         await unit.execute(
-            "SELECT name, children, deadline, released, left_open FROM work_waits "
+            "SELECT name, released, left_open FROM work_waits "
             "WHERE parent_id = %s ORDER BY waited_at, name",
             (parent_id,),
         )
@@ -904,9 +904,7 @@ async def waits(unit: ReadUnit, parent_id: int) -> list[Waited]:
     return [
         Waited(
             name=r["name"],
-            children=tuple(r["children"]),
-            deadline=r["deadline"],
-            released=Release(r["released"]) if r["released"] else None,
+            released=None if r["released"] is None else Release(r["released"]),
             left_open=frozenset(r["left_open"]),
         )
         for r in rows

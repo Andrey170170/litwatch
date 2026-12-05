@@ -43,7 +43,7 @@ class Wait(Exception):  # noqa: N818 - the end of a turn, not an error
     until its children end or `until`, the wait's deadline (None: no deadline)."""
 
     def __init__(self, until: datetime | None) -> None:
-        super().__init__(f"waits until {until}" if until else "waits for its children")
+        super().__init__("waits for its children" if until is None else f"waits until {until}")
         self.until = until
 
 
@@ -75,7 +75,7 @@ class Turn:
     async def submit(self, name: str, scope: dict[str, Any], *, kind: str | None = None) -> Child:
         """The child of step `name`, of `kind` (`name` when not given), as it stands: submitted
         now, with `scope`, if it has none. Keyed by its parent and step, for good."""
-        kind = kind or name
+        kind = name if kind is None else kind
         key = f"{self.item.id}:{name}"
         if (found := self._by_key.get((kind, key))) is not None:
             return found
@@ -163,7 +163,7 @@ class OrchestratorWorker:
             try:
                 result = await self.body(turn)
             except Wait as wait:
-                settled = await queue.again(unit, item, wait.until or NEVER)
+                settled = await queue.again(unit, item, NEVER if wait.until is None else wait.until)
             else:
                 settled = await queue.end(unit, item, Outcome.DONE, result=result)
             if not settled:
