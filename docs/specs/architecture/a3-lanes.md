@@ -28,7 +28,7 @@ its papers before the next starts.
 
 - The nightly submits the six steps in that order.
 - A job chunk runs the same step Services inline, keeping its chunk machinery (plan, D3): a Process job's chunk
-  runs classify, analyse and grade on its papers; a re-run's runs grade, then text passes, on its scope under its
+  runs classify, analyse and grade on its papers; a re-run runs grade, then text passes, on its scope under its
   ceiling. The same work is the same step, with the same counts, wherever it runs.
 - Steps are defined in code. There is no format for declaring workflows: a new workflow is a new Orchestrator.
 
