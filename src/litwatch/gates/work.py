@@ -6,7 +6,8 @@ and records how each ended.
     await gate.run({"fulltext": fulltext_worker, "deliver": deliver_worker})   # until cancelled
 
 Work is submitted elsewhere, by `store.work.submit` in the submitter's own unit. `run` takes
-what is due, one item at a time per admission (a kind, a slot of text passes, or an integration
+what is due, as many items at once as each one's lane admits (`core.work.Lane`, its capacity in
+Postgres), and within a lane one at a time per admission (a kind, a text pass, or an integration
 for deliveries). The run loop takes each claim through its commit and hands it to a supervisor
 of its own, which owns it to the item's settling: it runs the Worker in a task of its own under
 the work context (`gates.context`), where the item's lease fences the task's write units
@@ -37,7 +38,8 @@ fallback poll that covers a dropped listener: a drop delays work and loses none.
 
 Everything the gate does for itself (claims, leases, settling, the listener, its reads) is
 attributed to the gate (`SYSTEM`) and runs outside any item's work context, so it is never
-fenced."""
+fenced, in units of the pool's share kept for it (`gates.database.Shares`): however many units
+its Workers hold, a lease is renewed and an item taken or settled."""
 
 from __future__ import annotations
 
