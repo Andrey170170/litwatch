@@ -306,3 +306,23 @@ nightly, the taxonomy write API, the topic editor's note.
   kept apart from command cancellation: `once` also has the supervisor install the running command's cancel listener
   (`WorkGate._run`, `_stop_when`), and `again` end a command whose owner asked to cancel it, so Ctrl-C on a CLI
   nightly must keep cancelling it during a turn and between turns.
+
+**P3**, deferred from P2's last review round (each reproduced on Postgres; P3 builds the code that reaches it):
+- A `finish` that fails is retried, not dropped: the parent stays open and its finalization is tried again with
+  backoff under the declared locks (as the scheduler retries a close that fails today), so a one-off error closing the
+  run or releasing the `tonight` jobs never leaves the run open and the jobs held. Test a `finish` failing once with a
+  `tonight` job waiting.
+- Nightly rows written before P3 (an open scheduled fire or CLI nightly with `turns = false`, on upgrade or after a
+  rollback and re-upgrade) are converted to the turn, lane and admission rules before they are served; publishing a
+  lasting key with `turns=True` returns an existing row unchanged.
+- Cancelling a CLI nightly between turns is a durable request the parent acts on: it stops or retires the step that is
+  running and lets the parent close the run and release the `tonight` jobs in the unit of its terminal end, rather
+  than the parent being ended directly with a step still leased.
+- A supervisor's cancel-listener cleanup checks which claim registered the listener: an older turn's supervisor still
+  exiting must not remove the listener a newer turn of the same item installed. Test the overlap.
+- A resubmission is a continuation only while the pass is still the night's obligation (a pass relabelled to await its
+  text); once the pass has finished, failed for the night or gone terminal, later work on it (an owner's Run now)
+  takes no place in the digest wait.
+- The background barrier counts started nightly parents and due enabled fires, not an unstarted fire left due after
+  scheduling was turned off. A nightly with no archive (no text Worker) records its digest wait released with no
+  members before it submits digests, as today's nightly skips the text wait.
