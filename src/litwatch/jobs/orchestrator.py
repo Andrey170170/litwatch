@@ -124,6 +124,9 @@ class Turn:
             if released.name != name:
                 raise RuntimeError(f"released wait {released.name!r}, not {name!r}")
             self._waits[name] = waited = released
+        if any(child_id not in self._by_id for child_id in waited.children):
+            # A child adopted while this turn ran, after its children were read.
+            self._by_id |= {c.id: c for c in await queue.children(self.unit, self.item.id)}
         return [self._as_released(child_id, waited) for child_id in waited.children]
 
     async def step(

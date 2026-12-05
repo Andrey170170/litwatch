@@ -6,7 +6,7 @@ turns; and it holds its admission across turns while its children run. On real P
 two sessions meet, a test waits on what Postgres shows, never on time alone."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, LiteralString, cast
 
@@ -754,6 +754,25 @@ async def test_a_parent_resubmitted_while_its_turn_runs_keeps_turns_in_its_succe
         )
     ).fetchone()
     assert row is not None and row["turns"]
+
+
+async def test_a_child_adopted_during_the_turn_that_first_waits_on_it_is_answered(
+    conn: Session, db
+):
+    """A child adopted while a turn runs, after its children were read, and waited on in that
+    turn past the wait's deadline, comes back left open, not as an error."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+
+    async def adopting_late(turn: Turn) -> list[int]:
+        await queue.submit(turn.unit, A, "late", parent=turn.item.id)
+        adopted = [c for c in await queue.children(turn.unit, turn.item.id) if c.kind == A]
+        past = datetime.now(UTC) - timedelta(hours=1)
+        return [c.id for c in await turn.wait("late", adopted, deadline=past)]
+
+    await turn(gate, adopting_late)
+    ended = await item(conn, parent.id)
+    assert (ended.state, ended.outcome) == (ItemState.ENDED, Outcome.DONE)
 
 
 async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: Session, db):
