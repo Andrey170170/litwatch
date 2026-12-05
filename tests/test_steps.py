@@ -252,6 +252,8 @@ async def test_a_call_with_no_answer_never_moves_down_nor_counts(conn: Session, 
     assert await calls_for(conn, A.id, "analyse") == [ANALYSE[0]] * (FAILED_RUNS + 1)
     (failure,) = await rows(conn, "SELECT * FROM step_failures WHERE paper_id = %s", A.id)
     assert (failure["failed_runs"], failure["refused"]) == (0, [])
+    assert failure["last_error"].startswith("timeout")
+    assert await in_read(conn, failures.stuck, "analysis", FAILED_RUNS) == []
 
 
 async def test_a_paper_every_model_refused_stops_at_once_until_the_owner_tries_again(
@@ -290,13 +292,13 @@ async def test_a_result_for_text_that_changed_meanwhile_records_nothing(conn: Se
     assert await rows(conn, "SELECT 1 FROM outbox WHERE type = 'paper.classified'") == []
 
 
-@pytest.mark.parametrize("step", ["classify", "analyse"])
+TIMEOUT = ProviderError("APITimeoutError", timeout=True)
+NO_KEY = ProviderError("AuthenticationError: no key")
+
+
+# The analysis's timeout: `test_a_call_with_no_answer_never_moves_down_nor_counts`.
 @pytest.mark.parametrize(
-    "error",
-    [
-        ProviderError("APITimeoutError", timeout=True),
-        ProviderError("AuthenticationError: no key"),
-    ],
+    ("step", "error"), [("classify", TIMEOUT), ("classify", NO_KEY), ("analyse", NO_KEY)]
 )
 async def test_a_model_that_did_not_answer_is_retried_without_counting(
     conn: Session, models, step, error

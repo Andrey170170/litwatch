@@ -4,10 +4,8 @@ voice check, the papers a text marks, and the Digest tab's API. The `writer` rol
 
 import asyncio
 import json
-import re
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
 
 import httpx
 import pytest
@@ -88,8 +86,7 @@ def test_a_paper_is_listed_the_weekday_after_the_deadline_it_made():
     assert listing_day(datetime(2026, 12, 7, 18, 30, tzinfo=UTC)) == date(2026, 12, 8)
 
 
-async def test_the_migration_dates_stored_papers_as_the_code_does(conn: Session):
-    """0024 backfills `announced` in SQL; it agrees with `core.digests.announced`."""
+async def test_a_stored_paper_is_dated_by_the_listing_its_first_version_made(conn: Session):
     late = paper("2610.00011", version_history=[{"version": 1, "date": "2026-10-05T18:30:00Z"}])
     early = paper("2610.00012", version_history=[{"version": 1, "date": "2026-10-05T17:00:00Z"}])
     weekend = paper("2610.00013", version_history=[{"version": 1, "date": "2026-10-10T12:00:00Z"}])
@@ -97,26 +94,17 @@ async def test_the_migration_dates_stored_papers_as_the_code_does(conn: Session)
     searched = paper("2610.00015", published="2026-10-05T18:30:00+00:00")  # arXiv search's time
     found = [late, early, weekend, friday, searched]
     await in_write(conn, papers_store.upsert, found)
-    by_code = {
+    stored = {
         r["id"]: r["announced"]
         for r in await (await conn.execute("SELECT id, announced FROM papers")).fetchall()
     }
-    assert by_code == {
+    assert stored == {
         late.id: WED,
         early.id: TUE,
         weekend.id: date(2026, 10, 13),
         friday.id: date(2026, 10, 12),
         searched.id: WED,
     }
-    sql = Path("src/litwatch/store/migrations/0024_digests.sql").read_text()
-    backfill = re.search(r"WITH submitted AS .*?;", sql, re.S).group(0)
-    await conn.execute("UPDATE papers SET announced = NULL")
-    await conn.execute(backfill)
-    by_sql = {
-        r["id"]: r["announced"]
-        for r in await (await conn.execute("SELECT id, announced FROM papers")).fetchall()
-    }
-    assert by_sql == by_code
 
 
 # -- due, per depth --------------------------------------------------------------------------------

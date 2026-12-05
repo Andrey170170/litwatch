@@ -89,11 +89,10 @@ def test_a_source_that_numbers_its_sections_its_own_way_is_not_guessed_at(custom
 RESET = "\\setcounter{section}{0}\\renewcommand{\\thesection}{S\\arabic{section}}"
 
 
-@pytest.mark.parametrize("at", [RESET, f"\\appendix{RESET}"])
-def test_a_numbering_set_after_the_bibliography_leaves_every_section_bare(at):
+def test_a_numbering_set_after_the_bibliography_leaves_every_section_bare():
     """deep's checks fixture before D3: the appendix numbered S1, S2, ... by its own counter,
     set where the appendix starts, past the bibliography; it numbers the sections before too."""
-    body = BODY.replace("\\appendix", at)
+    body = BODY.replace("\\appendix", f"\\appendix{RESET}")
     assert body.index(RESET) > body.index("\\end{thebibliography}")
     assert all(p.number is None for p in latex(body).parts)
 

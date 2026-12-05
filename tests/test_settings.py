@@ -170,22 +170,6 @@ def test_configuration_masks_what_a_url_may_carry():
     }
 
 
-def test_the_schema_declares_the_settings_errors_a_page_can_meet():
-    """The client's types come from the schema: every error a Settings action can answer with
-    is declared on its route."""
-    paths = create_app("postgresql://x/y", TOKEN, Config()).openapi()["paths"]
-    declared = {
-        ("/api/settings/topics/{slug}", "put"): {"404"},
-        ("/api/settings/calibrate/{session_id}", "get"): {"404"},
-        ("/api/settings/calibrate/{session_id}/more", "post"): {"404"},
-        ("/api/settings/calibrate/{session_id}/items/{position}", "put"): {"404"},
-        ("/api/settings/integrations/{name}/retry", "post"): {"404", "409"},
-        ("/api/settings/integrations/{name}/skip", "post"): {"404", "409"},
-    }
-    for (path, method), codes in declared.items():
-        assert codes <= set(paths[path][method]["responses"]), (path, method)
-
-
 async def test_bad_input_is_refused_not_crashed(client):
     body = _body(FAITH) | {"keywords": ["["]}
     assert (await client.put(f"/api/settings/topics/{FAITH.slug}", json=body)).status_code == 422

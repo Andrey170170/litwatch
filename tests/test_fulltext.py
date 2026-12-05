@@ -627,22 +627,9 @@ async def test_the_reconcile_leaves_out_a_paper_its_area_grades_below_must_read(
     assert await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK) == []
 
 
-async def test_a_paper_that_came_to_qualify_by_no_trigger_gets_its_pass_on_the_nightly_run(
-    db: Session, gate, monkeypatch
-):
-    await analysed(db, "solid")  # nothing left for the night's other steps
-    found = Verdict(
-        paper_id=P.id, topic=FAITH.slug, topic_version="v", fit=Fit.CENTRAL, reason="r", opinions={}
-    )
-    await in_write(db, verdicts.add, found)  # and no settle
-    assert await passes(db) == []
-    monkeypatch.setattr(fulltext, "archive_for", lambda config: None)  # queued, not worked
-    await nightly.run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
-    (row,) = await passes(db)
-    assert (row["kind"], row["reason"], row["state"]) == ("brief", "focus", "awaiting_text")
-
-
 async def test_the_nightly_reconcile_is_not_cut_short_by_the_limit(db: Session, gate, monkeypatch):
+    """A paper that came to qualify by no trigger gets its pass on the nightly run, behind a
+    stopped pass and past the run's limit."""
     await analysed(db, "solid")
     await graded(db, "central")
     stuck = "UPDATE fulltext_passes SET state = 'failed', failed_runs = %s WHERE kind <> 'deep'"
@@ -665,14 +652,14 @@ async def test_the_nightly_reconcile_is_not_cut_short_by_the_limit(db: Session, 
         opinions={},
     )
     await in_write(db, verdicts.add, found)  # and no settle
-    monkeypatch.setattr(fulltext, "archive_for", lambda config: None)
+    monkeypatch.setattr(fulltext, "archive_for", lambda config: None)  # queued, not worked
     await nightly.run(gate, CONFIG, fetch=False, limit=1, models=Writer().gate(CONFIG))
     (row,) = await (
         await db.execute(
             "SELECT * FROM fulltext_passes WHERE paper_id = %s AND kind <> 'deep'", (other.id,)
         )
     ).fetchall()
-    assert (row["kind"], row["state"]) == ("brief", "awaiting_text")
+    assert (row["kind"], row["reason"], row["state"]) == ("brief", "focus", "awaiting_text")
 
 
 # -- the lease and the limit -----------------------------------------------------------------------

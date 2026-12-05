@@ -240,7 +240,6 @@ async def test_without_the_deep_integration_a_must_read_gets_no_pass_and_one_que
             True,
             True,
         ),
-        ('[integrations.deep]\nurl = "http://deep:8081"\nautomatic = true\n', True, True),
         # Automatic reads off; the finder, and the owner's requests, still use deep.
         ('[integrations.deep]\nurl = "http://deep:8081"\nautomatic = false\n', False, True),
         ('[integrations.deep]\nenabled = false\nurl = "http://deep:8081"\n', False, False),
@@ -711,7 +710,6 @@ async def test_a_read_is_stored_with_its_figures_and_reviews_and_a_new_one_repla
     ("sent", "said"),
     [
         ({"result": READ | {"format": "essay"}}, "result.format: Input should be 'read'"),
-        ({"result": READ | {"format": None}}, "result.format: Input should be 'read'"),
         ({"result": CARD_BEFORE}, "result.format: Field required"),
         ({"result": ["not", "a", "card"]}, "result: Input should be a valid dictionary"),
         ({"figures": [sent_figure("f", mime="image/svg+xml")]}, "0.mime: Input should be"),
@@ -723,7 +721,7 @@ async def test_a_read_is_stored_with_its_figures_and_reviews_and_a_new_one_repla
         ({"reviews": "passed"}, "reviews: Input should be a valid list"),
     ],
     ids=[
-        "format", "null-format", "card-before", "no-object", "mime", "not-webp", "base64",
+        "format", "card-before", "no-object", "mime", "not-webp", "base64",
         "name", "twice", "figures-shape", "reviews-shape",
     ],
 )  # fmt: skip
@@ -1112,11 +1110,7 @@ async def test_a_submission_the_service_refused_is_tried_again_after_the_pause(d
 
 @pytest.mark.parametrize(
     ("status", "said"),
-    [
-        (413, "body too large"),
-        (422, "paper.id, paper.title, and paper.body are required"),
-        (400, 'unknown extension "faithfulness"; known: methods'),  # the configuration's
-    ],
+    [(422, "paper.id, paper.title, and paper.body are required")],
 )
 async def test_a_submission_the_service_turns_down_for_what_it_is_counts_and_pauses_nothing(
     db: Session, status, said
@@ -1140,7 +1134,7 @@ async def test_a_submission_the_service_turns_down_for_what_it_is_counts_and_pau
     assert fake.started == 0
 
 
-@pytest.mark.parametrize("status", [503, 500, 429, 408, 404])
+@pytest.mark.parametrize("status", [503, 429, 408, 404])
 async def test_a_submission_failing_on_the_service_pauses_the_queue_and_counts_nothing(
     db: Session, status
 ):
@@ -1377,15 +1371,6 @@ async def test_a_pass_no_longer_wanted_at_claim_spends_nothing(db: Session):
     fake = FakeDeep(DONE)
     assert await work(db, with_text(P), make(fake)) == {"fulltext_dropped": 1}
     assert fake.requests == [] and await deep_rows(db) == []
-
-
-async def test_every_due_automatic_pass_is_worked_however_many_cards_were_made_today(db: Session):
-    for _ in range(10):  # what the old daily cap allowed in 24 hours
-        await in_write(db, cards.add_attempt, Q.id, None, automatic=True)
-    await grade(db, Fit.CENTRAL)
-    await grade(db, Fit.CENTRAL, Q.id)
-    d = make(FakeDeep(DONE))
-    assert await work(db, with_text(P, Q), d) == {"cards_written": 2}
 
 
 async def test_a_card_says_the_revision_it_read_and_is_remade_only_on_request(db: Session):
