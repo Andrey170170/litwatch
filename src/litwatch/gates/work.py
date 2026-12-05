@@ -6,7 +6,8 @@ and records how each ended.
     await gate.run({"fulltext": fulltext_worker, "deliver": deliver_worker})   # until cancelled
 
 Work is submitted elsewhere, by `store.work.submit` in the submitter's own unit. `run` takes
-what is due, one item at a time per admission (a kind, a slot of text passes, or an integration
+what is due, as many items at once as each one's lane admits (`core.work.Lane`, its capacity in
+Postgres), and within a lane one at a time per admission (a kind, a text pass, or an integration
 for deliveries). The run loop takes each claim through its commit and hands it to a supervisor
 of its own, which owns it to the item's settling: it runs the Worker in a task of its own under
 the work context (`gates.context`), where the item's lease fences the task's write units
@@ -37,7 +38,8 @@ fallback poll that covers a dropped listener: a drop delays work and loses none.
 
 Everything the gate does for itself (claims, leases, settling, the listener, its reads) is
 attributed to the gate (`SYSTEM`) and runs outside any item's work context, so it is never
-fenced."""
+fenced, in units of the pool's share kept for it (`gates.database.Shares`): however many units
+its Workers hold, a lease is renewed and an item taken or settled."""
 
 from __future__ import annotations
 
@@ -222,7 +224,7 @@ class WorkGate:
         self._wake = asyncio.Event()
         self._waiting = False
         # Renewals cut off at their lease's end, kept until they have unwound.
-        self._unwinding: set[asyncio.Task[bool]] = set()
+        self._unwinding: set[asyncio.Task[bool | None]] = set()
         self._keys: Mapping[str, Collection[str]] | None = None  # as `run` was given them
         # The items running here, each with what is set when its owner asks to cancel it.
         self._running: dict[int, asyncio.Event] = {}
@@ -241,7 +243,7 @@ class WorkGate:
     async def _write(self, name: str) -> AsyncGenerator[WriteUnit]:
         """A unit of the gate's own bookkeeping."""
         with attributed(SYSTEM):
-            async with self.db.write(f"work: {name}") as unit:
+            async with self.db.write(f"work: {name}", work_gate=True) as unit:
                 yield unit
 
     async def _take(self, kinds: list[str]) -> tuple[WorkItem, float] | None:
@@ -262,11 +264,15 @@ class WorkGate:
         """Wait for the renewals cut off at their lease's end (`_heartbeat`) to unwind."""
         await asyncio.gather(*self._unwinding, return_exceptions=True)
 
-    async def renew(self, item: WorkItem) -> bool:
-        """Renew the lease on `item`; False when it is lost."""
+    async def renew(self, item: WorkItem) -> bool | None:
+        """Renew the lease on `item`; False when it is lost, None when a unit holds its row for a
+        change, to be tried again shortly."""
         assert item.lease_token is not None  # a taken item has its lease
-        async with self._write("renew") as unit:
-            return await queue.renew(unit, item.id, item.lease_token, self.lease)
+        try:
+            async with self._write("renew") as unit:
+                return await queue.renew(unit, item.id, item.lease_token, self.lease)
+        except psycopg.errors.LockNotAvailable:
+            return None
 
     async def take_back(self, kinds: list[str]) -> list[WorkItem]:
         """Take back the items of `kinds` whose lease expired."""
@@ -308,10 +314,15 @@ class WorkGate:
                             await self._cancels()
                             await self.take_back(kinds)
                             for each in upkeep:
-                                await each()
+                                try:
+                                    await each()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:  # its own failure holds back no claim
+                                    log.exception("work: upkeep failed")
                             while await self._claim(kinds, workers, supervisors):
                                 pass
-                            async with self.db.read("work: next wait") as unit:
+                            async with self.db.read("work: next wait", work_gate=True) as unit:
                                 wait = await queue.wait_seconds(unit, kinds, self._keys)
                         except asyncio.CancelledError:
                             raise
@@ -365,7 +376,7 @@ class WorkGate:
         """Tell the items running here whose owner asked to cancel them (`store.work.cancel`)."""
         if not self._running:
             return
-        async with self.db.read("work: cancels asked") as unit:
+        async with self.db.read("work: cancels asked", work_gate=True) as unit:
             asked = await queue.asked_to_cancel(unit, list(self._running))
         for item_id in asked:
             if (cancelling := self._running.get(item_id)) is not None:
@@ -520,14 +531,17 @@ class WorkGate:
     ) -> None:
         """Renew the item's lease every third of it. Each renewal, from asking the pool for a
         connection to its commit, must confirm the lease before the lease last confirmed lapses
-        (counted from `since`, a time no later than the lease's start). When a renewal fails,
+        (counted from `since`, a time no later than the lease's start); one that finds the row
+        held for a change is tried again shortly, within that lease. When a renewal fails,
         finds the lease lost, or the lease lapses first, set `lost` and cancel the handler at
         once."""
         clock = asyncio.get_running_loop().time
         lease = self.lease.total_seconds()
+        busy = False
         while True:
             lapses = since + lease
-            await asyncio.sleep(max(0.0, since + lease / 3 - clock()))
+            due = clock() + RETRY_SECONDS if busy else since + lease / 3
+            await asyncio.sleep(max(0.0, min(due, lapses) - clock()))
             asked = clock()
             renewal = asyncio.create_task(self.renew(item))
             try:
@@ -544,9 +558,12 @@ class WorkGate:
             if (error := renewal.exception()) is not None:
                 log.warning("work: renewing item %s's lease failed: %s", item.id, error)
                 break
-            if not renewal.result():
+            renewed = renewal.result()
+            if renewed is False:
                 break
-            since = asked
+            busy = renewed is None  # a unit holds the row for a change: again shortly
+            if not busy:
+                since = asked
         lost.set()
         _stop(handler, "its lease was lost")
 

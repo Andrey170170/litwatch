@@ -6,9 +6,11 @@ durable state, under a timeout, never on time alone."""
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import functools
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import LiteralString, cast
 from uuid import uuid4
 
 import psycopg
@@ -16,7 +18,14 @@ import pytest
 from psycopg.abc import Params
 
 from litwatch.core.work import ItemState, Outcome, WorkItem
-from litwatch.gates.context import Attribution, Work, attribution, current_work, working
+from litwatch.gates.context import (
+    Attribution,
+    Work,
+    attributed,
+    attribution,
+    current_work,
+    working,
+)
 from litwatch.gates.database import (
     Cursor,
     DatabaseGate,
@@ -32,6 +41,8 @@ from tests.working import WAIT, serving, until
 
 SHORT = timedelta(seconds=1.5)  # a lease that lapses within a test
 LONG = timedelta(minutes=5)  # one that does not
+# The statement of a claim that waits for another claim in its lane (`queue.take`).
+LANE_LOCK = "SELECT 1 FROM lanes"
 
 
 async def submit(db: DatabaseGate, kind: str, key: str, **kwargs) -> WorkItem:
@@ -401,7 +412,7 @@ async def test_two_processes_claiming_for_one_admission_get_one(conn: Session, d
         mine = await queue.take(staged(other), ["deliver"], LONG)
         assert mine is not None and mine.key == "webhook:1"
         peer = asyncio.create_task(take(gate, ["deliver"]))
-        await until(lambda: waiting_on_a_lock(conn, "\n            WITH next"), "the peer waits")
+        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the peer waits")
     async with asyncio.timeout(WAIT):
         assert await peer is None
     running = await (
@@ -421,13 +432,213 @@ async def test_a_claim_kept_waiting_by_a_peer_starts_its_lease_when_it_wins(
         # A peer's claim, held open, then rolled back: the waiting claim wins after it.
         assert await queue.take(staged(other), ["deliver"], LONG) is not None
         peer = asyncio.create_task(take(gate, ["deliver"]))
-        await until(lambda: waiting_on_a_lock(conn, "\n            WITH next"), "the claim waits")
+        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits")
         await until(lambda: passed(conn, before + SHORT), "a lease from before the wait lapsed")
         raise psycopg.Rollback()
     async with asyncio.timeout(WAIT):
         taken = await peer
     assert taken is not None and taken.key == "webhook:2"
     assert not await passed(conn, taken.lease_until)  # live as it starts
+
+
+# -- lanes (docs/plans/a3-lanes.md, V1) ------------------------------------------------------------
+
+
+async def running_in(conn: Session, lane: str) -> list[str]:
+    rows = await (
+        await conn.execute(
+            "SELECT kind || ' ' || key AS item FROM work_items "
+            "WHERE lane = %s AND state = 'running' ORDER BY id",
+            (lane,),
+        )
+    ).fetchall()
+    return [r["item"] for r in rows]
+
+
+async def test_a_lane_admits_up_to_its_capacity_and_its_admissions_hold_inside_it(
+    conn: Session, db
+):
+    """The passes lane runs four items at once, whichever their admissions: two items of one
+    admission still run one at a time, and a full lane holds back no other lane."""
+    gate = WorkGate(db)
+    await submit(db, "fulltext", "1", admission="fulltext:shared")
+    await submit(db, "fulltext", "2", admission="fulltext:shared")
+    for n in range(3, 7):
+        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+    await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
+    kinds = ["fulltext", "deliver"]
+    taken = [await take(gate, kinds) for _ in range(5)]
+    assert [f"{t.kind} {t.key}" if t else None for t in taken] == [
+        "fulltext 1",
+        "fulltext 3",  # `fulltext 2` waits for `fulltext 1`'s admission
+        "fulltext 4",
+        "fulltext 5",
+        "deliver webhook:1",  # another lane's, though passes is full
+    ]
+    assert await take(gate, kinds) is None
+    assert await running_in(conn, "passes") == [
+        "fulltext 1",
+        "fulltext 3",
+        "fulltext 4",
+        "fulltext 5",
+    ]
+
+    ended = taken[0]
+    assert ended is not None
+    async with db.write("end") as unit:
+        assert await queue.end(unit, ended, Outcome.DONE)
+    again = await take(gate, kinds)  # the lane has room, and `fulltext 2`'s admission is free
+    assert again is not None and (again.kind, again.key) == ("fulltext", "2")
+    assert await take(gate, kinds) is None
+
+
+async def test_two_processes_claiming_in_one_lane_never_exceed_its_capacity(
+    conn: Session, db, other
+):
+    """Three passes run; another process claims the fourth and this one claims at once: this
+    claim waits for the lane, then finds it full and takes nothing."""
+    gate = WorkGate(db)
+    for n in range(1, 6):
+        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+    for _ in range(3):
+        assert await take(gate, ["fulltext"]) is not None
+    async with other.transaction():
+        # Another process's claim, made and not yet committed.
+        peers = await queue.take(staged(other), ["fulltext"], LONG)
+        assert peers is not None and peers.key == "4"
+        mine = asyncio.create_task(take(gate, ["fulltext"]))
+        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits for the lane")
+    async with asyncio.timeout(WAIT):
+        assert await mine is None
+    assert await running_in(conn, "passes") == [f"fulltext {n}" for n in range(1, 5)]
+
+
+async def test_a_gate_waits_for_a_full_lanes_items_as_for_a_taken_admission(conn: Session, db):
+    """Due items a full lane holds back are not due to the gate (`wait_seconds`): it sleeps
+    until a lease could lapse, rather than looking again every second while the lane is full."""
+    gate = WorkGate(db, lease=LONG)
+    for n in range(1, 6):
+        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+    for _ in range(4):
+        assert await take(gate, ["fulltext"]) is not None
+    async with db.read("next wait") as unit:
+        seconds = await queue.wait_seconds(unit, ["fulltext"])
+    assert seconds is not None and seconds > LONG.total_seconds() - 60
+
+
+async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
+    """`take` runs for every claim, and the gate claims again whenever an item ends, however
+    wide a step fans out: each of its statements must read by an index, not walk the table of
+    every item ever run (P26). Planned with sequential scans off, so the plan says which index
+    its predicates allow, on a table as production's stands: mostly ended items, some pending
+    and running in several lanes."""
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
+        "SELECT 'fulltext', n::text, 'fulltext:' || n, 'passes', 'ended', 'done', now() "
+        "FROM generate_series(1, 3000) n"
+    )
+    for n in range(3001, 3011):
+        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+    await submit(db, "job", "1")
+    gate = WorkGate(db)
+    assert await take(gate, ["job"]) is not None
+    await conn.execute("ANALYZE work_items")
+
+    asked: list[tuple[LiteralString, Params | None]] = []
+    execute = WriteUnit.execute
+
+    async def recording(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
+        if isinstance(query, str) and query.startswith("SELECT") and "work_items" in query:
+            asked.append((cast(LiteralString, query), params))
+        return await execute(self, query, params, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(WriteUnit, "execute", recording)
+        async with db.write("take") as unit:
+            assert await queue.take(unit, ["fulltext"], LONG) is not None
+    assert len(asked) == 2  # the item, then its lane's running items
+    async with db.write("plan") as unit:
+        await unit.execute("SET LOCAL enable_seqscan = off")
+        plans = []
+        for query, params in asked:
+            rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+            plans.append("\n".join(r["QUERY PLAN"] for r in rows))
+    item, room = plans
+    for index in (
+        "work_items_pending",  # the due items
+        "work_items_admitted",  # whether their admission runs
+        "work_items_lane_running",  # how many of a lane's items run
+    ):
+        assert index in item, item
+    assert "work_items_lane_running" in room, room
+    for plan in plans:
+        assert "Seq Scan on work_items" not in plan, plan
+
+
+# -- the pool's shares (docs/plans/a3-lanes.md, V1) ------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def holding(opens: Sequence[Callable[[], contextlib.AbstractAsyncContextManager]]):
+    """Each of `opens` opened in a task of its own, all held open for the block; the first that
+    fails to open is raised."""
+    leave = asyncio.Event()
+    entered = [asyncio.Event() for _ in opens]
+
+    async def hold(opening, entered: asyncio.Event) -> None:
+        async with opening():
+            entered.set()
+            await leave.wait()
+
+    tasks = [asyncio.create_task(hold(o, e)) for o, e in zip(opens, entered, strict=True)]
+    try:
+        for task, e in zip(tasks, entered, strict=True):
+            waiting = asyncio.create_task(e.wait())
+            await asyncio.wait({waiting, task}, timeout=WAIT, return_when=asyncio.FIRST_COMPLETED)
+            waiting.cancel()
+            if task.done():
+                task.result()
+            assert e.is_set(), "a unit did not open"
+        yield
+    finally:
+        leave.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_with_the_workers_share_in_use_the_gates_own_units_and_requests_still_open(
+    conn: Session,
+):
+    """Eight units of work items' tasks hold the Workers' whole share: a ninth waits toward the
+    timeout, while the Work gate renews a lease and takes an item at once, and four requests'
+    units are open beside them (docs/plans/a3-lanes.md: 2, 8 and 4 of a pool of 14)."""
+    async with DatabaseGate(conn.test_dsn, conn.test_schema, timeout=0.5) as small:
+        gate = WorkGate(small)
+        await submit(small, "fulltext", "1")
+        await submit(small, "deliver", "webhook:1", admission="deliver:webhook")
+        running = await take(gate, ["fulltext"])
+        assert running is not None
+
+        @contextlib.asynccontextmanager
+        async def a_workers(n: int) -> AsyncGenerator[None]:
+            with working(Work(running)), attributed(Attribution.work(running.id)):
+                async with small.read(f"worker {n}"):
+                    yield
+
+        @contextlib.asynccontextmanager
+        async def a_requests(n: int) -> AsyncGenerator[None]:
+            with attributed(Attribution.request(f"GET /{n}")):
+                async with small.read(f"request {n}"):
+                    yield
+
+        workers = [functools.partial(a_workers, n) for n in range(8)]
+        requests = [functools.partial(a_requests, n) for n in range(4)]
+        async with holding(workers), holding(requests):
+            with pytest.raises(PoolTimeoutError, match="unit 'worker 8' waited 0.5s"):
+                async with holding([functools.partial(a_workers, 8)]):
+                    pass
+            async with asyncio.timeout(WAIT):
+                renewed, taken = await asyncio.gather(gate.renew(running), take(gate, ["deliver"]))
+            assert renewed and taken is not None and taken.key == "webhook:1"
 
 
 # -- leases ----------------------------------------------------------------------------------------
@@ -549,7 +760,10 @@ async def test_a_unit_holding_an_item_keeps_it_from_a_takeover(conn: Session, db
     assert await probed(conn) == [1]  # the unit's write, under its lease, committed
 
 
-async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Session, db):
+async def test_a_heartbeat_renews_the_lease_through_a_unit_fenced_on_the_item(conn: Session, db):
+    """A unit fenced on the item (its Worker's, which may wait on a lock of its own) holds the
+    row `FOR KEY SHARE`; the beat renews the lease beside it, waiting for it no more than for
+    its connection."""
     attempts: list[int] = []
     started = asyncio.Event()
 
@@ -559,8 +773,8 @@ async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Ses
         await asyncio.Event().wait()
 
     submitted = await submit(db, "fulltext", "1")
-    # A lease long enough to let the unit go well within it, renewed every two seconds.
-    async with serving(WorkGate(db, lease=timedelta(seconds=6), poll=60), {"fulltext": worker}):
+    # A short lease, renewed every second: the unit outlasts it.
+    async with serving(WorkGate(db, lease=timedelta(seconds=3), poll=60), {"fulltext": worker}):
         async with asyncio.timeout(WAIT):
             await started.wait()
         held = await item(conn, submitted.id)
@@ -576,12 +790,6 @@ async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Ses
         unit = asyncio.create_task(writing())
         async with asyncio.timeout(WAIT):
             await inside.wait()
-        await until(lambda: waiting_on_a_lock(conn, "SELECT 1 FROM work_items"), "the beat waits")
-        finish.set()
-        async with asyncio.timeout(WAIT):
-            await unit
-        assert not await passed(conn, held.lease_until)  # let go within the lease
-
         leases = [held.lease_until]
 
         async def extended_twice() -> bool:
@@ -592,7 +800,12 @@ async def test_a_heartbeat_blocked_by_a_unit_goes_through_once_it_ends(conn: Ses
                 leases.append(now.lease_until)
             return len(leases) == 3
 
-        await until(extended_twice, "the lease renewed twice")
+        try:
+            await until(extended_twice, "the lease renewed twice while the unit is open")
+        finally:
+            finish.set()  # its transaction ends whatever the outcome
+            async with asyncio.timeout(WAIT):
+                await unit
         assert leases == sorted(leases) and attempts == [1]  # one lease, one run, extended
 
 
@@ -690,6 +903,40 @@ async def test_a_worker_stopped_for_its_lease_finishes_its_cleanup_as_the_gate_s
         async with asyncio.timeout(WAIT):
             await cleaning.wait()
     assert cleaned.is_set()
+
+
+async def test_a_renewal_waits_for_no_unit_holding_its_item(conn: Session, db, other):
+    """A unit fenced on the item (`FOR KEY SHARE`) is renewed beside; one holding its row for a
+    change makes the renewal say so at once, its Work gate connection given back, not wait for
+    it; once the row is free, the renewal confirms the lease."""
+    gate = WorkGate(db)
+    await submit(db, "fulltext", "1")
+    item = await take(gate, ["fulltext"])
+    assert item is not None
+    for lock, renewed in (("FOR KEY SHARE", True), ("FOR UPDATE", None)):
+        async with other.transaction():
+            await other.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item.id,))
+            async with asyncio.timeout(5):
+                assert await gate.renew(item) is renewed
+    assert await gate.renew(item) is True
+
+
+async def test_an_upkeep_that_fails_holds_back_no_claim(conn: Session, db):
+    started = asyncio.Event()
+
+    async def failing() -> None:
+        raise psycopg.OperationalError("the connection is lost")
+
+    await submit(db, "fulltext", "1")
+    gate = WorkGate(db, poll=60)
+    task = asyncio.create_task(gate.run({"fulltext": finished(started)}, upkeep=[failing]))
+    try:
+        async with asyncio.timeout(WAIT):
+            await started.wait()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def test_a_stopping_gate_returns_once_a_renewal_in_flight_has_ended(

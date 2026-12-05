@@ -10,13 +10,13 @@ not settled again, so a batch read twice is accounted for once.
 
 Every unit is the Model gate's bookkeeping (`gates.context.bookkeeping`), not fenced: a call's
 charge stands whatever becomes of its item's lease; and bounded (`DatabaseGate.read`): a
-batching step has every call in flight at once, and their units queue for half the pool rather
-than take it all. A run's cost and calls by role are derived from its rows under its `retally`
-lock (`tally`), by its close and by each batch settlement that reaches it alike, so whichever
-writes last has seen every row. A batch settlement commits its calls' outcomes, what the
-provider said with them and the totals of the runs it reached in one unit, which takes those
-runs' `retally` locks (in the gate's order) as it opens, before it touches a row
-(`_settling`)."""
+batching step has every call in flight at once, and their units queue for half the Workers'
+share of the pool rather than take it all. A run's cost and calls by role are derived from its
+rows under its `retally` lock (`tally`), by its close and by each batch settlement that reaches
+it alike, so whichever writes last has seen every row. A batch settlement commits its calls'
+outcomes, what the provider said with them and the totals of the runs it reached in one unit,
+which takes those runs' `retally` locks (in the gate's order) as it opens, before it touches a
+row (`_settling`)."""
 
 from __future__ import annotations
 
@@ -121,7 +121,8 @@ class CallJournal:
     settles the calls of every run's batches. Each read and write is a short unit of its own on
     `db`: calls finish while the job works, and no model call runs inside a unit. Its units are
     bounded (`DatabaseGate.read`): every journal of the process shares the gate's one bound, so
-    however many calls are in flight, their bookkeeping holds at most half the pool. Without
+    however many calls are in flight, their bookkeeping holds at most half the Workers' share
+    of the pool. Without
     `observes` (an evaluation run, which writes its own tables only) it keeps no provider
     observations, and its calls neither batch nor wait on a batch. A run that observes reuses no
     evaluation run's answer, nor counts its refusals (`lookup`, `cached`, `refused`); without
