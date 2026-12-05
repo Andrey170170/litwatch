@@ -184,8 +184,8 @@ _Avoid_: task, background job
 
 **Step**:
 One stage of the pipeline (intake, classify, analyse, grade, text passes, digests) run over a scope of papers, every
-paper due for it or a list of ids, as one work item with its own record. The nightly is its steps in order; a job
-runs the steps its work needs. From the rework's A3 ([specs/architecture/a3-lanes.md](docs/specs/architecture/a3-lanes.md)).
+paper due for it or a list of ids, with its own counts. The nightly runs its steps in order, each a work item with
+its own record; a job's chunk runs the steps its work needs inline. From the rework's A3 ([specs/architecture/a3-lanes.md](docs/specs/architecture/a3-lanes.md)).
 
 **Lane**:
 A share of the Work gate's capacity that some kinds of work run in (nightly, owner, background, passes, deliveries),
