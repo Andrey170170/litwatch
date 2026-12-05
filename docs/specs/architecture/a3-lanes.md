@@ -70,15 +70,16 @@ today's per-kind limits hold:
 |---|---|---|
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
 | **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly; its calls are normal calls, not in the night's batches |
-| **background** | re-runs, replays | gives way to the nightly (pipeline.md, section 10): from the moment a nightly is due until its text-passes step's wait is released, no new chunk starts, between the nightly's turns too |
+| **background** | re-runs, replays | gives way to the nightly (pipeline.md, section 10): from the moment a nightly is due until it reaches its digests step (the digest wait released, or a step before it ended failed) or ends, no new chunk starts, between the nightly's turns too |
 | **passes** | full-text and Deep passes | four text passes at once, the nightly's first; background Deep work no longer takes the share a due nightly needs |
 | **deliveries** | integration deliveries | one per integration |
 
 - Concurrent writes stay safe through the per-paper locks; spend is governed as today (the monthly budgets alert, a
   re-run's ceiling stops it), whichever lanes run at once.
-- **Work that overlaps records once.** A Process job's steps and the nightly's can pick the same paper. A result or
-  failure is recorded only if the paper is still due for that step when its write unit runs; the other is dropped.
-  Its model call may have been paid for twice, which is accepted.
+- **Work that overlaps records once.** A Process job's steps and the nightly's can pick the same paper. A result is
+  recorded only if the paper is still due for that step when its write unit runs; otherwise it is dropped, its model
+  call perhaps paid for twice, which is accepted. A failure leaves the paper due, as today, so a later attempt may
+  still record a result.
 - **The pool has lanes too.** Lease heartbeats and the Work gate's bookkeeping, and API requests, each keep a share
   of connections, so a wide step cannot make a heartbeat or a page wait toward the pool's timeout.
 - **Admission is decided in Postgres** (Q12): capacity, priority and barriers under row locks, never in one
@@ -91,8 +92,8 @@ today's per-kind limits hold:
 
 - The edit's unit saves the tree under the exclusive taxonomy lock and submits the papers it reaches as settling
   work in chunks, in the owner lane. The exclusive lock ends with the Save's unit; each chunk takes the shared taxonomy
-  lock and its papers' locks, in the gate's usual order. A Field-sized edit returns in under a
-  second.
+  lock and its papers' locks, in the gate's usual order. A Field-sized edit returns in under a second. A chunk that
+  fails is tried again as any work item is, and its papers count as still re-sorting until they settle.
 - While its chunks run, lists show the papers' old standing, and the class's Taxonomy row and its topic page show a
   "re-sorting" chip, in the current status styling, gone when the last chunk ends.
 - A second edit submits the papers it reaches too. Nothing pending is dropped: a paper already waiting to settle is
