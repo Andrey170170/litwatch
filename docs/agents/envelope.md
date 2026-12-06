@@ -21,6 +21,6 @@ with the owner while shaping A3 (2026-12-04), from A2's D4 ([`../plans/a2-work-g
 - **Beyond, for now:**
   - **More than one writer:** a second `serve`, CLI commands racing each other or the nightly's start, and a commit
     whose acknowledgement is lost. Not before A7; closing it starts from the backlog's "Work with more than one
-    writer". New work must not add to that list: admission, priorities and barriers are decided in Postgres, never
+    writer". New work must not add to that list: admission, priorities, holds and needs are decided in Postgres, never
     in one process's memory.
   - **Public exposure** and more than one user.

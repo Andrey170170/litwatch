@@ -366,9 +366,11 @@ app offers scoped re-runs, each with paper count and estimated cost: the owner's
 edit help), the topic's existing members, papers matching the topic's keywords, a date range. Nothing retroactive runs
 by itself (first v1, decision 7).
 
-A re-run is background work. Its full-text and Deep passes queue after the automatic ones, and a re-run still running
-when a nightly starts gives way to it: it makes no model calls until the nightly's papers are graded and their passes
-done, so the night's papers come first however large the re-run.
+A re-run is background work. Its full-text and Deep passes queue after the automatic ones, and during a nightly it
+runs behind the night, within background work's own capacity and at the lowest priority: the night's work is taken
+first, the re-run leaves alone the papers the night still has to grade, and it uses the hours the night spends
+waiting on its batches (amended 2026-12-05, A3). Its model calls are normal calls that share the provider's limit
+with the night's, first come first served.
 
 Moving a class in the tree, splitting or merging classes, or following a different class changes at once how existing
 memberships resolve (below), but runs no classification or grading: papers are graded under the new shape only when
