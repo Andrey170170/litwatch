@@ -52,7 +52,8 @@ pattern, built on the Work gate's own rows.
   records how the wait was released, by its children ending or by the deadline, and replay goes on from that record:
   past the deadline the parent moves on, and what is still open runs on without it, holding up no later wait.
 - **A parent holds what it holds from its first turn to its end,** between turns too, so a second nightly waits for
-  the first; a parent between turns takes no room in its lane, and its children hold nothing it holds. Its needs
+  the first; a parent between turns takes no room in its lane, and its children hold nothing it holds in a
+  conflicting mode (exclusive on either side). Its needs
   are checked before its first turn only, and a resubmission changes none of its holds: it asks for a fresh item
   once the parent ends.
 - **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline. Its text-passes step

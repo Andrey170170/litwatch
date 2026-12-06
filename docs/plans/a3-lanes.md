@@ -514,4 +514,6 @@ section 6's leases).
   - a pending parent made more urgent before its first claim takes its new holds unchecked against children
     already attached to it; validate them as a new child's are checked against its parent;
   - a parent's successor is due once the parent ends: a resubmission's later `not_before` is not kept, since the
-    parent's `not_before` is its next turn's; store it apart from turn timing.
+    parent's `not_before` is its next turn's; store it apart from turn timing;
+  - the child-vs-parent check compares the child's declared holds only: a child with none holds its `kind:key`
+    admission at claim, unchecked against the parent; compare its effective holds, as admission reads them.

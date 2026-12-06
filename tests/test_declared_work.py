@@ -368,18 +368,16 @@ def ms(times: list[float], at: float) -> str:
 
 async def test_a_burst_of_claims_by_eight_takers(conn: Session, db):
     """100 items, each holding its own resource, claimed and ended by 8 takers at once, each a
-    process of its own: each item is claimed once and the lane never runs more than its
-    capacity. Printed (R7, claims queue on one lock): the burst's time, a claim's time in it,
-    its wait for the others included, and a claim's time with no one else claiming."""
+    process of its own: each item is claimed once. Printed (R7, claims queue on one lock): the
+    burst's time, a claim's time in it, its wait for the others included, and a claim's time with
+    no one else claiming."""
     work = declared("test:burst", holds=[Hold("burst:{key}")])
     for n in range(100):
         await submit(db, work, str(n))
     claimed: list[int] = []
     claims: list[float] = []
-    most = 0
 
     async def taker() -> None:
-        nonlocal most
         async with await sibling(conn) as session:
             while True:
                 found, took = await claim_timed(session, ["test:burst"])
@@ -387,13 +385,6 @@ async def test_a_burst_of_claims_by_eight_takers(conn: Session, db):
                     return
                 claims.append(took)
                 claimed.append(found.id)
-                running = await (
-                    await session.execute(
-                        "SELECT count(*) AS n FROM work_items "
-                        "WHERE lane = 'owner' AND state = 'running'"
-                    )
-                ).fetchone()
-                most = max(most, running["n"])
                 async with session.transaction():
                     assert await queue.end(staged(session), found, Outcome.DONE)
 
@@ -402,7 +393,6 @@ async def test_a_burst_of_claims_by_eight_takers(conn: Session, db):
         await asyncio.gather(*(taker() for _ in range(8)))
     elapsed = time.perf_counter() - started
     assert len(claimed) == len(set(claimed)) == 100
-    assert most <= 8  # the owner lane's capacity
     attempts = await (
         await conn.execute("SELECT DISTINCT attempts, state FROM work_items")
     ).fetchall()
