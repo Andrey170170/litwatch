@@ -17,7 +17,7 @@ from psycopg.types.json import Jsonb
 from litwatch import fulltext
 from litwatch.config import Config
 from litwatch.core import Cause, Fit, Verdict
-from litwatch.core.fulltext import TEXT_PRIORITY, TEXT_REQUEST_PRIORITY, PassKind
+from litwatch.core.fulltext import LEASE, TEXT_PRIORITY, TEXT_REQUEST_PRIORITY, PassKind
 from litwatch.core.work import (
     DEEP_BACKGROUND,
     DEEP_REQUEST,
@@ -52,7 +52,7 @@ from tests.conftest import TREE, paper
 from tests.fakes import ScriptedProvider
 from tests.fakes_http import FakeArchive
 from tests.scripted import CLASSIFY, CONFIG, Scripted
-from tests.sessions import Session, in_write
+from tests.sessions import Session, in_read, in_write
 from tests.working import QUIET, ended, nightly_run, served, serving, step, take, until
 
 A = paper("2610.00001", title="Probes for hidden steps", abstract="Linear probes on activations.")
@@ -140,6 +140,26 @@ async def test_serve_makes_an_earlier_images_open_nightlies_parents_before_any_i
     assert [tuple(r.values()) for r in held] == [
         ("nightly", ["digests", "nightly"]), ("command:nightly", ["digests", "nightly"])
     ]  # fmt: skip
+
+
+async def test_serve_starts_afresh_two_nightlies_a_hard_stop_left_claimed(conn: Session, db):
+    """A fire and a CLI nightly, each claimed under its own admission by the image before P3
+    when `serve` was hard-stopped: made parents, both would hold `nightly` at once. Each goes
+    back to pending, unclaimed, with no turn run nor run of its own, before it takes the shared
+    admission (review round 1, item 3)."""
+    for kind in ("nightly", "command:nightly"):
+        await conn.execute(
+            "INSERT INTO work_items (kind, key, admission, lane, state, attempts, lease_token, "
+            "lease_until, not_before) VALUES (%s, 'k', %s, 'owner', 'running', 1, "
+            "gen_random_uuid(), now() - interval '1 minute', now() - interval '1 hour')",
+            (kind, kind),
+        )
+    async with db.write("test: serve starts") as unit:
+        assert await queue.earlier_nightlies(unit) == 2
+    found = await rows(
+        conn, "SELECT state, attempts, admission, lease_token, run_id FROM work_items ORDER BY id"
+    )
+    assert [tuple(r.values()) for r in found] == [("pending", 0, "nightly", None, None)] * 2
 
 
 async def test_serve_gives_open_rows_the_level_of_their_kind_and_priority(conn: Session, db):
@@ -353,7 +373,6 @@ async def test_a_records_first_try_comes_before_the_wait_and_its_end_releases_it
     soon = timedelta(milliseconds=200)
     monkeypatch.setattr(fulltext_store, "TEXT_WAIT", soon)
     monkeypatch.setattr(worker_module, "TEXT_WAIT", soon)
-    monkeypatch.setattr(steps, "FIRST_TRY_TICK", 0.05)
     fake, writer = FakeArchive(status="pending"), briefs.Writer()
     models = writer.gate(briefs.CONFIG)
     item = await submit(
@@ -366,6 +385,13 @@ async def test_a_records_first_try_comes_before_the_wait_and_its_end_releases_it
             found = "SELECT 1 FROM work_waits WHERE name = 'texts'"
             return await (await unit.execute(found)).fetchone() is not None
 
+    asked, members = [], fulltext_store.waited
+
+    async def counted(*args: Any) -> Any:  # the wait's members, found as it is recorded alone
+        asked.append(args)
+        return await members(*args)
+
+    monkeypatch.setattr(fulltext_store, "waited", counted)
     workers = steps_only(db, briefs.CONFIG, models)
     workers["fulltext"] = TextPassWorker(db, briefs.CONFIG, briefs.archive(fake), models)
     async with serving(WorkGate(db), workers):
@@ -373,6 +399,7 @@ async def test_a_records_first_try_comes_before_the_wait_and_its_end_releases_it
         fake.status = "complete"
         briefs.ready(fake)
         await until(ended(db, item.id), "the nightly to end")
+    assert len(asked) == 1  # not again on the turns that replay it (review round 1, item 14)
     (wait,) = await rows(conn, "SELECT * FROM work_waits WHERE name = 'texts'")
     (record,) = await records(conn)
     assert (wait["released"], wait["left_open"], wait["children"]) == (
@@ -925,7 +952,9 @@ async def test_a_cancel_after_the_take_ends_the_nightly_and_frees_its_pending_pa
     assert (brief["state"], record["outcome"], record["error"]) == (
         "pending", "failed", queue.CANCELLED
     )  # fmt: skip
-    assert await in_write(conn, fulltext_store.standing, await pass_id(conn)) is None
+    attempt = await in_read(conn, queue.find, "fulltext", str(await pass_id(conn)))
+    assert attempt is not None
+    assert await in_write(conn, fulltext_store.standing, attempt) is None
 
 
 async def test_with_the_schedule_off_a_pass_runs_only_on_an_open_record(conn: Session, db):
@@ -994,7 +1023,6 @@ async def test_a_night_without_digests_still_tries_each_due_pass_once(
     it)."""
     await seeded(conn)
     await briefs.graded(conn, "central")  # its Brief queued
-    monkeypatch.setattr(steps, "FIRST_TRY_TICK", 0.05)
     wave = fulltext.read_wave
 
     async def slow(*args: Any, **kwargs: Any):  # the try outlasts the night's later turns
@@ -1055,6 +1083,31 @@ async def test_migration_0060_run_again_routes_what_the_image_before_left_open(c
     assert [tuple(r.values()) for r in held] == [("job:rerun", True)] * 2
 
 
+async def test_migration_0060_gives_an_open_automatic_attempt_its_nights_routing_need(
+    conn: Session, db
+):
+    """An automatic Brief's attempt the image before submitted, with no need: 0060, on upgrade
+    and run again on a re-upgrade, gives it `routed`, so a night that took its pass on routes it
+    before it is taken; the owner's request needs nothing (review round 1, item 2)."""
+    from pathlib import Path  # noqa: PLC0415
+
+    import litwatch.store as store_package  # noqa: PLC0415
+
+    await recorded_brief(conn, db, routed=False)
+    await conn.execute("UPDATE work_items SET needs = '{}' WHERE kind = 'fulltext'")
+    path = Path(store_package.__file__).parent / "migrations" / "0060_nightly_steps.sql"
+    await conn.execute(cast(LiteralString, path.read_text()))
+    (item,) = await rows(conn, "SELECT work_class, needs FROM work_items WHERE kind = 'fulltext'")
+    assert (item["work_class"], item["needs"]) == (str(TEXT_AUTOMATIC), ["routed"])
+    assert await take(WorkGate(db), ["fulltext"]) is None
+    await conn.execute(
+        "UPDATE fulltext_passes SET priority = %s WHERE kind <> 'deep'", (TEXT_REQUEST_PRIORITY,)
+    )
+    await conn.execute(cast(LiteralString, path.read_text()))
+    (item,) = await rows(conn, "SELECT work_class, needs FROM work_items WHERE kind = 'fulltext'")
+    assert (item["work_class"], item["needs"]) == ("fulltext/request", [])
+
+
 async def test_the_clis_nightly_with_a_failed_step_says_which(conn: Session, db, monkeypatch):
     """A step failed: the night still ends done, and what the CLI's command shows names the
     step and its error, beside the run's cost and counts."""
@@ -1112,7 +1165,6 @@ async def test_an_older_due_pass_has_its_first_try_before_the_digests_compose(
     await briefs.graded(conn, "central")  # its Brief queued
     await conn.execute("UPDATE fulltext_passes SET queued_at = now() - interval '2 hours'")
     await conn.execute("DELETE FROM work_items")  # its item submitted by the passes step
-    monkeypatch.setattr(steps, "FIRST_TRY_TICK", 0.05)
     wave = fulltext.read_wave
 
     async def slow(*args: Any, **kwargs: Any):  # the try outlasts the night's later turns
@@ -1157,8 +1209,10 @@ async def test_a_pass_the_owners_label_queues_in_an_open_night_joins_its_wait_ba
     (wait,) = await rows(conn, "SELECT * FROM work_waits WHERE name = 'texts'")
     assert (wait["children"], wait["released"]) == ([record["id"]], None)
     async with db.write("test: its standing") as unit:
-        standing = await fulltext_store.standing(unit, record["scope"]["pass"])
-    assert standing == fulltext_store.Standing(record["id"], run_id, ahead)
+        attempt = await queue.find(unit, "fulltext", str(record["scope"]["pass"]))
+        assert attempt is not None
+        standing = await fulltext_store.standing(unit, attempt)
+    assert standing == fulltext_store.Standing(record["id"], parent.id, run_id, ahead)
 
 
 async def test_a_pass_running_on_its_own_run_when_taken_on_is_counted_once(
@@ -1197,14 +1251,23 @@ async def test_a_pass_running_on_its_own_run_when_taken_on_is_counted_once(
     assert own["counts"]["briefs_written"] == 1 and len(writer.asked) == 1
 
 
+async def rolled_back(conn: Session) -> None:
+    """The plan's rollback step, its transaction the test's statement."""
+    from pathlib import Path  # noqa: PLC0415
+
+    plan = (Path(__file__).parents[1] / "docs/plans/a3-lanes.md").read_text()
+    rollback = plan.split("<<'SQL'\n", 1)[1].split("\nSQL\n", 1)[0]
+    statements = rollback.replace("BEGIN;\n", "").replace("COMMIT;", "")
+    await conn.execute(cast(LiteralString, statements))
+
+
 async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, db):
     """The rollback step closes a started night's run with what its children counted, as its
     close sums them: each ended step's result and each record's, and ends the records (review
-    round 2, finding 10). The started fire ends under a key of its own, its records with it, and
-    is submitted again under its own key, due now, as the image before's plain item, whose
-    scheduler's catch-up may be over (review round 1 of the cap, item 10)."""
-    from pathlib import Path  # noqa: PLC0415
-
+    round 2, finding 10), and retallies its calls, a try's ended after its last tally included
+    (review round 1, item 12). The started fire ends under a key of its own, its records with
+    it, and is submitted again under its own key, due now, as the image before's plain item,
+    whose scheduler's catch-up may be over (review round 1 of the cap, item 10)."""
     parent, run_id, record = await recorded_brief(conn, db)
     await conn.execute("UPDATE runs SET counts = '{\"fetched\": 5}' WHERE id = %s", (run_id,))
     await conn.execute(
@@ -1218,12 +1281,18 @@ async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, 
         "WHERE kind = 'nightly:classify'",
         (Jsonb({"counts": {"classified": 2}, "started": "x"}),),
     )
-    plan = (Path(__file__).parents[1] / "docs/plans/a3-lanes.md").read_text()
-    rollback = plan.split("<<'SQL'\n", 1)[1].split("\nSQL\n", 1)[0]
-    statements = rollback.replace("BEGIN;\n", "").replace("COMMIT;", "")
-    await conn.execute(cast(LiteralString, statements))
-    (run,) = await rows(conn, "SELECT counts, error FROM runs WHERE id = %s", run_id)
-    assert run["counts"] == {"fetched": 5, "classified": 2, "briefs_written": 1, "awaiting_text": 2}
+    await conn.execute(  # a try's call that ended after the night's last tally
+        "INSERT INTO inference_calls (run_id, operation, usage, responded_at) "
+        "VALUES (%s, 'brief', %s, now())",
+        (run_id, Jsonb({"cost": 0.25})),
+    )
+    await rolled_back(conn)
+    (run,) = await rows(conn, "SELECT counts, error, cost FROM runs WHERE id = %s", run_id)
+    calls = {"brief": {"calls": 1, "cost": 0.25}}
+    assert run["counts"] == {
+        "fetched": 5, "classified": 2, "briefs_written": 1, "awaiting_text": 2, "calls": calls
+    }  # fmt: skip
+    assert float(run["cost"]) == 0.25
     assert run["error"] == "rolled back to the image before P3"
     (found,) = await records(conn)
     assert (found["state"], found["parent_id"]) == ("ended", parent.id)
@@ -1238,6 +1307,18 @@ async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, 
     assert again["not_before"] <= datetime.now(UTC) and again["run_id"] is None
 
 
+async def test_after_the_rollback_the_image_before_takes_an_automatic_pass_held_for_routing(
+    conn: Session, db, monkeypatch
+):
+    """A Brief taken on before its night routed it carries the `routed` need, which the image
+    before does not know and refuses even by day: the rollback clears it, and that image's
+    claim takes the attempt (review round 1, item 1)."""
+    await recorded_brief(conn, db, routed=False)
+    await rolled_back(conn)
+    monkeypatch.setattr(queue, "NEEDS", {})  # the image before's needs: none
+    assert await take(WorkGate(db), ["fulltext"]) is not None
+
+
 async def test_a_word_change_and_a_pass_outcome_on_one_paper_take_their_locks_in_one_order(
     conn: Session, db
 ):
@@ -1247,7 +1328,6 @@ async def test_a_word_change_and_a_pass_outcome_on_one_paper_take_their_locks_in
     once."""
     from dataclasses import replace  # noqa: PLC0415
 
-    from litwatch.core.fulltext import LEASE  # noqa: PLC0415
     from litwatch.feedback import word  # noqa: PLC0415
 
     _, _, record = await recorded_brief(conn, db)
@@ -1505,7 +1585,6 @@ async def test_without_digests_an_attempt_under_way_at_the_cutoff_is_drained_fir
     2 of the cap, item 11)."""
     await seeded(conn)
     quiet(monkeypatch, conn)
-    monkeypatch.setattr(steps, "FIRST_TRY_TICK", 0.05)
     monkeypatch.setattr(steps, "cutoff", lambda *_: datetime.now(UTC) + timedelta(seconds=0.3))
     wave = fulltext.read_wave
 
@@ -1529,6 +1608,41 @@ async def test_without_digests_an_attempt_under_way_at_the_cutoff_is_drained_fir
     assert (drain["children"], drain["released"]) == ([record["id"]], "children")
     assert record["result"]["counts"] == {"briefs_written": 1}
     assert record["ended_at"] <= parent["ended_at"] and len(writer.asked) == 1
+
+
+async def test_with_digests_an_older_attempt_under_way_at_the_cutoff_is_drained_first(
+    conn: Session, db, monkeypatch
+):
+    """A Brief queued before the night's first run is not one the digests wait for, but its
+    first try, taken on by the night, is still being written as the cutoff stops the wait for
+    first tries: the night drains every attempt under way at the cutoff, this one too, and the
+    digests compose only once its record has ended (review round 1, item 6)."""
+    await seeded(conn)
+    await briefs.graded(conn, "central")  # its Brief queued
+    await conn.execute("UPDATE fulltext_passes SET queued_at = now() - interval '2 hours'")
+    await conn.execute("DELETE FROM work_items")  # its item submitted by the passes step
+    monkeypatch.setattr(steps, "cutoff", lambda *_: datetime.now(UTC) + timedelta(seconds=0.3))
+    wave = fulltext.read_wave
+
+    async def slow(*args: Any, **kwargs: Any):  # the try outlasts the cutoff
+        await asyncio.sleep(1.5)
+        return await wave(*args, **kwargs)
+
+    monkeypatch.setattr(fulltext, "read_wave", slow)
+    fake, writer = briefs.ready(FakeArchive()), briefs.Writer()
+    models = writer.gate(briefs.CONFIG)
+    passes = TextPassWorker(db, briefs.CONFIG, briefs.archive(fake), models)
+    async with serving(WorkGate(db), {"fulltext": passes}):
+        await nightly_run(
+            db, briefs.CONFIG, models=models, fetch=False, night=night(),
+            workers=steps_only(db, briefs.CONFIG, models),
+        )  # fmt: skip
+    (record,) = await records(conn)
+    (texts,) = await rows(conn, "SELECT * FROM work_waits WHERE name = 'texts'")
+    (drain,) = await rows(conn, "SELECT * FROM work_waits WHERE name = 'drain'")
+    (digests,) = await rows(conn, "SELECT * FROM work_items WHERE kind = 'nightly:digests'")
+    assert texts["children"] == [] and drain["children"] == [record["id"]]
+    assert record["ended_at"] < digests["started_at"] and len(writer.asked) == 1
 
 
 @pytest.mark.parametrize("known", ["batch_until", "night_deadline"])
@@ -1622,8 +1736,7 @@ async def test_the_passes_step_counts_its_retries_once_they_commit(conn: Session
                 raise psycopg.OperationalError("the connection dropped as it committed")
 
     monkeypatch.setattr(db, "write", write)
-    now = datetime.now(UTC)
-    tonight = steps.Night(parent=0, began=now + timedelta(minutes=1), until=now, archived=False)
+    tonight = steps.Night(parent=0, archived=False)
     async with model_run(db, "nightly", models=Scripted().gate(CONFIG)) as run:
         with pytest.raises(psycopg.OperationalError):
             await steps.text_passes(db, CONFIG, run, night=tonight)
@@ -1647,5 +1760,77 @@ async def test_an_automatic_pass_the_night_took_on_waits_until_the_night_routes_
     taken = await take(gate, ["fulltext"])
     assert taken is not None
     async with db.write("test: its standing") as unit:
-        standing = await fulltext_store.standing(unit, int(taken.key))
+        standing = await fulltext_store.standing(unit, taken)
     assert standing is not None and (standing.record, standing.run_id) == (record, run_id)
+
+
+async def test_an_owners_pass_promoted_before_the_night_routes_it_runs_with_the_schedule_off(
+    conn: Session, db
+):
+    """The night took on a Brief, and the owner's Process makes it theirs before the passes
+    step has routed the night's records: its attempt, the owner's, is taken at once, and with
+    the schedule off it runs, as an ordinary try, rather than end with nothing done and leave
+    its record open (review round 1, item 4)."""
+    await recorded_brief(conn, db, routed=False)
+    async with db.write("test: Process") as unit:
+        await fulltext_store.owners_first(unit, [briefs.P.id])
+    taken = await take(WorkGate(db), ["fulltext"])
+    assert taken is not None
+    writer = briefs.Writer()
+    w = TextPassWorker(
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())),
+        writer.gate(briefs.CONFIG), adopted_only=True,
+    )  # fmt: skip
+    with working(Work(taken)):
+        assert isinstance(await w(taken), Done)
+    (record,) = await records(conn)
+    assert record["outcome"] == "done" and len(writer.asked) == 1
+
+
+async def past_the_cutoff(conn: Session, parent: WorkItem) -> None:
+    await conn.execute(
+        "UPDATE work_items SET scope = scope || %s WHERE id = %s",
+        (Jsonb({"cutoff": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()}), parent.id),
+    )
+
+
+@pytest.mark.parametrize("routed", [True, False])
+async def test_a_fresh_attempt_past_the_cutoff_is_the_regular_queues(conn: Session, db, routed):
+    """A Brief the night took on during grading, whose cutoff passed before (or as) the passes
+    step routed it: a fresh attempt is taken, the routing need no longer holding it, and the
+    night lends it nothing, as the night started no fresh try past its cutoff (review round 1,
+    item 5)."""
+    parent, _, _ = await recorded_brief(conn, db, routed=routed)
+    await past_the_cutoff(conn, parent)
+    taken = await take(WorkGate(db), ["fulltext"])
+    assert taken is not None
+    assert await in_write(conn, fulltext_store.standing, taken) is None
+
+
+async def test_an_attempt_taken_back_past_the_cutoff_keeps_the_routing_its_claim_was_given(
+    conn: Session, db
+):
+    """An attempt claims its pass before the cutoff, given the night's run and batch deadline,
+    which it keeps; serve dies with its try under way, and the cutoff passes. Taken back, it
+    keeps that standing, so it looks for the batch its try left on the night's run; a fresh
+    attempt then would have none (review round 1, items 4-6)."""
+    ahead = datetime.now(UTC) + timedelta(hours=1)
+    parent, run_id, record = await recorded_brief(conn, db, batch_until=ahead)
+    gate = WorkGate(db)
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None
+    async with db.write("test: its claim") as unit:
+        given = await fulltext_store.standing(unit, taken)
+        assert await fulltext_store.decide(unit, int(taken.key), LEASE) is not None
+        await fulltext_store.attribute(unit, taken.id, given)
+    assert given == fulltext_store.Standing(record, parent.id, run_id, ahead)
+    (item,) = await rows(conn, "SELECT scope FROM work_items WHERE id = %s", taken.id)
+    assert item["scope"]["night"]["record"] == record
+    await past_the_cutoff(conn, parent)
+    await lapsed(conn)
+    assert await gate.take_back(["fulltext"])
+    again = await take(gate, ["fulltext"])
+    assert again is not None and again.id == taken.id
+    assert await in_write(conn, fulltext_store.standing, again) == given
+    await conn.execute("UPDATE fulltext_passes SET state = 'ready'")  # a fresh try's pass
+    assert await in_write(conn, fulltext_store.standing, again) is None

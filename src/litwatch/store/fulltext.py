@@ -55,6 +55,7 @@ from litwatch.core.work import (
     NIGHTLIES,
     TEXT_REQUEST,
     Child,
+    WorkItem,
     pass_work,
     step,
 )
@@ -258,13 +259,17 @@ async def routed(unit: WriteUnit, night_id: int) -> None:
 
 @dataclass(frozen=True)
 class Standing:
-    """What the open record of a nightly lends its pass's attempts (D2): its id (`record`), the
-    night's run, and the night's batch deadline (`batch_until`, passed or not), an automatic
-    pass's while the night batches."""
+    """A nightly's standing with a text pass's attempt (D2): its open record (`record`), the
+    nightly (`night`), the night's run, the night's batch deadline it lends (`batch_until`,
+    passed or not; an automatic pass's while the night batches), and whether the night has
+    routed its records (`routed`, `store.fulltext.routed`): before then it lends nothing, and
+    the attempt runs as ordinary work."""
 
     record: int
+    night: int
     run_id: int
     batch_until: datetime | None
+    routed: bool = True
 
 
 async def cancelled(unit: ReadUnit, record: int) -> bool:
@@ -279,26 +284,43 @@ async def cancelled(unit: ReadUnit, record: int) -> bool:
     return row is not None
 
 
-async def standing(unit: WriteUnit, pass_id: int) -> Standing | None:
-    """The pass's standing with a nightly (`Standing`), None without an open record or before
-    the night's passes step has reconciled the queue (`routed`, `jobs.steps.text_passes`): until
-    then its attempts run as ordinary work, on their own run, outside the night's batches. Read
-    under the pass's row lock, taken first, which every unit that makes or settles a record
-    holds, so an attempt's claim made in this unit sees the record as it stands."""
+async def standing(unit: WriteUnit, item: WorkItem) -> Standing | None:
+    """The standing with a nightly of the attempt `item`, as it claims its pass, decided once
+    for the claim (`attribute` keeps it on the attempt): an attempt taken back while its
+    earlier claim's try is under way (the pass still running) keeps what that claim was given,
+    the night's batch it may be recovering included; any other, the night open to it
+    (`store.work.night_open`, its cutoff ahead), routed or not, else None, as a fresh attempt
+    past the cutoff is the regular queue's. Read under the pass's row lock, taken first, which
+    every unit that makes or settles a record holds."""
+    pass_id = int(item.key)
     await unit.execute("SELECT 1 FROM fulltext_passes WHERE id = %s FOR UPDATE", (pass_id,))
-    row = await (
+    if (kept := item.scope.get("night")) is not None and await (
         await unit.execute(
-            "SELECT o.id, o.run_id, o.scope ->> 'batch_until' AS until FROM work_items o "
-            f"JOIN work_items n ON n.id = o.parent_id WHERE o.kind = '{NIGHT_PASS_KIND}' "
-            "AND o.state <> 'ended' AND o.scope ->> 'pass' = %s AND n.scope ? 'routed' "
-            "ORDER BY o.id DESC LIMIT 1",
-            (str(pass_id),),
+            "SELECT 1 FROM fulltext_passes WHERE id = %s AND state = 'running'", (pass_id,)
         )
+    ).fetchone():
+        until = None if kept["batch_until"] is None else datetime.fromisoformat(kept["batch_until"])
+        return Standing(kept["record"], kept["night"], kept["run_id"], until)
+    found = await (
+        await unit.execute(work.night_open("%s") + " ORDER BY o.id DESC LIMIT 1", (str(pass_id),))
     ).fetchone()
-    if row is None:
+    if found is None:
         return None
-    until = None if row["until"] is None else datetime.fromisoformat(row["until"])
-    return Standing(row["id"], row["run_id"], until)
+    until = None if found["until"] is None else datetime.fromisoformat(found["until"])
+    return Standing(found["id"], found["parent_id"], found["run_id"], until, found["routed"])
+
+
+async def attribute(unit: WriteUnit, item_id: int, night: Standing | None) -> None:
+    """Keep on the attempt `item_id`, in the unit that claimed its pass, the night its claim
+    works for (`night`, routed), or that it works for none: what its retries after a stop
+    (`standing`), the uncapped sub-lane (`store.work._uncapped`), the night's drain
+    (`in_flight`) and the night's retry of failed passes (`retry_failed`) read of it."""
+    if night is None:
+        await work.drop_scope(unit, item_id, ["night"])
+        return
+    until = None if night.batch_until is None else night.batch_until.isoformat()
+    kept = {"record": night.record, "night": night.night, "run_id": night.run_id}
+    await work.merge_scope(unit, item_id, {"night": kept | {"batch_until": until}})
 
 
 async def tried(unit: WriteUnit, c: Claimed, outcome: str | None) -> None:
@@ -353,34 +375,38 @@ async def waited(unit: ReadUnit, parent_id: int, since: datetime) -> list[Child]
     return await work.children(unit, parent_id, ids=[r["id"] for r in rows])
 
 
-async def in_flight(unit: ReadUnit, record_ids: Sequence[int], at: datetime) -> set[int]:
-    """Which of the records have an attempt of their pass running that started by `at` (the
-    digests' cutoff): those the drain waits for."""
+async def in_flight(unit: ReadUnit, parent_id: int, cutoff: datetime) -> list[Child]:
+    """The nightly's open records whose pass has an attempt under way at its `cutoff`, read once
+    the cutoff has passed: running, its claim given the night's routing (`attribute`, which an
+    attempt taken back keeps) or begun by then. What the night's drain waits for."""
     rows = await (
         await unit.execute(
-            "SELECT o.id FROM work_items o WHERE o.id = ANY(%s) AND EXISTS (SELECT 1 FROM "
-            "work_items a WHERE a.kind = %s AND a.key = o.scope ->> 'pass' "
-            "AND a.state = 'running' AND a.started_at <= %s)",
-            (list(record_ids), TEXT_WORK, at),
+            f"SELECT o.id FROM work_items o WHERE o.parent_id = %(parent)s "
+            f"AND o.kind = '{NIGHT_PASS_KIND}' AND o.state <> 'ended' AND EXISTS (SELECT 1 FROM "
+            "work_items a WHERE a.kind = %(work)s AND a.key = o.scope ->> 'pass' "
+            "AND a.state = 'running' AND ((a.scope -> 'night' ->> 'record')::bigint = o.id "
+            "OR a.started_at <= %(cutoff)s))",
+            {"parent": parent_id, "work": TEXT_WORK, "cutoff": cutoff},
         )
     ).fetchall()
-    return {r["id"] for r in rows}
+    return await work.children(unit, parent_id, ids=[r["id"] for r in rows])
 
 
-async def untried(unit: ReadUnit, parent_id: int) -> bool:
-    """Whether an open record of the nightly is still to have its pass's first try this night:
-    none noted (`tried`), and the pass's attempt running, or due."""
-    row = await (
+async def untried(unit: ReadUnit, parent_id: int) -> list[Child]:
+    """The nightly's open records still to have their pass's first try this night: none noted
+    (`tried`), and the pass's attempt running, or due. What the night's wait for first tries
+    waits on, each until its first try (`store.work.record_wait`'s `started`)."""
+    rows = await (
         await unit.execute(
-            f"SELECT 1 FROM work_items o WHERE o.parent_id = %s AND o.kind = '{NIGHT_PASS_KIND}' "
-            "AND o.state <> 'ended' AND o.started_at IS NULL AND EXISTS (SELECT 1 FROM "
+            "SELECT o.id FROM work_items o WHERE o.parent_id = %s "
+            f"AND o.kind = '{NIGHT_PASS_KIND}' AND o.state <> 'ended' AND o.started_at IS NULL "
+            "AND EXISTS (SELECT 1 FROM "
             "work_items a WHERE a.kind = %s AND a.key = o.scope ->> 'pass' "
-            "AND (a.state = 'running' OR (a.state = 'pending' AND a.not_before <= now()))) "
-            "LIMIT 1",
+            "AND (a.state = 'running' OR (a.state = 'pending' AND a.not_before <= now())))",
             (parent_id, TEXT_WORK),
         )
-    ).fetchone()
-    return row is not None
+    ).fetchall()
+    return await work.children(unit, parent_id, ids=[r["id"] for r in rows])
 
 
 def _by_id(row: dict[str, Any]) -> int:
@@ -1302,19 +1328,21 @@ async def candidates(unit: ReadUnit, lookback: timedelta) -> list[str]:
     return [r["id"] for r in rows]
 
 
-async def retry_failed(unit: WriteUnit, runs: int, before: datetime | None = None) -> int:
-    """Make every failed pass with fewer than `runs` failed runs ready, of those that failed
-    before `before` when given (a nightly's start: one that failed in this run waits for the
-    next, however often its step is tried again): the run tries it again, and the archive what
-    it gave up on. The unit holds the taxonomy lock shared, as every settle does, so this never
-    deadlocks with a taxonomy save dropping passes."""
+async def retry_failed(unit: WriteUnit, runs: int, night: int | None = None) -> int:
+    """Make every failed pass with fewer than `runs` failed runs ready, but, for the nightly
+    `night`, those its own attempts failed (`attribute`: one that failed in this night waits for
+    the next, however often its step is tried again): the run tries it again, and the archive
+    what it gave up on. The unit holds the taxonomy lock shared, as every settle does, so this
+    never deadlocks with a taxonomy save dropping passes."""
     require_lock(unit)
     rows = await (
         await unit.execute(
-            "UPDATE fulltext_passes SET state = 'ready', retry_text = true "
-            "WHERE state = 'failed' AND failed_runs < %(runs)s AND (%(before)s::timestamptz "
-            "IS NULL OR failed_at IS NULL OR failed_at < %(before)s) RETURNING id, job_id",
-            {"runs": runs, "before": before},
+            "UPDATE fulltext_passes f SET state = 'ready', retry_text = true "
+            "WHERE f.state = 'failed' AND f.failed_runs < %(runs)s AND (%(night)s::text IS NULL "
+            "OR (SELECT a.scope -> 'night' ->> 'night' FROM work_items a WHERE a.kind = %(work)s "
+            "AND a.key = f.id::text ORDER BY a.id DESC LIMIT 1) IS DISTINCT FROM %(night)s::text) "
+            "RETURNING f.id, f.job_id",
+            {"runs": runs, "work": TEXT_WORK, "night": None if night is None else str(night)},
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order

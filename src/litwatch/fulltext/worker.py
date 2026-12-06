@@ -13,12 +13,15 @@ it does not claim says what follows:
 - one done, gone, or no longer the regular queue's: there is nothing to do.
 
 A text pass a nightly took on has a record of the night's (docs/plans/a3-lanes.md, D2;
-`store.fulltext`), which an item reads as it claims the pass (`store.fulltext.standing`): while
-it is open, the try journals its calls on the night's run and, under the night's batch deadline,
-in its batches, its pass claimed until that deadline (and the batches' drain) is past; past the
-deadline, the call still looks for the batch an earlier try of it left. The try's outcome is
-counted on the record in the unit that records it (`store.fulltext.tried`), and the night's
-close sums those; once the night has ended, on its run, whose calls the item then retallies.
+`store.fulltext`). As an item claims the pass, the night's standing with it is decided once and
+kept on the item (`store.fulltext.standing`, `attribute`): while the night is open to it (its
+cutoff ahead) and has routed its records, the try journals its calls on the night's run and,
+under the night's batch deadline, in its batches, its pass claimed until that deadline (and the
+batches' drain) is past; an item taken back while that try is under way keeps it, and its call
+still looks for the batch the earlier try left. A fresh try past the cutoff is an ordinary one.
+The try's outcome is counted on the record in the unit that records it (`store.fulltext.tried`),
+and the night's close sums those; once the night has ended, on its run, whose calls the item
+then retallies.
 A record the owner's cancel ended as the try read its text (`store.fulltext.cancelled`, looked
 at again before the first call) sends no call on the night's run: with the schedule off its pass
 is given back unrun; with it on, the try goes on as an ordinary one, off the night's run and
@@ -93,14 +96,16 @@ async def _tried_again(
 ) -> AsyncGenerator[None]:
     """Submit the pass's next try for when its claim lapses if the block raises, as every
     submission of a pass's item is made (`store.fulltext.submit`), but for a lost database,
-    with which the gate tries the item again itself; the calls it made on a nightly's `run`
-    closed meanwhile retallied (`_retally`)."""
+    with which the gate tries the item again itself; the try counts as its pass's first this
+    night (`store.fulltext.tried`, outcome none), as its next is not due before the claim
+    lapses; the calls it made on a nightly's `run` closed meanwhile retallied (`_retally`)."""
     try:
         yield
     except Exception as exc:
         if not database_lost(exc):
             async with db.write(f"{item.kind} pass: tried again") as unit:
                 await store_.submit(unit, c.id, c.lease_until)
+                await store_.tried(unit, c, None)
             await _retally(db, run)
         raise
 
@@ -108,9 +113,9 @@ async def _tried_again(
 class TextPassWorker:
     """Works text passes, reading their texts from `archive`, through `models`, the process's
     Model gate. With `adopted_only` (the schedule off: only a CLI nightly runs), only those a
-    nightly's open record stands for (`store.fulltext.standing`), read as each try claims its
-    pass; another ends with nothing done, and the startup sweep of a `serve` with the schedule
-    on submits it again."""
+    nightly stands for (`store.fulltext.standing`), decided as each try claims its pass, routed
+    or not; another ends with nothing done, and the startup sweep of a `serve` with the
+    schedule on submits it again."""
 
     def __init__(
         self,
@@ -130,16 +135,21 @@ class TextPassWorker:
 
     async def __call__(self, item: WorkItem) -> Done | Later | Settled | None:
         async with self.db.write("claim a text pass") as unit:
-            night = await store_.standing(unit, int(item.key))
-            if night is None and self.adopted_only:
+            standing = await store_.standing(unit, item)
+            if standing is None and self.adopted_only:
                 if not await queue.end(unit, item, Outcome.DONE):
                     raise LeaseLostError(f"end of work item {item.id}: its lease is lost")
                 return Settled()
+            # Before the night routes its records, an attempt it stands for (the owner's pass)
+            # runs as ordinary work.
+            night = standing if standing is not None and standing.routed else None
             until = self._batch_until(night)
             lease = LEASE
             if until is not None:
                 lease += DRAIN + max(until - datetime.now(UTC), timedelta(0))
             decision = await store_.decide(unit, int(item.key), lease)
+            if decision.claimed is not None:
+                await store_.attribute(unit, item.id, night)
             if decision.claimed is None and decision.held_until is None:
                 # Nothing to do: the item ends in the unit that ended the pass's records.
                 if not await queue.end(unit, item, Outcome.DONE):

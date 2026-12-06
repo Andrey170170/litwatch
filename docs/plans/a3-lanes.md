@@ -549,7 +549,12 @@ section 6's leases).
   fire, `nightly`, and the CLI's, `command:nightly`) in the nightly lane, holding `nightly` and `digests` exclusive
   to their end; each step (`nightly:<step>`, `core.work.step`) holding a resource of its own, the digests step none
   (its parent holds `digests`); the records (`night_pass`) holding none; job chunks by subtype (`job/process` and
-  `job/digest` the owner's, `job/digest` holding `digests`; `job/rerun` and `job/replay` background); Deep passes by
+  `job/digest` the owner's, `job/digest` holding `digests`; `job/rerun` and `job/replay` background, each subtype
+  holding its own `job:<kind>`, a deviation from the table's "as today" (`job`): V4 needs a re-run's chunks and a
+  replay's to overlap, and Process to finish during a re-run's chunk; and as the nightly holds no `job`, a shared
+  hold would not keep a re-run off a verdict written beside it anyway, so a re-run's write checks instead, under
+  the taxonomy's and its paper's locks, that the topic's live version is still the one it graded under, else
+  drops the result, counted `stale`, not failed (`jobs.steps._held_back`)); Deep passes by
   purpose (`deep/request` owner, `deep/automatic` passes lane, `deep/background` background); `command:digests`
   holding `digests`, the intake commands holding `nightly`. Background work has no barrier: it runs during a
   night at the lowest level, in its own lane. `store.work.relevel` gives every open row the level of its kind and
@@ -575,19 +580,44 @@ section 6's leases).
   a relabel, a Run now and a taxonomy save all re-derive it, and its release is decided once as the unit commits
   (`store.work._fan_in_at_commit`). Once the release commits its members are sealed (`rewait` touches only an
   unreleased wait).
-- A record lends its attempts the night's run and batch deadline only once the passes step has reconciled the queue
-  and fixed the cutoff (`store.fulltext.routed`, the parent's scope `routed`): `store.fulltext.standing` and the
-  uncapped sub-lane (`store.work._uncapped`) read it. Until then an automatic pass's attempt with an open record is
-  not taken (the need `routed`, `core.work.ROUTED`, on `fulltext/automatic`), as the nightly held its passes to its
-  text-pass stage: taken at once, a Brief queued in grading would run as a normal call on a run of its own, outside
-  the night's batches and its counts (V3). The owner's passes run at once, as before. An attempt claimed before its
-  record was made runs as ordinary work, on its own run; its outcome still ends the record.
+- A pass's standing with a night's attempts is decided once, as an attempt claims its pass, and kept on the attempt
+  (`store.fulltext.standing`, `attribute`: the item's `scope.night`, its record, nightly, run and `batch_until`).
+  The night is open to a fresh attempt while its cutoff is ahead (`store.work.night_open`, the one SQL decision the
+  claim, the need and the uncapped sub-lane read); it lends the night's run and batch deadline only once the passes
+  step has reconciled the queue (`store.fulltext.routed`, the parent's scope `routed`). An attempt taken back while
+  its earlier claim's try is under way (its pass still running) keeps what that claim was given, the night's batch
+  it may be recovering included; a fresh attempt past the cutoff is the regular queue's, as the run-lock nightly
+  started no fresh try then. Until the night routes, an automatic pass's attempt it is open to is not taken (the
+  need `routed`, `core.work.ROUTED`, on `fulltext/automatic`), as the nightly held its passes to its text-pass stage:
+  taken at once, a Brief queued in grading would run as a normal call on a run of its own, outside the night's
+  batches and its counts (V3); past the cutoff the need no longer holds it. The owner's passes run at once, as
+  before, and with the schedule off one the night stands for runs before the routing too, as an ordinary try. An
+  attempt claimed before its record was made, or before the routing, runs as ordinary work, on its own run; its
+  outcome still ends the record. Running, an attempt is in the uncapped sub-lane by what its claim kept; pending, by
+  what its claim would be given.
+- The nightly waits on recorded conditions alone, no step polling: after the passes step, for the first try of each
+  record whose pass's attempt is running or due (`tries`, `store.fulltext.untried`, a wait released by its
+  children's starts, `store.work.record_wait`'s `started`, which a record's first try fans in, `store.work.count`;
+  a try that raises counts, its next not due before its claim lapses), until the cutoff, digests or not; then the
+  digests' `texts`; then, when the cutoff stopped either, the `drain`, on every record whose pass had an attempt
+  under way at the cutoff (`store.fulltext.in_flight`: running, given the night's routing or begun by then), until
+  the cutoff and `DRAIN`, recorded only when there is one. Each wait's children are found once, as it is
+  recorded (`Turn.wait` takes a callable), and read from its record after.
 - Attempts are plain `fulltext` items with no parent. A try's outcome writes the record in the outcome's unit
   (`store.fulltext.tried`); the record ends once its pass is no longer open, there or where the pass is withdrawn,
   dropped or decided (`_settle`, `store.work.discharge`).
 - Re-runs leave alone the papers the open night is still due to grade: while a started nightly's grade step has not
-  ended (`store.work.night_grading`), a re-run's grading skips the pairs `grading.due` gives for its topic
-  (`jobs.steps.grade`, its result's `night`), and its coverage does not count them failed (`jobs.reruns`).
+  ended (`store.work.night_grading`), a re-run's grading hands off the papers `grading.due` gives the night for its
+  topic (`night`), and keeps pending, cursor unmoved, those the night has yet to classify (`pending`,
+  `store.classifications.unclassified`), its chunk waiting until the night's classification places them; decided
+  as it reads them and again under each paper's lock before it records (`jobs.steps._held_back`). Its coverage
+  counts the handed-off papers `left_to_night`, neither graded nor failed, and the stale ones `stale`
+  (`jobs.reruns`); one classification places outside the night's grading for the topic the re-run still grades.
+- A failed grading or analysis is recorded only while its ladder is as the try read it (`store.failures.moved`,
+  under the paper's lock): two tries begun on one rung record one failure, so no fallback is skipped.
+- The passes step makes failed passes ready again but those this night's own attempts failed (`store.fulltext.
+  retry_failed`, by the attribution its last attempt keeps): a standalone failure during the night, a Brief begun
+  before it and failing as it grades, is retried, as the base retried every failure from before its wave.
 - Job chunks run on the step Services (D3). The jobs Worker's registry (`open`, `starting`, `active`) changes
   under one short lock (`JobWorker.registry`); `_evict` and `_close(only=)` never take a run whose job has a chunk
   running here (`active`), so a chunk never records on a closed run.
@@ -595,10 +625,13 @@ section 6's leases).
   ([retry-count]).
 - The run's close sums the `result.counts` of the parent's children, steps and records alike, in the unit that
   closes the run; a step that raises adds what it counted itself (`jobs.nightly.StepWorker._kept`). The rollback
-  step folds the same sums into the runs it closes ([rollback-tally]).
+  step folds the same sums into the runs it closes, and retallies their calls with the sent-call predicate
+  ([rollback-tally]); it clears the `routed` need from every open item, as the image before refuses a need it
+  does not know.
 - P3 notes kept as requirements: a parent's `finish` that fails is retried (`gates.work.TryAgain`); the image
   before's open nightly rows become parents as `serve` starts, before anything is taken
-  (`store.work.earlier_nightlies`, with their declared holds); cancel is durable between turns (`store.work.cancel`,
+  (`store.work.earlier_nightlies`, with their declared holds), each back to pending with no turn, claim or run, so
+  two a hard stop left claimed never hold `nightly` at once; cancel is durable between turns (`store.work.cancel`,
   `cancellable`, `tried_once`, `retire_steps`; the turn after a cancel closes the run, `jobs.nightly.cancelled`); a
   supervisor removes only the cancel listener its own claim registered (`gates.work`).
 - The P2-turns notes: a pending parent made more urgent before its first claim has its new holds checked against
@@ -609,8 +642,10 @@ section 6's leases).
   (`work_items_open_parents`) went with the barrier (holds make them moot); "a relabel moves the open record into or
   out of the wait" and `oblige(wait=)` are replaced by the derived membership above (the amendment's sentence on
   deriving the wait).
-- Migration 0060 adds `wanted_at`, routes the open job chunks, Deep passes and CLI intake and digests commands by
-  their declared classes (lane, admission, holds), and adds the records' index (`work_items_open_night_passes`).
+- Migration 0060 adds `wanted_at` and `work_waits.started`, routes the open job chunks, Deep passes, text passes'
+  attempts (an automatic one given `routed`) and CLI intake and digests commands by their declared classes (lane,
+  admission, holds, needs), and adds the records' index (`work_items_open_night_passes`) and the attempts' by pass
+  (`work_items_text_attempts`).
   Nightly rows and levels are left to `serve`'s startup (`earlier_nightlies`, `relevel`), which an upgrade after a
   rollback reaches too.
 
@@ -637,6 +672,20 @@ UPDATE runs r SET finished_at = now(), error = 'rolled back to the image before 
           GROUP BY k.key) c), '{}')
 WHERE r.finished_at IS NULL
   AND r.id IN (SELECT run_id FROM work_items WHERE turns AND state <> 'ended' AND run_id IS NOT NULL);
+-- Their calls and cost retallied from the calls sent, as a run's close tallies them (`store.calls.tally`): a try
+-- that ended after the night's last turn counted its calls on no tally.
+UPDATE runs r SET cost = t.cost, counts = jsonb_set(r.counts, '{calls}', t.calls)
+FROM runs x CROSS JOIN LATERAL (
+  SELECT round(coalesce(sum(q.cost), 0)::numeric, 4) AS cost,
+    coalesce(jsonb_object_agg(q.operation, jsonb_build_object('calls', q.calls, 'cost', q.cost)), '{}') AS calls
+  FROM (SELECT operation, count(*) AS calls, coalesce(sum((usage ->> 'cost')::numeric), 0)::float AS cost
+        FROM inference_calls WHERE run_id = x.id AND (responded_at IS NOT NULL OR error IS NOT NULL
+          OR (batch_id IS NOT NULL AND batch_id NOT LIKE 'staged:%'))
+        GROUP BY operation) q) t
+WHERE r.id = x.id AND x.error = 'rolled back to the image before P3' AND x.finished_at = now();
+-- The need P3 gives an automatic pass's attempt (`routed`), which the image before does not know and so would never
+-- take it: cleared from every open item.
+UPDATE work_items SET needs = array_remove(needs, 'routed') WHERE state <> 'ended' AND 'routed' = ANY(needs);
 -- Their steps and records of passes, and every open command item (the CLI's nightly among them: run it again by
 -- hand, with its flags).
 UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P3',
@@ -683,8 +732,9 @@ SQL
 The P7 image re-levels every open row by its priority as it starts (`store.work.relevel`), so levels need no
 statement here. Migration 0060 (its column and index kept, the rest data) stays recorded, so upgrading again does
 not apply it. Before the P3 image's `serve` starts again, with `serve` stopped, run its statements again (they are
-idempotent): they give back the job chunks a stop left running and put every open job chunk, Deep pass and CLI
-intake or digests command where P3 submits it, which `store.work.ensure` and a successor would otherwise keep as
+idempotent): they give back the job chunks a stop left running and put every open job chunk, Deep pass, text
+pass's attempt (an automatic one needing its night's routing again) and CLI intake or digests command where P3
+submits it, which `store.work.ensure` and a successor would otherwise keep as
 the image before left it:
 
 ```sh

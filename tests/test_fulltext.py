@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from psycopg.types.json import Jsonb
 
 from litwatch import fulltext
 from litwatch.api import create_app
@@ -540,26 +541,30 @@ async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db
         assert await retry == 1
 
 
-async def test_a_nights_retry_leaves_a_pass_that_failed_since_it_began(db: Session):
-    """The passes step, tried again in a night (`before`, the night's start), makes ready
-    again a pass that failed before the night, not one that failed in it: that one waits for
-    the next night, however often the step is tried."""
+async def test_a_nights_retry_leaves_the_passes_its_own_attempts_failed(db: Session):
+    """The passes step makes ready again a pass whose last attempt failed it on no night's
+    standing (a Brief begun before the night, failing as it grades), but, tried again in the
+    night, not one an attempt of this night's failed: that one waits for the next night,
+    however often the step is tried (review round 1, item 15)."""
     await graded(db, "central")
-    await db.execute(
+    failed = (
         "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1, failed_at = now() "
         "WHERE kind <> 'deep'"
     )
-    began = datetime.now(UTC) - timedelta(minutes=5)
 
     async def retried() -> int:
         async with Bridge(db).write("retry failed", taxonomy="shared") as unit:
-            return await fulltext_store.retry_failed(unit, FAILED_RUNS, before=began)
+            return await fulltext_store.retry_failed(unit, FAILED_RUNS, night=7)
 
-    assert await retried() == 0
-    await db.execute(
-        "UPDATE fulltext_passes SET failed_at = now() - interval '1 hour' WHERE kind <> 'deep'"
-    )
+    await db.execute(failed)
     assert await retried() == 1
+    await db.execute(failed)
+    await db.execute(
+        "UPDATE work_items SET scope = %s WHERE id = "
+        "(SELECT max(id) FROM work_items WHERE kind = 'fulltext')",
+        (Jsonb({"night": {"record": 1, "night": 7, "run_id": 1, "batch_until": None}}),),
+    )
+    assert await retried() == 0
 
 
 async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):

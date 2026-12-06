@@ -118,20 +118,30 @@ class Turn:
         return child
 
     async def wait(
-        self, name: str, children: Sequence[Child], *, deadline: datetime | None = None
+        self,
+        name: str,
+        children: Sequence[Child] | Callable[[], Awaitable[Sequence[Child]]],
+        *,
+        deadline: datetime | None = None,
+        started: bool = False,
     ) -> list[Child]:
-        """The parent's wait `name` on `children` (its own), until `deadline`, as recorded the
-        first time it is reached (`store.work.record_wait`): once it is released, its children
-        as the record says, whatever they did since and whatever this call names, those its
-        deadline left open without an outcome and marked `in_flight` if they were running then;
-        while it holds, `Wait`. Released by its children once they have all ended, deadline or
-        not; by its deadline, in this turn, once that has passed with some still open
-        (`store.work.release_wait`). A wait over already when first reached is recorded
-        released at once. The wait and its children are read now, under the parent's lock."""
+        """The parent's wait `name` on `children` (its own; or those a callable finds, called
+        only to record it), until `deadline`, as recorded the first time it is reached
+        (`store.work.record_wait`): once it is released, its children as the record says,
+        whatever they did since and whatever this call names, those its deadline left open
+        without an outcome and marked `in_flight` if they were running then; while it holds,
+        `Wait`. Released by its children once they have all ended (with `started`, or
+        started), deadline or not; by its deadline, in this turn, once that has passed with
+        some still open (`store.work.release_wait`). A wait over already when first reached is
+        recorded released at once. The wait and its children are read now, under the parent's
+        lock."""
         waited = await queue.read_wait(self.unit, self.item.id, name)
         if waited is None:
-            ids = [c.id for c in children]
-            await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
+            found = children if isinstance(children, Sequence) else await children()
+            ids = [c.id for c in found]
+            await queue.record_wait(
+                self.unit, self.item.id, name, ids, deadline=deadline, started=started
+            )
         if waited is None or waited.released is None:
             released = await queue.release_wait(self.unit, self.item.id, by_deadline=True)
             if released is None:

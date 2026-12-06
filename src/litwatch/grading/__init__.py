@@ -19,7 +19,6 @@ from litwatch import events
 from litwatch.concurrency import bounded
 from litwatch.config import Grading
 from litwatch.core import (
-    FAILED_RUNS,
     Depth,
     Fit,
     Opinion,
@@ -292,8 +291,8 @@ async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool
     changed meanwhile, it was dismissed, the topic is no longer active (paused during the
     call: a paused topic grades nothing), or another job's grading recorded a verdict first
     (record once): one on the paper's text, or `versioned`, a re-run's, one under the topic's
-    version it graded; or, for a failure, another's failure stopped the grading meanwhile
-    (`failures.stopped`)."""
+    version it graded; or, for a failure, the grading's ladder moved since it began, another
+    try's failure recorded meanwhile (`failures.moved`)."""
     paper, slug = g.due.paper, g.due.topic.slug
     if not await papers_store.still_current(unit, paper):
         return False
@@ -303,7 +302,9 @@ async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool
     if await store.recorded(unit, paper.id, slug, paper.revision, version):
         return False
     if g.verdict is None:
-        if await failures.stopped(unit, paper, "grading", FAILED_RUNS, topic=slug):
+        if await failures.moved(
+            unit, paper, "grading", g.due.failed_runs, topic=slug, refused=sorted(g.due.refused)
+        ):
             return False
         error = g.error or "no answer"
         await failures.failed(

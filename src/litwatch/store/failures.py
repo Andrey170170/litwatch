@@ -171,6 +171,31 @@ async def stopped(unit: ReadUnit, paper: Paper, step: Step, runs: int, topic: st
     return row is not None
 
 
+async def moved(
+    unit: ReadUnit,
+    paper: Paper,
+    step: Step,
+    failed_runs: int,
+    *,
+    topic: str = "",
+    refused: Sequence[str] = (),
+) -> bool:
+    """Whether `step`'s ladder on this revision of the paper moved since a try read it (its
+    `failed_runs` runs in a row, and the roles `refused`): read under the paper's lock before
+    the try's failure is recorded. Two tries begun on one rung (a Process chunk's and the
+    nightly's, which no longer exclude each other) record one failure: the second finds the
+    first's and adds nothing, so no fallback is skipped, nor a stopped step counted on."""
+    row = await (
+        await unit.execute(
+            "SELECT failed_runs, refused FROM step_failures WHERE paper_id = %s AND step = %s "
+            "AND topic = %s AND paper_revision = %s",
+            (paper.id, step, topic, paper.revision),
+        )
+    ).fetchone()
+    runs, roles = (row["failed_runs"], row["refused"]) if row else (0, [])
+    return runs != failed_runs or sorted(roles) != sorted(refused)
+
+
 async def waiting(unit: ReadUnit, paper: Paper, step: Step, runs: int, topic: str = "") -> bool:
     """Whether `step` failed at least `runs` runs in a row on this revision of the paper and
     waits for the owner (`ACTIONABLE`). Read in a change of the paper (`word.change`), under its

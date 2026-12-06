@@ -122,11 +122,23 @@ _KEPT: LiteralString = "resubmitted = turns AND resubmitted"
 # declare it; a name is a plain word, quoted into the query. A need changes without a
 # notification of its own, so whatever makes one hold should end or submit an item, which
 # notifies the Work gates (an item's end does); the fallback poll covers the rest.
+# A text pass's standing with a nightly (docs/plans/a3-lanes.md, D2), decided as its attempt is
+# claimed, and only then: of the open record `o` of the nightly `n` for the pass of key `{key}`
+# (an SQL expression), the night open to a fresh attempt of the pass, its cutoff ahead or not
+# yet fixed. Past the cutoff a fresh attempt is the regular queue's; one under way then keeps
+# the routing its claim was given, which the attempt carries (`store.fulltext.standing`).
+def night_open(key: LiteralString) -> LiteralString:
+    return (
+        "SELECT o.id, o.run_id, o.parent_id, o.scope ->> 'batch_until' AS until, "
+        "n.scope ? 'routed' AS routed FROM work_items o JOIN work_items n ON n.id = o.parent_id "
+        f"WHERE o.kind = 'night_pass' AND o.state <> 'ended' AND o.scope ->> 'pass' = {key} "
+        "AND coalesce((n.scope ->> 'cutoff')::timestamptz > now(), true)"
+    )
+
+
 NEEDS: dict[LiteralString, LiteralString] = {
-    # A text pass's attempt with an open record of a night not yet routed (`classes.ROUTED`).
-    "routed": "NOT EXISTS (SELECT 1 FROM work_items o JOIN work_items n ON n.id = o.parent_id "
-    "WHERE o.kind = 'night_pass' AND o.state <> 'ended' AND o.scope ->> 'pass' = w.key "
-    "AND NOT n.scope ? 'routed')",
+    # A text pass's attempt the night open to it has not yet routed (`classes.ROUTED`).
+    "routed": f"NOT EXISTS ({night_open('w.key')} AND NOT n.scope ? 'routed')",
 }
 
 
@@ -166,14 +178,15 @@ def _needs() -> LiteralString:
 
 def _uncapped(alias: LiteralString) -> LiteralString:
     """Whether item `alias` runs in the passes lane's sub-lane with no cap: a text pass's attempt
-    while an open record of a nightly lends its pass a batch deadline still ahead, once that
-    nightly's passes step has reconciled the queue (`routed`, `store.fulltext.standing`), whose
-    call waits in the night's batches holding nothing (docs/plans/a3-lanes.md, D2)."""
+    lent a nightly's batch deadline still ahead, whose call waits in the night's batches holding
+    nothing (docs/plans/a3-lanes.md, D2): running, as its claim was given it (its `night`,
+    `store.fulltext.standing`); pending, as its claim would be, by the routed night open to it
+    (`night_open`)."""
     return (
-        f"({alias}.kind = 'fulltext' AND EXISTS (SELECT 1 FROM work_items o "
-        "JOIN work_items n ON n.id = o.parent_id "
-        f"WHERE o.kind = 'night_pass' AND o.state <> 'ended' AND o.scope ->> 'pass' = {alias}.key "
-        "AND (o.scope ->> 'batch_until')::timestamptz > now() AND n.scope ? 'routed'))"
+        f"({alias}.kind = 'fulltext' AND CASE WHEN {alias}.state = 'running' "
+        f"THEN coalesce(({alias}.scope -> 'night' ->> 'batch_until')::timestamptz > now(), false) "
+        f"ELSE EXISTS ({night_open(f'{alias}.key')} AND n.scope ? 'routed' "
+        "AND (o.scope ->> 'batch_until')::timestamptz > now()) END)"
     )
 
 
@@ -662,10 +675,12 @@ async def count(
     if parent is not None and parent["state"] == "ended":
         return row["run_id"]
     if started:
-        await unit.execute(
-            "UPDATE work_items SET started_at = coalesce(started_at, now()) WHERE id = %s",
+        first = await unit.execute(
+            "UPDATE work_items SET started_at = now() WHERE id = %s AND started_at IS NULL",
             (item_id,),
         )
+        if first.rowcount:  # a wait on its start may be over (`record_wait`'s `started`)
+            _fan_in_at_commit(unit, row["parent_id"])
     for name, n in sorted(counts.items()):
         await unit.execute(
             "UPDATE work_items SET result = jsonb_set(coalesce(result, '{}') || "
@@ -737,12 +752,16 @@ async def earlier_nightlies(unit: WriteUnit) -> int:
     """Make the open nightly items an image before A3's P3 submitted (`turns` false: a fire, the
     CLI's) parents run in turns, of the class this image declares for them (its lane, level,
     admission and holds), before any is served: on upgrade, and after a rollback and an upgrade
-    again. One pending never ran a turn, and holds what it holds from its first claim. Returns
-    how many it changed."""
+    again. Each starts afresh, pending with no turn run, no claim and no run of its own, due
+    now if a stop left it running: it holds what it holds from its first claim, so two the image
+    before left claimed under their own admissions never hold the shared one at once
+    (`work_items_admitted`). Returns how many it changed."""
     rows = await (
         await unit.execute(
-            "UPDATE work_items SET turns = true, "
-            "attempts = CASE WHEN state = 'pending' THEN 0 ELSE attempts END "
+            "UPDATE work_items SET turns = true, state = 'pending', attempts = 0, "
+            "lease_token = NULL, lease_until = NULL, run_id = NULL, resubmitted = false, "
+            "not_before = CASE WHEN state = 'running' THEN LEAST(not_before, now()) "
+            "ELSE not_before END "
             "WHERE kind = ANY(%s) AND state <> 'ended' AND NOT turns RETURNING id, kind, key",
             (list(NIGHTLIES),),
         )
@@ -1549,25 +1568,33 @@ async def record_wait(
     children: Collection[int],
     *,
     deadline: datetime | None = None,
+    started: bool = False,
 ) -> None:
     """Record the parent's wait `name` on `children`, until `deadline`, as its current wait,
     unless it is recorded already: the record stands as first written (but for a successor
-    taking a child's place, `_follow`, and records' membership, `rewait`). In the turn's unit,
-    which holds the parent's row
-    (`lock_parent`); `release_wait` then says whether it is over already."""
+    taking a child's place, `_follow`, and records' membership, `rewait`). With `started`, a
+    child counts once it has started (`started_at`: a record's first try, `count`), not only
+    once it has ended. In the turn's unit, which holds the parent's row (`lock_parent`);
+    `release_wait` then says whether it is over already."""
     await unit.execute(
-        "INSERT INTO work_waits (parent_id, name, children, deadline) "
-        "VALUES (%s, %s, %s, %s) ON CONFLICT (parent_id, name) DO NOTHING",
-        (parent_id, name, list(children), deadline),
+        "INSERT INTO work_waits (parent_id, name, children, deadline, started) "
+        "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (parent_id, name) DO NOTHING",
+        (parent_id, name, list(children), deadline, started),
     )
+
+
+# Of the wait `w` and its child `x`: the child still holds the wait up, as it has not ended, nor,
+# for a wait on starts (`record_wait`'s `started`), started.
+_OPEN_CHILD: LiteralString = "x.state <> 'ended' AND NOT (w.started AND x.started_at IS NOT NULL)"
 
 
 async def release_wait(unit: WriteUnit, parent_id: int, *, by_deadline: bool) -> Waited | None:
     """Release the parent's current wait if it is over, as things stand when this decides it,
     under the parent's row lock, which the caller holds, so no child of it ends meanwhile: by
-    `children` when every one of them has ended, whether or not its deadline has passed; else,
-    with `by_deadline` (the parent's own turn), by `deadline` once that has passed, recording
-    the children not ended then (`left_open`) and those of them running then (`in_flight`).
+    `children` when every one of them has ended (or started, `_OPEN_CHILD`), whether or not
+    its deadline has passed; else, with `by_deadline` (the parent's own turn), by `deadline`
+    once that has passed, recording the children still holding it then (`left_open`) and
+    those of them running then (`in_flight`).
     The wait as released, or None while it holds. Replay reads its answer from this record
     alone.
 
@@ -1584,7 +1611,7 @@ async def release_wait(unit: WriteUnit, parent_id: int, *, by_deadline: bool) ->
                 "SELECT w.name, statement_timestamp() AS at, "
                 "COALESCE(w.deadline <= statement_timestamp(), false) AS passed, "
                 "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
-                "AND x.state <> 'ended' ORDER BY x.id) AS open, "
+                f"AND {_OPEN_CHILD} ORDER BY x.id) AS open, "
                 "ARRAY(SELECT x.id FROM work_items x WHERE x.id = ANY(w.children) "
                 "AND x.state = 'running' ORDER BY x.id) AS running "
                 "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL",
@@ -1598,7 +1625,7 @@ async def release_wait(unit: WriteUnit, parent_id: int, *, by_deadline: bool) ->
                 "'{}'::bigint[] AS open, '{}'::bigint[] AS running "
                 "FROM work_waits w WHERE w.parent_id = %s AND w.released IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM work_items x WHERE x.id = ANY(w.children) "
-                "AND x.state <> 'ended')",
+                f"AND {_OPEN_CHILD})",
                 (parent_id,),
             )
         ).fetchone()

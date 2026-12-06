@@ -161,7 +161,8 @@ async def ceiling(
 
 @dataclass
 class Chunk:
-    """How one chunk of a re-run ended: `more` to do, its passes `waiting` for their text,
+    """How one chunk of a re-run ended: `more` to do, `waiting` (its passes for their text, or
+    its papers for the night's classification),
     `stopped` by its ceiling (`where`), `done` (`failed` its papers whose grading failed), or
     `gone` (no longer running)."""
 
@@ -211,30 +212,40 @@ async def work(
         ladder = graded_now["ladder"]
         counts.update(run.tally() - before)
         reached = run.gateway.ceiling is not None and run.gateway.ceiling.reached
+        # A paper the night has yet to classify keeps the cursor where it is: the chunk is
+        # tried again once the night's classification has placed it (`steps.grade`).
+        waiting = not reached and bool(graded_now["pending"])
         # The coverage check and the cursor it moves, in one unit under the chunk's papers'
         # locks: a revision intake commits meanwhile is either seen here (its paper ungraded on
         # its current text) or settles after the cursor moved.
         async with db.write("re-run: graded", taxonomy="shared", papers=ids) as unit:
-            if not reached:  # a grading the ceiling cut short is not a failure: it is done on
+            if not reached and not waiting:  # a grading the ceiling cut short is done on
                 # What the chunk leaves without a verdict under the version on its current text
                 # (a grading that failed, or one whose text changed meanwhile) fails, for Try
-                # again.
-                # A paper left to the night (`steps.grade`) is the night's to grade.
+                # again; but those left to the night (`steps.grade`), the night's to grade,
+                # counted so, and those whose grading the topic's edit made stale.
                 ungraded = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
-                left = [p for p in ungraded if p not in graded_now["night"]]
-                counts["grading_failed"] += len(left)
-                run.add("grading_failed", len(left))
+                night, stale = set(graded_now["night"]), set(graded_now["stale"])
+                left = {
+                    "grading_failed": len([p for p in ungraded if p not in night | stale]),
+                    "left_to_night": len([p for p in ungraded if p in night]),
+                    "stale": len([p for p in ungraded if p in stale]),
+                }
+                for name, n in left.items():
+                    if n or name == "grading_failed":  # the others named once they occur
+                        counts[name] += n
+                        run.add(name, n)
             # How far it is, from the verdicts themselves: Try again and a run taken back count
             # what earlier tries graded.
             graded = await verdicts_store.graded_under(unit, slug, topic.version, papers)
-            done_n = job["done"] + (0 if reached else len(ids))
+            done_n = job["done"] + (0 if reached or waiting else len(ids))
             merged = _merged(job, counts, graded)
             after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder)
         if after is None:
             return Chunk("gone")
         if reached:
             return Chunk("stopped", f"stopped at the ceiling after {graded} of {len(papers)}")
-        return Chunk("more")
+        return Chunk("waiting" if waiting else "more")
     if archive is None:  # nothing reads the full text: the passes stay the job's, for Run now
         if left := await _open_passes(db, job):
             return Chunk("stopped", f"stopped with {left} full-text passes left: no archive")

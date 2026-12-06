@@ -153,3 +153,18 @@ async def recorded(unit: ReadUnit, paper_id: str, revision: int) -> bool:
         )
     ).fetchone()
     return row is not None
+
+
+async def unclassified(unit: ReadUnit, paper_ids: list[str]) -> list[str]:
+    """The papers of `paper_ids`, not dropped, whose current text has no classification yet:
+    while a nightly is under way, its classify step is still to place them (`jobs.steps.grade`,
+    which a re-run's grading of them waits on)."""
+    rows = await (
+        await unit.execute(
+            "SELECT p.id FROM papers p WHERE p.id = ANY(%s) AND NOT p.dropped AND NOT EXISTS "
+            "(SELECT 1 FROM classifications c WHERE c.paper_id = p.id "
+            "AND c.paper_revision = p.revision) ORDER BY p.id",
+            (paper_ids,),
+        )
+    ).fetchall()
+    return [r["id"] for r in rows]

@@ -1,6 +1,6 @@
 -- The nightly as an Orchestrator, and work routed by what it is for (docs/plans/a3-lanes.md, P3):
 -- the open items an earlier image submitted, given the classes this one declares for them
--- (`core.work.DECLARED`): their lane, admission and holds. Their levels, and the nightlies'
+-- (`core.work.DECLARED`): their lane, admission, holds and needs. Their levels, and the nightlies'
 -- parents, are set as `serve` starts (`store.work.relevel`, `store.work.earlier_nightlies`),
 -- which a rollback and an upgrade again reach too. Idempotent: the rollback step runs it again
 -- before this image starts after a rollback (docs/plans/a3-lanes.md, "Rolling back from P3").
@@ -8,6 +8,10 @@
 -- When a resubmission of a started parent wants its successor: kept apart from the parent's
 -- `not_before`, its next turn's (`store.work.submit`).
 ALTER TABLE work_items ADD COLUMN IF NOT EXISTS wanted_at timestamptz;
+
+-- A wait on its children's starts, not only their ends (`store.work.record_wait`): a nightly's
+-- wait for the first tries of the passes it took on.
+ALTER TABLE work_waits ADD COLUMN IF NOT EXISTS started boolean NOT NULL DEFAULT false;
 
 -- A job's chunk left running by a stop, given back first, so it takes its new holds when it is
 -- claimed again rather than keep the old ones.
@@ -35,6 +39,17 @@ UPDATE work_items w SET
         ELSE 'passes' END
 FROM fulltext_passes f
 WHERE w.kind = 'deep' AND w.state <> 'ended' AND w.key = f.id::text;
+
+-- A text pass's attempt by what its pass is for, from its priority (`core.work.pass_work`): an
+-- automatic one needs its night's routing (`routed`), as one submitted now does, so an attempt
+-- the image before submitted is not taken before the night that took its pass on routes it; the
+-- owner's and a re-run's need nothing. All hold their pass, in the passes lane.
+UPDATE work_items w SET
+    work_class = 'fulltext/' || CASE WHEN f.priority < 0 THEN 'request'
+        WHEN f.priority >= 2 THEN 'background' ELSE 'automatic' END,
+    needs = CASE WHEN f.priority >= 0 AND f.priority < 2 THEN ARRAY['routed'] ELSE '{}' END
+FROM fulltext_passes f
+WHERE w.kind = 'fulltext' AND w.state <> 'ended' AND w.key = f.id::text;
 
 -- The CLI's intake and digests commands: the intake commands hold `nightly` in the nightly lane,
 -- `digests write` holds `digests`, so neither runs beside a nightly. One running when `serve`
@@ -65,3 +80,7 @@ ON CONFLICT DO NOTHING;
 -- each claim, outcome and withdrawal of a pass (`store.fulltext`).
 CREATE INDEX IF NOT EXISTS work_items_open_night_passes ON work_items ((scope ->> 'pass'))
     WHERE kind = 'night_pass' AND state <> 'ended';
+
+-- A text pass's attempts by pass, latest last: the one whose failure a nightly's retry of failed
+-- passes reads (`store.fulltext.retry_failed`), each attempt keeping the night it worked for.
+CREATE INDEX IF NOT EXISTS work_items_text_attempts ON work_items (key, id) WHERE kind = 'fulltext';

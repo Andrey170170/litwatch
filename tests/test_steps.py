@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from litwatch import classification
+from litwatch import analysis, classification
 from litwatch.analysis import Output
 from litwatch.api import create_app
 from litwatch.api import settings as settings_api
@@ -321,6 +321,17 @@ async def test_a_failure_whose_text_the_database_refuses_is_recorded_cut(conn: S
     await night(conn, models)
     (failure,) = await rows(conn, "SELECT * FROM step_failures WHERE paper_id = %s", A.id)
     assert "bad ? key" in failure["last_error"] and len(failure["last_error"]) == 2000
+
+
+async def test_two_failed_analyses_begun_on_one_rung_count_one_run(conn: Session, models):
+    """Two tries analyse A at once from the same rung and both fail: the second's failure
+    finds the ladder moved and adds no run (review round 1, item 10)."""
+    for landed in (True, False):
+        failed = analysis.Analysed(A, "interpretability", error="x", unusable=True)
+        async with settling.change(conn, A.id, cause=Cause.VERDICT) as change:
+            assert await analysis.record(change.unit, failed) is landed
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
 
 
 async def test_a_retry_that_did_not_count_still_comes_after_new_papers(conn: Session, models):

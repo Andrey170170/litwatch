@@ -351,7 +351,7 @@ class JobWorker:
         match chunk.outcome:
             case "more":
                 return
-            case "waiting":  # its passes await their text: other jobs go first meanwhile
+            case "waiting":  # its passes await their text, or its papers the night: others go first
                 async with self.db.write("re-run waits") as unit:
                     await jobs_store.wait(unit, job["id"], datetime.now(UTC) + reruns.WAKE)
                 return

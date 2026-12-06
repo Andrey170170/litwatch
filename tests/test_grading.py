@@ -425,6 +425,20 @@ async def test_a_failed_grading_after_another_stopped_it_records_nothing(
     assert tuple(row.values()) == (runs_, "first", refused)
 
 
+async def test_two_failed_gradings_begun_on_one_rung_count_one_run(conn: Session, models):
+    """A Process chunk and the nightly grade one paper at once from the same rung, and both
+    fail: the second's failure, read under the paper's lock, finds the ladder moved and adds no
+    run, so the next try starts one fallback down, not two (review round 1, item 10)."""
+    paper = await in_read(conn, papers_store.get, B.id)
+    assert paper is not None
+    for landed in (True, False):
+        failed = grading.Graded(grading.Due(paper, FAITH, "Faithfulness"), error="x", unusable=True)
+        async with settling.change(conn, B.id, cause=Cause.VERDICT) as change:
+            assert await grading.record(change.unit, failed) is landed
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures")
+    assert row["failed_runs"] == 1
+
+
 async def test_a_miss_whose_grading_stopped_is_no_longer_a_candidate(conn: Session, models):
     await night(conn, models)  # A leads to no topic; its pass is done
     await settling.report_miss(conn, A.id, INTERP.slug, Fit.RELATED)

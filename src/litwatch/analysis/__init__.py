@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from litwatch import events
 from litwatch.concurrency import bounded
-from litwatch.core import FAILED_RUNS, Analysis, Contribution, Facets, Paper, TaxonomyClass, Weight
+from litwatch.core import Analysis, Contribution, Facets, Paper, TaxonomyClass, Weight
 from litwatch.core.analysis import WEIGHT_DEFINITIONS
 from litwatch.gates.database import WriteUnit
 from litwatch.llm import CallError, Gateway, Request, Usage
@@ -112,6 +112,7 @@ class Analysed:
     error: str | None = None
     unusable: bool = False  # the model answered unusably: a failed run that counts
     refused: bool = False  # every model of the role refused: the step stops at once
+    failed_runs: int = 0  # the failed runs it began from (D4), its rung
 
 
 async def _one(paper: Paper, area: TaxonomyClass, failed_runs: int, gateway: Gateway) -> Analysed:
@@ -125,6 +126,7 @@ async def _one(paper: Paper, area: TaxonomyClass, failed_runs: int, gateway: Gat
             usage=exc.usage,
             unusable=exc.unusable,
             refused=exc.kind == "refused",
+            failed_runs=failed_runs,
         )
     return Analysed(paper, area.slug, answer.value.analysis(), answer.model, answer.usage)
 
@@ -144,14 +146,16 @@ async def record(unit: WriteUnit, a: Analysed) -> bool:
     `gist.written` when that Gist is current; or record its failure. In the unit of a change of
     the paper (`word.change`), which settles it: its grades and rarity follow the Weight.
     Returns False when there was nothing to record: the paper's text changed meanwhile, it was
-    dismissed, or another job's step analysed it first (record once)."""
+    dismissed, or another job's step analysed it first (record once); or, for a failure, the
+    analysis's ladder moved since it began, another try's failure recorded meanwhile
+    (`failures.moved`)."""
     if not await papers_store.still_current(unit, a.paper):
         return False
     if await store.recorded(unit, a.paper.id, a.paper.revision):
         return False
     if a.analysis is None or a.model is None:
-        if await failures.stopped(unit, a.paper, "analysis", FAILED_RUNS):
-            return False  # another try's failure stopped it meanwhile
+        if await failures.moved(unit, a.paper, "analysis", a.failed_runs):
+            return False
         error = a.error or "no answer"
         refused = [ROLE] if a.refused else []
         await failures.failed(
