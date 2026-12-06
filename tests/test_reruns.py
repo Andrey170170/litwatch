@@ -2,10 +2,11 @@
 the topic's current version, each verdict settling its paper, and leaves every other paper
 alone (V5); it never spends past its ceiling, sends no call that does not fit, stops as
 `stopped` saying where, and Run now continues it (V4); it works the text passes its verdicts
-queued under the same ceiling, never in the full-text worker, and none of its passes runs while
-a nightly is running or due (V4b); the offer counts and estimates each scope. Models are
-scripted, with known costs."""
+queued under the same ceiling, never in the full-text worker, and it leaves alone the papers a
+started nightly is still due to grade (A3's P3); the offer counts and estimates each scope.
+Models are scripted, with known costs."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,9 +19,8 @@ from litwatch.archive import ArchiveClient
 from litwatch.config import Models, RoleConfig, Schedule
 from litwatch.core import Cause, Depth, Fit, Label, LabelOrigin, LabelValue, Status, Verdict
 from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_REQUEST_PRIORITY
-from litwatch.fulltext import deep as deep_passes
 from litwatch.gates.database import LeaseLostError
-from litwatch.jobs import reruns, worker
+from litwatch.jobs import reruns, steps, worker
 from litwatch.llm import CallError, ProviderError, Request, Usage, prices
 from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
@@ -35,9 +35,8 @@ from litwatch.store import verdicts as verdicts_store
 from tests import settling
 from tests.briefs import BODY, analysed
 from tests.conftest import AGENTS, FAITH, TREE, AppClient, paper, started
-from tests.deep_service import DONE, make
 from tests.fakes import SdkClient, door, openai_response, openrouter_completion
-from tests.fakes_http import FakeArchive, FakeDeep, mock
+from tests.fakes_http import FakeArchive, mock
 from tests.priced import CONFIG, COST, Priced, charged
 from tests.scripted import LISTS, ROLES, refusal
 from tests.sessions import Bridge, Session, in_read, in_write
@@ -46,8 +45,6 @@ from tests.working import (
     chunks,
     items_of,
     job_of,
-    nightly_done,
-    nightly_due,
     served,
     step,
     until,
@@ -169,6 +166,43 @@ async def test_a_rerun_grades_its_scope_under_the_topics_new_version_and_no_othe
     assert set(models.sent("judge")) == {A.title} and set(models.sent("check")) == {A.title}
     done = await in_read(conn, jobs_store.get, job)
     assert (done["state"], done["done"], done["counts"]["graded"]) == ("done", 1, 1)
+
+
+async def test_a_rerun_leaves_alone_the_papers_a_started_night_is_still_due_to_grade(
+    conn: Session, db, models
+):
+    """A, classified under Agents and never graded, is due to the night's grade step: while a
+    nightly has started and not ended that step, a re-run of Agents over A and B grades B alone
+    and does not count A failed, A's grading and its passes left to the night. Once the night's
+    grade step has ended, a re-run grades A (A3's P3)."""
+    await conn.execute(
+        "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+        "primary_class, model) VALUES (%s, 1, 'x', 'agents', 'm')",
+        (A.id,),
+    )
+    await conn.execute(
+        "INSERT INTO memberships (paper_id, class, source, probability, class_version, "
+        "paper_revision) VALUES (%s, %s, 'classifier', 0.9, 'v', 1)",
+        (A.id, AGENTS.slug),
+    )
+    await conn.execute(  # a fire started, between its turns
+        "INSERT INTO work_items (kind, key, admission, lane, turns, attempts, not_before) "
+        "VALUES ('nightly', 'a fire', 'nightly', 'nightly', true, 1, now() + interval '1 hour')"
+    )
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("field_grade") == [B.title]
+    done = await in_read(conn, jobs_store.get, job)
+    assert done is not None and done["state"] == "done"
+    assert done["counts"].get("grading_failed", 0) == 0
+    await conn.execute(  # the night's grade step ended
+        "INSERT INTO work_items (kind, key, admission, lane, parent_id, state, outcome) "
+        "SELECT 'nightly:grade', id || ':grade', 'nightly:grade', 'nightly', id, 'ended', 'done' "
+        "FROM work_items WHERE kind = 'nightly'"
+    )
+    await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("field_grade") == [B.title, A.title]
 
 
 async def test_a_paper_dismissed_before_its_rerun_is_not_counted_as_graded(
@@ -680,55 +714,18 @@ async def test_a_pass_the_rerun_queues_for_a_paper_being_processed_is_the_owners
     }
 
 
-async def test_no_pass_of_a_rerun_runs_while_a_nightly_is_due_or_running(conn: Session, db, models):
-    job = await focus_rerun(conn, models, ceiling=1.0)
-    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
-    assert await step(w)  # graded; its passes queued
-    await nightly_due(conn)
-    assert not await step(w)  # a nightly is due: no chunk, so no pass
-    assert (await text_pass(conn))["state"] == "awaiting_text"
-
-    # The Deep worker holds the re-run's card while a nightly is due or runs, and makes it after.
-    service = FakeDeep(DONE)
-    assert (
-        await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES) == {}
-    )
-    await nightly_done(conn)
-    nightly = await started(conn, "nightly", None, None, alive=True)
-    assert (
-        await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES) == {}
-    )
-    assert service.requests == []
-    await in_write(conn, runs.finish, nightly)
-    done = await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES)
-    assert done == {"cards_written": 1} and len(service.requests) == 1
-    assert (await in_read(conn, jobs_store.get, job))[
-        "state"
-    ] == "running"  # its text pass still waits
-
-
-async def test_a_fire_no_process_here_runs_holds_no_rerun_pass_back(conn: Session, db, models):
-    """`serve` stopped with a fire's item pending, and the schedule is off now: `fulltext
-    --deep` (`fires` off) makes the re-run's card, rather than wait for a nightly nothing runs."""
-    await focus_rerun(conn, models, ceiling=1.0)
-    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
-    assert await step(w)  # graded; its passes queued
-    await nightly_due(conn)
-    service = FakeDeep(DONE)
-    done = await deep_passes.work(
-        db, archive(with_text(A)), make(service), rules=settling.RULES, fires=False
-    )
-    assert done == {"cards_written": 1} and len(service.requests) == 1
-
-
 async def test_a_nightly_digest_does_not_wait_for_a_reruns_passes(conn: Session, db, models):
-    from litwatch.store import digests  # noqa: PLC0415
-
+    """A re-run's Brief, queued for a Focus topic, is its job's alone: not one a night's
+    digests wait for (`store.fulltext.WAITING`)."""
     since = datetime.now(UTC)
     await focus_rerun(conn, models, ceiling=1.0)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await text_pass(conn))["reason"] == "focus"
-    assert await in_read(conn, digests.waiting_passes, since) == 0
+    waiting = (
+        "SELECT f.id FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
+        f"WHERE {fulltext_store.WAITING}"
+    )
+    assert await (await conn.execute(waiting, {"since": since})).fetchall() == []
 
 
 async def test_a_rerun_with_no_archive_stops_keeping_its_passes_and_a_discarded_one_lets_go(
@@ -819,6 +816,64 @@ async def test_a_worker_holding_its_most_runs_open_starts_only_process_jobs(
     process = await in_write(conn, jobs_store.create, "process", {"papers": [B.id]}, 1, "queued")
     assert await step(w)
     assert (await job_of(conn, process))["state"] == "done"
+
+
+async def test_a_run_being_opened_for_a_job_is_not_closed_as_one_it_moved_on_from(
+    conn: Session, db, models, monkeypatch
+):
+    """A chunk of another admission looks for the runs this process keeps for jobs that moved
+    on (`_evict`) while a re-run's chunk opens its run, before the job names it: that run is
+    not taken for a stale one, and stays open for the job when its chunk ends."""
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(FakeArchive()))
+    linking, linked = asyncio.Event(), asyncio.Event()
+    link = jobs_store.link
+
+    async def held(*args, **kwargs):
+        linking.set()
+        await linked.wait()
+        return await link(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_store, "link", held)
+    chunk = asyncio.create_task(step(w))
+    await asyncio.wait_for(linking.wait(), 10)
+    await w._evict()  # another admission's chunk, meanwhile
+    linked.set()
+    assert await chunk  # the grading
+    assert job in w.open
+    run = await in_read(conn, runs.get, w.open[job].run.run_id)
+    assert run is not None and run["finished_at"] is None
+
+
+async def test_a_run_whose_job_has_a_chunk_running_here_is_never_evicted(
+    conn: Session, db, models, monkeypatch
+):
+    """A re-run's chunk is grading on the run this process keeps for its job, and the job reads
+    as moved on meanwhile (another process's chunk claimed it, say): a chunk of another kind
+    looking for stale runs (`_evict`) leaves that run open, as the running chunk still records
+    on it ([job-run-evict])."""
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(FakeArchive()))
+    grading, graded = asyncio.Event(), asyncio.Event()
+    grade = steps.grade
+
+    async def held(*args, **kwargs):
+        grading.set()
+        await graded.wait()
+        return await grade(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "grade", held)
+    chunk = asyncio.create_task(step(w))
+    await asyncio.wait_for(grading.wait(), 10)
+    run_id = w.open[job].run.run_id
+    await conn.execute("UPDATE jobs SET run_id = NULL WHERE id = %s", (job,))  # moved on
+    await w._evict()  # another kind's chunk, meanwhile
+    assert job in w.open
+    run = await in_read(conn, runs.get, run_id)
+    assert run is not None and run["finished_at"] is None
+    await conn.execute("UPDATE jobs SET run_id = %s WHERE id = %s", (run_id, job))
+    graded.set()
+    assert await chunk
 
 
 # -- the offer -----------------------------------------------------------------------------------
@@ -961,3 +1016,62 @@ async def test_the_offer_estimates_from_the_roles_calls_and_names_unpriced_model
         offer = (await http.get("/api/jobs/reruns/offer", params=params)).json()
     assert offer["estimate"] == pytest.approx(0.004) and offer["missing"] == []
     assert offer["unpriced"] == ["brief: test-brief"]
+
+
+async def test_a_rerun_whose_papers_were_all_graded_counts_them_graded(conn: Session, db, models):
+    """Every paper of the scope already has a verdict under the topic's version: the re-run
+    grades nothing and is done, the job's counts saying all were graded and none failed, as
+    before its chunks ran on the grade step's Service; its run counts only what it did."""
+    for p in (A, B):
+        await graded_before(conn, p, AGENTS.slug, AGENTS.version)
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    done = await in_read(conn, jobs_store.get, job)
+    assert done is not None and models.sent("judge") == []
+    assert (done["state"], done["counts"]) == ("done", {"graded": 2, "grading_failed": 0})
+    (run,) = await rows(conn, "SELECT counts FROM runs WHERE job_id = %s", job)
+    assert {k: v for k, v in run["counts"].items() if k != "calls"} == {"grading_failed": 0}
+
+
+async def test_a_reruns_text_passes_go_through_the_text_pass_steps_service(
+    conn: Session, db, models, monkeypatch
+):
+    """D3: a re-run's chunk works its text passes through the same text-pass step Service as
+    the nightly, on its own scope (its job) and run, under its ceiling (review round 2, finding
+    13)."""
+    await analysed(conn, "incremental", A.id)
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    service, scopes = steps.text_passes, []
+
+    async def watched(*args, **kwargs):
+        scopes.append((kwargs.get("job"), kwargs.get("night"), args[2].gateway.ceiling))
+        return await service(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "text_passes", watched)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A))))
+    assert (await text_pass(conn))["state"] == "done"
+    assert scopes and all(j == job and n is None and c is not None for j, n, c in scopes)
+
+
+async def test_a_reruns_coverage_check_and_cursor_are_under_its_chunks_paper_locks(
+    conn: Session, db, models, monkeypatch
+):
+    """The re-run's chunk reads what it left ungraded and moves its cursor in one write unit
+    under the chunk's papers' locks, so a revision intake commits meanwhile is seen or settles
+    after (review round 1 of the cap, item 9)."""
+    await analysed(conn, "incremental", A.id)
+    await focus_rerun(conn, models, ceiling=1.0)
+    ungraded, held = verdicts_store.ungraded_under, []
+
+    async def under_locks(unit, *args, **kwargs):
+        found = (
+            "SELECT count(*) AS n FROM pg_locks "
+            "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+        )
+        if unit.name.startswith("re-run"):  # the chunk's check, not the grade step's own
+            held.append((await (await unit.execute(found)).fetchone())["n"])
+        return await ungraded(unit, *args, **kwargs)
+
+    monkeypatch.setattr(verdicts_store, "ungraded_under", under_locks)
+    assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert held and all(n > 0 for n in held)

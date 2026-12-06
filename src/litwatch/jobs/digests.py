@@ -1,6 +1,7 @@
 """Digests outside the nightly run: those of a window of days (the restart, a missed night), a
 run of its own, and a failed digest written again at the owner's word, a job's (`jobs.worker`).
-Each is written under the run lock, so no other job writes a digest meanwhile."""
+Each runs under the `digests` admission, which the nightly's digests step holds too, so no other
+job writes a digest meanwhile."""
 
 from __future__ import annotations
 
@@ -33,10 +34,7 @@ async def window(
     (as the nightly run does) so a day of the window does not take their papers. Published ones
     stay. Returns the run id."""
     rules = word.rules(config)
-    async with (
-        db.held("run"),
-        model_run(db, "digests", models=models) as run,
-    ):
+    async with model_run(db, "digests", models=models) as run:
         async with db.read("write digests: taxonomy") as unit:
             tree = await taxonomy_store.load(unit)
         if tree is not None:
@@ -56,7 +54,7 @@ async def again(
     db: DatabaseGate, run: ModelRun, digest_id: int, *, rules: word.Rules
 ) -> tuple[str, str | None]:
     """Write a failed digest of an active topic again now, over the papers due for it now, on
-    the job's run, under the run lock the jobs worker holds: how its job ends, `done` once the
+    the job's run, under the `digests` admission its chunk holds: how its job ends, `done` once the
     digest is published (written now, or meanwhile by another run), else `failed` with why (the
     writer failed again, its topic is no longer active)."""
     async with db.read("digest again") as unit:

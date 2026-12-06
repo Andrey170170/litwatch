@@ -11,13 +11,12 @@ from litwatch import grading, intake
 from litwatch.api import create_app
 from litwatch.archive import ArchiveClient, ArchiveError
 from litwatch.archive.client import listed
-from litwatch.core import FAILED_RUNS, Cause, Fit, Status
+from litwatch.core import FAILED_RUNS, Cause, Fit, Status, Verdict
 from litwatch.core.grading import FIT_DEFINITIONS
 from litwatch.feedback import word
 from litwatch.gates.database import LOCKS, WriteUnit
 from litwatch.intake import atom, oai
 from litwatch.jobs import intake as intake_job
-from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run
 from litwatch.llm import ProviderError
 from litwatch.store import classifications as classifications_store
@@ -43,6 +42,7 @@ from tests.scripted import (
     rows,
 )
 from tests.sessions import Bridge, Session, in_read, in_write
+from tests.working import nightly_run
 
 TOKEN = "s3cret"
 
@@ -400,6 +400,31 @@ async def test_a_grading_whose_topic_was_paused_during_the_call_is_dropped(
     assert await rows(conn, "SELECT 1 FROM outbox WHERE type = 'verdict.recorded'") == []
 
 
+@pytest.mark.parametrize("stopped", ["by its runs", "by a refusal"])
+async def test_a_failed_grading_after_another_stopped_it_records_nothing(
+    conn: Session, models, stopped
+):
+    """Two tries on one paper raced (a nightly step and a job no longer exclude each other):
+    the first's failure stopped the grading. The second's failure, read under the paper's lock,
+    adds no run and leaves the first's refusal standing."""
+    paper = await in_read(conn, papers_store.get, B.id)
+    assert paper is not None
+    runs_, refused = (FAILED_RUNS, False) if stopped == "by its runs" else (1, True)
+    await conn.execute(
+        "INSERT INTO step_failures (paper_id, step, topic, paper_revision, failed_runs, "
+        "last_error, refused, stopped_by_refusal) VALUES (%s, 'grading', %s, %s, %s, 'first', "
+        "%s, %s)",
+        (B.id, FAITH.slug, paper.revision, runs_, ["judge"] if refused else [], refused),
+    )
+    second = grading.Graded(grading.Due(paper, FAITH, "Faithfulness"), error="x", unusable=True)
+    async with settling.change(conn, B.id, cause=Cause.VERDICT) as change:
+        assert await grading.record(change.unit, second) is False
+    (row,) = await rows(
+        conn, "SELECT failed_runs, last_error, stopped_by_refusal FROM step_failures"
+    )
+    assert tuple(row.values()) == (runs_, "first", refused)
+
+
 async def test_a_miss_whose_grading_stopped_is_no_longer_a_candidate(conn: Session, models):
     await night(conn, models)  # A leads to no topic; its pass is done
     await settling.report_miss(conn, A.id, INTERP.slug, Fit.RELATED)
@@ -583,7 +608,7 @@ async def test_a_remembered_refusal_with_its_provider_gone_waits_without_countin
     openrouter_only = scripted_gate(models.respond, LISTED, ("openrouter",))
 
     models.fits[("check", B.title)] = fit("related")
-    run_id = await nightly.run(db, LISTED, fetch=False, models=openrouter_only)
+    run_id = await nightly_run(db, LISTED, fetch=False, models=openrouter_only)
     assert (await in_read(conn, runs.get, run_id))["counts"]["grading_failed"] == 1
     (failure,) = await rows(conn, "SELECT * FROM step_failures WHERE step = 'grading'")
     assert failure["failed_runs"] == 0 and "no credentials" in failure["last_error"]
@@ -697,3 +722,26 @@ async def test_an_answer_that_came_in_is_kept_while_the_other_side_steps_down(
     assert await calls_for(conn, B.id, "check") == CHECKS[:2]
     (v,) = await verdicts(conn, B.id)
     assert v["opinions"]["check"]["model"] == f"openrouter:{CHECKS[1]}"
+
+
+async def test_grading_now_beaten_by_the_nightly_answers_with_the_verdict_that_stands(
+    conn: Session, models, monkeypatch
+):
+    """The nightly records a verdict on the same text after Grade now reset the failure: Grade
+    now's own records nothing, and it answers with the nightly's Fit rather than a 409."""
+    await stuck(conn, models)
+    record = grading.record
+
+    async def nightly_first(unit: WriteUnit, g, **kwargs):
+        nightly = Verdict(
+            paper_id=B.id, topic=FAITH.slug, topic_version=FAITH.version, fit=Fit.CENTRAL,
+            reason="r", opinions={},
+        )  # fmt: skip
+        await verdicts_store.add(unit, nightly)
+        return await record(unit, g, **kwargs)
+
+    monkeypatch.setattr(grading, "record", nightly_first)
+    async with api(conn, models) as client:
+        answer = await client.post(NOW, json={"revision": 1})
+    assert answer.status_code == 200
+    assert answer.json() == {"graded": True, "fit": "central", "error": None}

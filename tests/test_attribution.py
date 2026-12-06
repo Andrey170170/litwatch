@@ -42,18 +42,13 @@ def unattributed(coro):
 
 def entries(db) -> dict[str, Callable[[], Awaitable[object]]]:
     """Each gate entry point that checks its attribution: the Database gate's startup lock, its
-    listening, its run-lock read, its units and held lock; the Model gate's call, ask and
-    journal read."""
+    listening and its units; the Model gate's call, ask and journal read."""
     gate = scripted_gate(lambda role, request: '{"answer": "yes"}', CONFIG)
     request = Request(system="s", user="u", output=Answer)
 
     async def unit(opener) -> object:
         async with opener("unattributed") as unit:
             return (await (await unit.execute("SELECT 1 AS one")).fetchone())["one"]
-
-    async def held() -> object:
-        async with db.held("run"):
-            return 1
 
     async def startup() -> object:
         async with db.startup("migration"):
@@ -66,10 +61,8 @@ def entries(db) -> dict[str, Callable[[], Awaitable[object]]]:
     return {
         "startup": startup,
         "listen": listen,
-        "held_elsewhere": lambda: db.held_elsewhere("run"),
         "read": lambda: unit(db.read),
         "write": lambda: unit(db.write),
-        "held": held,
         "complete": lambda: gate.on().complete("analyse", CONFIG.models.analyse, request),
         "ask": lambda: gate.on().ask("analyse", request),
         "refused_throughout": lambda: gate.on().refused_throughout("analyse", request),
@@ -82,10 +75,8 @@ def entries(db) -> dict[str, Callable[[], Awaitable[object]]]:
     [
         "startup",
         "listen",
-        "held_elsewhere",
         "read",
         "write",
-        "held",
         "complete",
         "ask",
         "refused_throughout",

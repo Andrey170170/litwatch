@@ -156,6 +156,21 @@ async def stopped_between(
     return {r["step"]: r["n"] for r in rows}
 
 
+async def stopped(unit: ReadUnit, paper: Paper, step: Step, runs: int, topic: str = "") -> bool:
+    """Whether `step` stopped on this revision of the paper: `runs` failed runs in a row, or a
+    refusal that stops it. Read under the paper's lock before a failure is recorded: a try
+    that raced the one that stopped it (two nightly steps and jobs no longer exclude each
+    other) adds nothing to a step already left for the owner, nor clears its refusal."""
+    row = await (
+        await unit.execute(
+            "SELECT 1 FROM step_failures WHERE paper_id = %s AND step = %s AND topic = %s "
+            "AND paper_revision = %s AND (failed_runs >= %s OR stopped_by_refusal)",
+            (paper.id, step, topic, paper.revision, runs),
+        )
+    ).fetchone()
+    return row is not None
+
+
 async def waiting(unit: ReadUnit, paper: Paper, step: Step, runs: int, topic: str = "") -> bool:
     """Whether `step` failed at least `runs` runs in a row on this revision of the paper and
     waits for the owner (`ACTIONABLE`). Read in a change of the paper (`word.change`), under its

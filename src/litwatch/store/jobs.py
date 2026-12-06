@@ -27,7 +27,6 @@ from litwatch.store import work
 from litwatch.store.failures import ACTIONABLE
 from litwatch.store.fulltext import STARTED, STUCK, stuck_params
 from litwatch.store.reading import SHOWN_MEMBER
-from litwatch.store.runs import ALIVE
 from litwatch.store.text import stored
 
 # The states each of the Jobs page's groups shows (DESIGN.md, Jobs); `discarded` is hidden.
@@ -38,7 +37,7 @@ ACTIVE = ("tonight", "queued", "running")
 # keeping no run open.
 FIRST = ("process", "digest")
 
-# The work items of jobs' chunks (`jobs.worker`), keyed by the job's id, one running at a time.
+# The work items of jobs' chunks (`jobs.worker`), keyed by the job's id.
 WORK = "job"
 
 # Whether job `j` may run a chunk now, but for its `wake_at`: queued, running (between chunks, or
@@ -77,17 +76,18 @@ async def create(
 
 
 # How a job's chunk is scheduled (`submit`).
-How = Literal["submit", "ensure", "wake"]
+How = Literal["submit", "ensure"]
 
 
 async def submit(unit: WriteUnit, job_id: int, *, how: How = "submit") -> None:
     """Schedule the job's next chunk as its work item if it may run (`_RUNNABLE`), its row locked
     first, then its item's: due when it was queued, so the oldest goes first, or at its
-    `wake_at` when later; those the owner waits on (`FIRST`) before the others. `ensure` leaves
-    an open item as it stands (`store.work.ensure`), as the startup sweep has it; `wake` only
-    brings a pending one forward to when it is due, as the nightly's end does. A write that
-    makes a job runnable from outside its chunk calls it in its unit; the chunk's own writes
-    `arrange`."""
+    `wake_at` when later; of its kind's class (`core.work.job`), which says its lane, its place
+    in line and what it holds: a Process job's and a digest written again in the owner's lane, a
+    re-run's and a replay's in the background, a digest written again holding `digests`, as a
+    nightly does to its end. `ensure` leaves an open item as it stands
+    (`store.work.ensure`), as the startup sweep has it. A write that makes a job runnable from
+    outside its chunk calls it in its unit; the chunk's own writes `arrange`."""
     await _schedule(unit, await _locked(unit, job_id), how)
 
 
@@ -105,12 +105,8 @@ async def _locked(unit: WriteUnit, job_id: int) -> dict[str, Any] | None:
 async def _schedule(unit: WriteUnit, row: dict[str, Any] | None, how: How) -> None:
     if row is None or not row["runnable"]:
         return
-    key = str(row["id"])
-    if how == "wake":
-        await work.bring_forward(unit, WORK, key, row["due"])
-        return
     await (work.ensure if how == "ensure" else work.submit)(
-        unit, job_work(row["kind"]), key, not_before=row["due"]
+        unit, job_work(row["kind"]), str(row["id"]), not_before=row["due"]
     )
 
 
@@ -136,56 +132,23 @@ async def open_ids(unit: ReadUnit) -> list[int]:
     return [r["id"] for r in rows]
 
 
-async def _each(unit: WriteUnit, how: How) -> None:
-    """Schedule the chunk of every job that may run (`submit`), in id order: each job's row,
-    then its item's, so two such units, or one and a chunk's own write, take them in one order."""
-    for job_id in await open_ids(unit):
-        await submit(unit, job_id, how=how)
-
-
 async def release(unit: WriteUnit) -> None:
-    """Submit the chunk of every job that may run, as a nightly closes its run, in the unit that
-    closes it (`jobs.nightly.locked`): one that waited for the nightly runs now, in its place in
-    line, and those on tonight's run go in the queue. Under the `tonight` lock, which putting a
-    job there holds too, each side stamped by the clock after taking it (`queued_at`, the
-    run's `finished_at`): one put there before this unit is released here, one put there after
-    it sees the run closed after it, and waits for the next nightly."""
+    """Submit the chunk of each job on tonight's run that a nightly's close made runnable, in
+    the unit that closes it (`jobs.nightly`). Queued and running jobs are not touched: their
+    chunks have their items, which run during a night too, and a running one's row may be held
+    by its chunk, which may in turn wait for the nightly's row (a re-run's pass submitted under
+    the night) that this unit holds. Under the `tonight` lock, which putting a job there holds
+    too, each side stamped by the clock after taking it (`queued_at`, the run's `finished_at`):
+    one put there before this unit is released here, one put there after it sees the run closed
+    after it, and waits for the next nightly. In id order: each job's row, then its item's."""
     _holds(unit, "tonight")
-    await _each(unit, "submit")
-
-
-async def wake(unit: WriteUnit) -> None:
-    """Bring the waiting chunk of every job that may run forward to when it is due: one a
-    nightly held back (looking again after `jobs.worker.WAIT`, or the run lock taken) goes once
-    the nightly let go of the run lock. Pending items only: a running chunk is left as it is."""
-    await _each(unit, "wake")
-
-
-async def nightly_waits(unit: ReadUnit, *, fires: bool = True) -> bool:
-    """Whether a nightly run is due or running: a nightly run open and alive; a nightly's work
-    item that waits to run (for its time, the run lock, or a retry), or is running and has not
-    closed its run without an error (opening it included, before its run's row exists; its
-    lease lapsed too, as a take-back makes it pending again; a run that failed too, which its
-    item may try again). No job's chunk starts then, and no re-run's pass. An item whose run
-    closed cleanly is running no more: what the nightly held back goes as it closes
-    (`release`). A CLI command's item (`command:nightly`) counts always; a scheduled fire's
-    only with `fires` (the reader's configuration has the schedule on, so its `serve` runs
-    them): a fire no process here runs holds nothing back."""
-    nightly = "(w.kind = 'command:nightly' OR (%(fires)s AND w.kind = 'nightly'))"
-    row = await (
+    rows = await (
         await unit.execute(
-            f"SELECT EXISTS (SELECT 1 FROM work_items w WHERE {nightly} AND w.state = 'pending') "
-            f"OR EXISTS (SELECT 1 FROM work_items w WHERE {nightly} "
-            "AND w.state = 'running' AND NOT EXISTS ("
-            "SELECT 1 FROM runs r WHERE r.lease_token = w.lease_token "
-            "AND r.finished_at IS NOT NULL AND r.error IS NULL)) "
-            "OR EXISTS (SELECT 1 FROM runs r WHERE r.kind = 'nightly' AND r.finished_at IS NULL "
-            f"AND {ALIVE}) AS waits",
-            {"fires": fires},
+            f"SELECT j.id FROM jobs j WHERE j.state = 'tonight' AND {_RUNNABLE} ORDER BY j.id"
         )
-    ).fetchone()
-    assert row is not None  # a SELECT of a value has its row
-    return row["waits"]
+    ).fetchall()
+    for r in rows:
+        await submit(unit, r["id"])
 
 
 @overload

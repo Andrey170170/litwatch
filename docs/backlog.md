@@ -157,8 +157,6 @@ Its own project on top of A6: the labelled query set and goals first, then work 
   - a submission whose commit acknowledgement is lost leaves its item committed and running while the command
     exits without its id: its output's `.item` names it, so a rerun finds it, but a command with no output
     (`nightly`, `fulltext`) has nothing to find it by but `work_items`;
-  - a CLI nightly submitted while a scheduled fire or chunk is admitted: an extra wait or run, the run lock still
-    serializing;
   - overlapping `serve` processes can delete each other's live `workers` row (a registration supersedes every row);
   - a `serve` ends the delivery turns of every integration it does not deliver to (`store.work.UNSERVED`), another
     `serve`'s included, and an event wakes the cursors any `workers` row lists, a dead one's until it is replaced;

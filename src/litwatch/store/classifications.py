@@ -141,3 +141,15 @@ async def current(unit: ReadUnit, paper_id: str) -> dict[str, Any] | None:
             (paper_id,),
         )
     ).fetchone()
+
+
+async def recorded(unit: ReadUnit, paper_id: str, revision: int) -> bool:
+    """Whether the paper's text at `revision` has a classification: a step's write that finds
+    one, under the paper's lock, records nothing (another job's step recorded first)."""
+    row = await (
+        await unit.execute(
+            "SELECT 1 FROM classifications WHERE paper_id = %s AND paper_revision = %s LIMIT 1",
+            (paper_id, revision),
+        )
+    ).fetchone()
+    return row is not None

@@ -12,7 +12,7 @@ from typing import Any
 
 from litwatch import events
 from litwatch.concurrency import bounded
-from litwatch.core import Paper
+from litwatch.core import FAILED_RUNS, Paper
 from litwatch.core.classification import (
     CHOSEN,
     Classified,
@@ -140,7 +140,8 @@ async def _announce(unit: WriteUnit, paper: Paper, primary: str, by_owner: bool)
 async def record(unit: WriteUnit, c: Classification) -> bool:
     """Store one paper's classification, or record its failure, in the unit of a change of the
     paper (`word.change`). Returns False when there was nothing to record: the paper's text
-    changed meanwhile, or it was dismissed.
+    changed meanwhile, it was dismissed, or another job's step classified it first (record
+    once: the answer is dropped, its call perhaps paid twice).
 
     The classifier's memberships replace the paper's earlier ones; the owner's class labels
     stay and outrank them (`core.classification.standing`). The change settles the paper:
@@ -149,7 +150,11 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
     """
     if not await papers_store.still_current(unit, c.paper):
         return False
+    if await store.recorded(unit, c.paper.id, c.paper.revision):
+        return False
     if c.error is not None or c.classified is None or c.model is None:
+        if await failures.stopped(unit, c.paper, "classification", FAILED_RUNS):
+            return False  # another try's failure stopped it meanwhile
         error = c.error or "no answer"
         await failures.failed(
             unit,

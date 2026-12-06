@@ -593,27 +593,9 @@
         "lineCount": 1
       },
       {
-        "rule": "deprecated",
-        "startColumn": 5,
-        "endColumn": 24,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 23,
-        "endColumn": 53,
-        "lineCount": 1
-      },
-      {
         "rule": "not-subscriptable",
         "startColumn": 31,
         "endColumn": 61,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 81,
         "lineCount": 1
       }
     ],
@@ -912,8 +894,8 @@
     "src/litwatch/jobs/worker.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 39,
-        "endColumn": 88,
+        "startColumn": 31,
+        "endColumn": 80,
         "lineCount": 1
       }
     ],
@@ -1134,12 +1116,6 @@
         "rule": "not-subscriptable",
         "startColumn": 11,
         "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 19,
         "lineCount": 1
       },
       {
@@ -1869,12 +1845,6 @@
         "lineCount": 1
       },
       {
-        "rule": "not-subscriptable",
-        "startColumn": 13,
-        "endColumn": 62,
-        "lineCount": 1
-      },
-      {
         "rule": "missing-union-attribute",
         "startColumn": 11,
         "endColumn": 26,
@@ -2118,12 +2088,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 46,
         "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 53,
-        "endColumn": 57,
         "lineCount": 1
       },
       {
@@ -2858,42 +2822,6 @@
         "rule": "not-subscriptable",
         "startColumn": 49,
         "endColumn": 67,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 62,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 62,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 61,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 12,
-        "endColumn": 29,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 31,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 62,
         "lineCount": 1
       },
       {
@@ -4179,12 +4107,6 @@
         "startColumn": 11,
         "endColumn": 62,
         "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 5,
-        "lineCount": 3
       },
       {
         "rule": "not-subscriptable",

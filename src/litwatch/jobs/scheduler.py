@@ -3,31 +3,31 @@ their cron times, in the configured timezone, each fire a work item. Off unless 
 enabled = true`; nothing runs on a schedule before cutover (spec decision 22).
 
 The scheduler only submits. Its Worker (`ScheduleWorker`, the one item of kind `schedule`)
-submits each fire of each job that is due, then waits for the next fire. A fire is due from its
-time until `CATCH_UP` after it, unless a run of its kind that serves it started since
-(`store.runs.last_served`: one the CLI ran that closed without an error, or one of the image
-before the Work gate, which counted by starting): a missed one is submitted late, one missed by
-longer is skipped. Its item's key is the fire's time, which holds for good (`store.work.submit`,
-`lasting`), so a fire is submitted once, however many processes or restarts look at it.
+submits each fire of each job that is due, and the nightly's next fire ahead of its time, then
+waits for the next fire. A fire is due from its time until `CATCH_UP` after it, unless a run of
+its kind that serves it started since (`store.runs.last_served`: one the CLI ran that closed
+without an error, or one of the image before the Work gate, which counted by starting): a missed
+one is submitted late, one missed by longer is skipped. Its item's key is the fire's time, which
+holds for good (`store.work.submit`, `lasting`), so a fire is submitted once, however many
+processes or restarts look at it.
 
-A fire's Worker (`NightlyWorker`, `PublicationsWorker`) runs its job, unless a run served it
-meanwhile (`store.runs.served`): one of its kind started after the fire that closed without an
-error (a nightly run by hand while the fire waited, or the fire's own earlier attempt, only its
-item's end lost). One cut off (the database lost, its process or the service stopped, its close
-failed) served nothing: the fire runs its job again, whose steps take only what is still due.
-A nightly takes the run lock, and one that finds it taken waits `WAIT` and tries again, so it
-stays pending meanwhile; once it lets go of the lock, the chunks it held back are brought
-forward (`jobs.nightly.wake`).
+The nightly's next fire is submitted ahead, its `not_before` the fire's time (docs/plans/
+a3-lanes.md, P3), so a due fire is always a row, with no gap before the scheduler publishes it.
+A fire's item is a parent run in turns (`jobs.nightly`), holding `nightly` and `digests` from
+its first claim to its end (`core.work.DECLARED`). Its first turn runs nothing when a run
+served the fire meanwhile (`store.runs.served`: one of its kind started after the fire that
+closed without an error, a nightly run by hand while the fire waited), or when it came due too
+late, past `CATCH_UP` (its `serve` down), or is no fire of the schedule's expression now
+(changed since it was submitted ahead): `unserved` says why.
 
-A fire's publication and a job chunk's admission are one decision: both take the `fire` lock,
-and a chunk counts a nightly fire due but not published yet as a nightly that waits
-(`unpublished`), so a due nightly goes first, or the chunk does and the nightly waits that
-chunk. An expression that never fires again, or never fired, is left out; the others go on."""
+The publication lookup's fire is submitted as it comes due, and its Worker
+(`PublicationsWorker`) runs it unless a run served it meanwhile. One cut off (the database
+lost, its process or the service stopped) served nothing: the fire runs its job again. An
+expression that never fires again, or never fired, is left out; the others go on."""
 
 from __future__ import annotations
 
 import logging
-from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -36,10 +36,10 @@ from croniter import CroniterBadDateError, croniter
 from litwatch.config import Config
 from litwatch.core.work import NIGHTLY, PUBLICATIONS, WorkClass, WorkItem
 from litwatch.core.work import SCHEDULE as SCHEDULE_WORK
-from litwatch.gates.database import BusyError, DatabaseGate, LeaseLostError, ReadUnit
+from litwatch.gates.database import DatabaseGate, LeaseLostError, WriteUnit
 from litwatch.gates.work import Later, retryable
 from litwatch.jobs import nightly, publications
-from litwatch.jobs.context import UnclosedError
+from litwatch.jobs.orchestrator import Turn
 from litwatch.llm import ModelGate
 from litwatch.publications import Dblp, PublicationSource
 from litwatch.store import runs, work
@@ -47,10 +47,8 @@ from litwatch.store import runs, work
 log = logging.getLogger(__name__)
 
 CATCH_UP = timedelta(hours=6)
-# How long a nightly that finds the run lock taken waits before it tries again.
+# How long the scheduler waits to look again after submitting the fires failed.
 WAIT = timedelta(seconds=30)
-# The longest a fire whose nightly did not close waits to run again (`close_backoff`).
-CLOSE_WAIT_MOST = timedelta(hours=1)
 # The scheduler's own work item: one, which waits for the next fire.
 SCHEDULE = SCHEDULE_WORK.kind
 
@@ -154,34 +152,28 @@ class ScheduleWorker:
             return Later(datetime.now(UTC) + WAIT)
 
     async def fires(self) -> Later:
-        """Submit each job's fire that is due; returns when the next one is (a day on, when
-        none fires again)."""
+        """Submit each job's fire that is due, and the nightly's next one ahead; returns when
+        the next fire is (a day on, when none fires again)."""
         now = datetime.now(self.zone)
         for job in self.todo:
-            # Each fire in a unit of its own: its runs read, its item submitted, at once, under
-            # the lock a chunk's admission takes (`unpublished`).
-            async with self.db.write(f"schedule: {job.kind}", locks=["fire"]) as unit:
+            # Each job in a unit of its own: its runs read, its items submitted, at once.
+            async with self.db.write(f"schedule: {job.kind}") as unit:
                 last = await runs.last_served(unit, job.kind)
                 if (fired := due_fire(job.cron, now, last)) is not None:
-                    found = await work.submit(
-                        unit, job.work, fire_key(fired), not_before=fired, lasting=True
-                    )
+                    found = await _submit(unit, job.work, fired)
                     log.info("scheduler: %s of %s submitted (item %s)", job.kind, fired, found.id)
+                if job.work == NIGHTLY and (ahead := _next(job.cron, now)) is not None:
+                    await _submit(unit, job.work, ahead)
         after = soonest([job.cron for job in self.todo], now)
         return Later(after or datetime.now(UTC) + timedelta(days=1))
 
 
-async def unpublished(unit: ReadUnit, config: Config) -> bool:
-    """Whether the schedule's nightly fire is due but its item is not submitted yet: the
-    scheduler is about to publish it, or late. Read under the `fire` lock, which publishing a
-    fire takes, so a chunk admitted after this read is one the nightly waits."""
-    if not config.schedule.enabled:
-        return False
-    now = datetime.now(config.schedule.zone)
-    cron = config.schedule.nightly
-    if (fired := due_fire(cron, now, await runs.last_served(unit, "nightly"))) is None:
-        return False
-    return not await work.submitted(unit, "nightly", fire_key(fired))
+async def _submit(unit: WriteUnit, job: WorkClass, fired: datetime) -> WorkItem:
+    """The fire's item, due at its time, its key the fire's for good: a nightly's a parent run in
+    turns, holding what the CLI's nightlies hold too (`core.work.DECLARED`)."""
+    return await work.submit(
+        unit, job, fire_key(fired), not_before=fired, lasting=True, turns=job == NIGHTLY
+    )
 
 
 async def _served(db: DatabaseGate, kind: str, item: WorkItem) -> bool:
@@ -190,49 +182,38 @@ async def _served(db: DatabaseGate, kind: str, item: WorkItem) -> bool:
         return await runs.served(unit, kind, datetime.fromisoformat(item.key))
 
 
-class NightlyWorker:
-    """Runs the nightly of each fire, under the run lock, through `models`, the process's
-    Model gate."""
+def unserved(config: Config) -> nightly.Check:
+    """Why a nightly fire's first turn runs nothing, or None: the schedule is off (every `serve`
+    runs the fires, so one a killed `serve` left started goes on, and holds its admission no
+    longer than it runs); a run served it meanwhile (under the `nightly` admission, which every
+    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`; or the
+    schedule's expression no longer fires then."""
 
-    def __init__(self, db: DatabaseGate, config: Config, models: ModelGate) -> None:
-        self.db, self.config, self.models = db, config, models
-
-    async def __call__(self, item: WorkItem) -> Later | None:
-        held = AsyncExitStack()
-        try:
-            await held.enter_async_context(self.db.held("run"))
-        except BusyError:
-            log.info("scheduler: the nightly waits, another job holds the run lock")
-            return Later(datetime.now(UTC) + WAIT)
-        try:
-            async with held:
-                # Decided under the run lock, which every nightly run takes.
-                if not await _served(self.db, "nightly", item):
-                    await nightly.locked(self.db, self.config, models=self.models)
-        except UnclosedError as exc:
-            # Its run did not close, nor release the jobs it held back: the fire is not served,
-            # and runs again after a backoff, its item waiting meanwhile, so no chunk starts
-            # (`store.jobs.nightly_waits`).
-            after = close_backoff(item.attempts)
-            log.warning(
-                "scheduler: the nightly did not close (%s); again in %s", exc.__cause__, after
-            )
-            return Later(datetime.now(UTC) + after)
-        finally:
-            await nightly.wake(self.db)  # the chunks it held back go, the run lock free
+    async def check(turn: Turn) -> str | None:
+        if not config.schedule.enabled:
+            return nightly.OFF
+        fired = datetime.fromisoformat(turn.item.key)
+        if await runs.served(turn.unit, NIGHTLY.kind, fired):
+            return "a run served it"
+        if datetime.now(UTC) - fired > CATCH_UP:
+            return f"due more than {CATCH_UP} ago"
+        last = _last(config.schedule.nightly, fired.astimezone(config.schedule.zone))
+        if last is None or last.astimezone(UTC) != fired.astimezone(UTC):
+            return "no fire of the schedule"
         return None
 
+    return check
 
-def close_backoff(attempts: int) -> timedelta:
-    """How long a fire whose nightly did not close waits before it runs again, after its item's
-    `attempts`: `WAIT`, doubled each attempt, at most `CLOSE_WAIT_MOST`. The run lock's waits
-    count as attempts too, so the doubling is capped before it is taken."""
-    return min(WAIT * 2 ** min(max(attempts - 1, 0), 8), CLOSE_WAIT_MOST)
+
+def nightly_worker(db: DatabaseGate, config: Config, models: ModelGate) -> nightly.NightlyWorker:
+    """The Worker of the nightly's fires (`jobs.nightly.worker`), through `models`, the
+    process's Model gate."""
+    return nightly.worker(db, config, models, unserved(config))
 
 
 class PublicationsWorker:
-    """Looks up the library's publications on `source` (DBLP), for each fire. It calls no model
-    and takes no run lock; one item of its kind runs at a time, the CLI's too."""
+    """Looks up the library's publications on `source` (DBLP), for each fire. It calls no
+    model; one item of its kind runs at a time, the CLI's too."""
 
     def __init__(self, db: DatabaseGate, source: PublicationSource | None = None) -> None:
         self.db = db

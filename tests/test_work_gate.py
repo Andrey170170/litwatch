@@ -17,7 +17,7 @@ import psycopg
 import pytest
 from psycopg.abc import Params
 
-from litwatch.core.work import Hold, ItemState, Mode, Outcome, WorkItem
+from litwatch.core.work import NIGHT_PASS, NIGHTLY, Hold, ItemState, Mode, Outcome, WorkItem
 from litwatch.gates.context import (
     Attribution,
     Work,
@@ -469,6 +469,35 @@ async def test_a_lane_admits_up_to_its_capacity_and_its_admissions_hold_inside_i
     again = await take(gate, kinds)  # the lane has room, and `fulltext 2`'s admission is free
     assert again is not None and (again.kind, again.key) == ("fulltext", "2")
     assert await take(gate, kinds) is None
+
+
+async def test_a_recorded_pass_runs_uncapped_only_while_its_lent_deadline_holds(conn: Session, db):
+    """Four passes fill the passes lane. A pass whose open night record lends a batch deadline
+    ahead starts all the same, in the uncapped sub-lane; one whose record's deadline has passed
+    waits for the lane's room as any pass, as does one whose night has not yet reconciled its
+    passes (`routed`): the take compares the deadline with Postgres's clock as it claims
+    (`store.work._uncapped`)."""
+    gate = WorkGate(db)
+    for n in range(1, 5):
+        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+    for _ in range(4):
+        assert await take(gate, ["fulltext"]) is not None
+    now = datetime.now(UTC)
+    past, ahead = (now - timedelta(minutes=1)).isoformat(), (now + timedelta(hours=1)).isoformat()
+    async with db.write("test: the nights and their records, which never run") as unit:
+        routed = await queue.submit(
+            unit, NIGHTLY, "routed", scope={"routed": True}, turns=True, lasting=True
+        )
+        unrouted = await queue.submit(unit, NIGHTLY, "unrouted", turns=True, lasting=True)
+        for night, key, lent in ((routed, "5", past), (routed, "6", ahead), (unrouted, "7", ahead)):
+            record = {"pass": int(key), "charged": True, "batch_until": lent}
+            await queue.oblige(unit, night.id, NIGHT_PASS, f"{night.id}:pass:{key}", record)
+    await submit(db, "fulltext", "5", admission="fulltext:5", priority=-1)
+    await submit(db, "fulltext", "7", admission="fulltext:7", priority=-1)
+    await submit(db, "fulltext", "6", admission="fulltext:6")
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None and taken.key == "6"
+    assert await take(gate, ["fulltext"]) is None  # the late one and the unrouted one wait
 
 
 async def test_two_processes_claiming_in_one_lane_never_exceed_its_capacity(
@@ -1721,3 +1750,75 @@ async def test_a_stopping_gate_does_not_wait_on_a_submission_holding_its_row(
         ended = await item(conn, submitted.id)
         assert (ended.outcome, ended.error) == (Outcome.FAILED, queue.STOPPED)
     assert len(await (await conn.execute("SELECT id FROM workers")).fetchall()) == 1
+
+
+async def test_an_older_claims_supervisor_leaves_a_newer_claims_cancel_listener(db, monkeypatch):
+    """A step's item is tried again (a lost database), and taken again while the supervisor of
+    its first claim is still exiting: that supervisor removes its own cancel listener, not the
+    one the newer claim put in place, so the owner's cancel still reaches the newer run."""
+    from litwatch.gates import work as work_gate  # noqa: PLC0415
+
+    monkeypatch.setattr(work_gate, "RETRY_FIRST", timedelta(milliseconds=10))
+    found = await submit(db, "nightly:grade", "1:grade")
+    gate, tries, second = WorkGate(db, poll=0.05), [], asyncio.Event()
+
+    async def grading(_: WorkItem) -> None:
+        tries.append(1)
+        if len(tries) == 1:
+            raise psycopg.OperationalError("the server closed the connection unexpectedly")
+        second.set()
+        await asyncio.Event().wait()  # runs until stopped
+
+    real = WorkGate._settle
+
+    async def settle(self, item_, handler, retries) -> None:
+        await real(self, item_, handler, retries)
+        if len(tries) == 1:  # still exiting as the item is taken again
+            await asyncio.wait_for(second.wait(), WAIT)
+
+    runs, older = WorkGate._run, asyncio.Event()
+
+    async def run(self, *args) -> None:
+        first = not older.is_set() and len(tries) == 0
+        try:
+            await runs(self, *args)
+        finally:
+            if first:
+                older.set()  # the first claim's supervisor, its cleanup done
+
+    monkeypatch.setattr(WorkGate, "_settle", settle)
+    monkeypatch.setattr(WorkGate, "_run", run)
+    async with serving(gate, {"nightly:grade": grading}):
+        await asyncio.wait_for(older.wait(), WAIT)
+        assert second.is_set() and found.id in gate._running
+
+
+async def test_a_cancel_and_a_steps_end_take_their_rows_in_one_order(conn: Session, db, other):
+    """Ctrl-C on the CLI's nightly as one of its steps ends: the end holds the step's row, then
+    the parent's for fan-in (`store.work.end`); the cancel takes the parent's open steps first,
+    then the parent's, so the two take turns rather than deadlock (review round 1 of the cap,
+    item 2)."""
+    parent = await submit(db, "command:nightly", "the night", admission="nightly", turns=True)
+    child = await submit(
+        db, "nightly:classify", f"{parent.id}:classify", parent=parent.id, lasting=True
+    )
+    await conn.execute(
+        "UPDATE work_items SET state = 'running', attempts = 1, lease_token = gen_random_uuid(), "
+        "lease_until = now() + interval '1 hour' WHERE id = %s",
+        (child.id,),
+    )
+
+    async def ctrl_c() -> WorkItem | None:
+        async with db.write("test: Ctrl-C") as unit:
+            return await queue.cancel(unit, parent.id)
+
+    async with other.transaction():  # the step's end, between its two locks
+        await other.execute("SELECT 1 FROM work_items WHERE id = %s FOR UPDATE", (child.id,))
+        cancelling = asyncio.create_task(ctrl_c())
+        await asyncio.sleep(0.3)
+        await other.execute("SET LOCAL lock_timeout = '5s'")
+        await other.execute(
+            "SELECT 1 FROM work_items WHERE id = %s FOR NO KEY UPDATE", (parent.id,)
+        )
+    cancelled = await asyncio.wait_for(cancelling, 10)
+    assert cancelled is not None and cancelled.cancel_asked is not None

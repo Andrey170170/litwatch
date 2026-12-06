@@ -192,9 +192,9 @@ async def test_a_nightly_survives_a_serve_restart_and_does_nothing_committed_twi
 ):
     """V6: `litwatch nightly --no-fetch --limit 5` on two papers, through the real pipeline;
     `serve` stops once both classifications have committed, as the first analysis is asked.
-    The item ends saying `serve` stopped; the command says so, waits for the next `serve`, and
-    submits it again, which goes on from what committed: each paper classified once, its run
-    closed, then a second run to its end."""
+    The nightly waits between its turns, its classify step ended and its analyse step given
+    back; the command waits for the next `serve`, where the nightly goes on from its analyse
+    step (A3's P3): each paper classified once, one run, closed once, its cost said once."""
     await settling.save_tree(conn, TREE)
     await in_write(conn, papers_store.upsert, [A, B])
     models = Scripted()
@@ -214,26 +214,27 @@ async def test_a_nightly_survives_a_serve_restart_and_does_nothing_committed_twi
             return pausing.paused.is_set() and n[0]["n"] == 2
 
         await until(classified, "both classifications committed, the first analysis asked")
-    first, *_ = await items(conn, "nightly")
-    assert (first["state"], first["outcome"], first["error"]) == (
-        "ended", "failed", queue.STOPPED
+    (parent,) = await items(conn, "nightly")
+    assert (parent["state"], parent["outcome"]) == ("pending", None) and not cli_task.done()
+    steps = {
+        r["kind"]: r
+        for r in await rows(conn, "SELECT * FROM work_items WHERE parent_id IS NOT NULL")
+    }
+    assert (steps["nightly:classify"]["outcome"], steps["nightly:analyse"]["state"]) == (
+        "done", "pending"
     )  # fmt: skip
-    assert first["attempts"] == 1 and not cli_task.done()
     async with served(db, CONFIG, models=gate()):
         result = await asyncio.wait_for(cli_task, 30)
     assert result.exit_code == 0, result.output
-    first, second = await items(conn, "nightly")
-    assert (second["outcome"], second["attempts"], second["scope"]) == (
-        "done", 1, first["scope"]
-    )  # fmt: skip
-    assert f"item {first['id']}: serve stopped while it ran; submitted again" in result.output
-    assert f"item {second['id']}: command:nightly" in result.output
+    (parent,) = await items(conn, "nightly")
+    assert parent["outcome"] == "done"
+    assert f"item {parent['id']}: command:nightly" in result.output
     classify = Counter(title for step, title in models.asked if step == "classify")
     assert classify == {A.title: 1, B.title: 1}  # nothing committed done twice
-    found = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly' ORDER BY id")
-    assert [r["work_id"] for r in found] == [first["id"], second["id"]]
-    assert all(r["finished_at"] is not None for r in found)  # the first closed as it stopped
-    assert result.output.count(f"run {found[1]['id']}: cost") == 1
+    (run,) = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly'")
+    assert (run["work_id"], run["finished_at"] is not None) == (parent["id"], True)
+    assert run["counts"]["classified"] == 2
+    assert result.output.count(f"run {run['id']}: cost") == 1
 
 
 @pytest.mark.usefixtures("short_leases")
@@ -531,7 +532,7 @@ async def test_a_deep_limit_counts_the_jobs_ended_not_the_passes_awaiting_text(m
     looks: list[int | None] = []
     found = [Counter(awaiting_text=1), Counter(cards_written=1)]
 
-    async def work(db, archive, deep, *, rules, limit, fires, left):
+    async def work(db, archive, deep, *, rules, limit, left):
         looks.append(limit)
         if len(looks) == 2:
             await left("2610.00001")  # as its cut-off job is let go
@@ -666,31 +667,6 @@ async def test_a_follower_waits_out_a_lost_database_from_where_it_was(
         monkeypatch.setattr(queue, "serving", serving)
         await cli._until_served(db, "command:ping")
     assert lost == [1, 2]
-
-
-async def test_a_nightly_whose_close_lost_the_database_ends_as_stopped():
-    """The nightly's close lost the database (`UnclosedError` from a lost connection): the item
-    ends as `serve` stopped under it, so its command submits it again; any other failure to close
-    fails it."""
-    import psycopg  # noqa: PLC0415
-
-    from litwatch.gates.work import retryable  # noqa: PLC0415
-    from litwatch.jobs.context import UnclosedError  # noqa: PLC0415
-
-    item = WorkItem(1, "command:nightly", "k", "k", ItemState.RUNNING, datetime.now(UTC), 1,
-                    {"fetch": False, "days": None, "limit": 5, "digests": False})  # fmt: skip
-    s = commands.Serving(cast(Any, None), Config(), cast(Any, None))
-    for cause, stops in ((psycopg.OperationalError("lost"), True), (ValueError("bad"), False)):
-
-        async def run(*args, cause=cause, **kwargs):
-            raise UnclosedError(7, None) from cause
-
-        with pytest.MonkeyPatch.context() as m:
-            m.setattr(commands.nightly_job, "run", run)
-            with pytest.raises(Exception) as raised:
-                await commands._nightly(s, item, cast(Any, None))
-        assert retryable(raised.value) == stops
-        assert isinstance(raised.value, UnclosedError) != stops
 
 
 async def test_a_command_on_a_blank_database_says_to_start_serve(

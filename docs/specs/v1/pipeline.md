@@ -272,8 +272,8 @@ pass that reads the same text for the same revision again, with the same title, 
 version that changed none of them), asks the identical question, which the gateway answers from its journal at no cost ([models.md](models.md), the gateway). A
 running pass holds a lease (default 30 minutes; in a batching nightly run, until 30 minutes past the deadline's own 30, covering the cancelled
 batches and the normal calls after them); when the lease
-runs out, because the worker died, the pass goes back to ready, and a nightly holding the run lock takes back at once
-those a dead nightly held ([models.md](models.md), batches).
+runs out, because the worker died, the pass goes back to ready; the pass's own work item takes back at once the
+longer claim a dead batching run left on it ([models.md](models.md), batches).
 
 **A Deep pass** is one per paper, open until done, and not tied to a revision: it records the revision and text it
 read when it submits, and its card is labelled with them (section 8). The owner's request takes over an automatic pass

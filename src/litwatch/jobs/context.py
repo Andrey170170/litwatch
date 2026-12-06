@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,14 +14,11 @@ from typing import Any
 
 from litwatch import llm
 from litwatch.config import Config
-from litwatch.gates.database import DatabaseGate, Named, WriteUnit
+from litwatch.gates.database import DatabaseGate, Named
 from litwatch.store import runs
 from litwatch.store.calls import EVAL, CallJournal, tally
 
 log = logging.getLogger(__name__)
-
-# What a job writes in the unit that closes its run, and the locks that unit takes for it.
-Closing = tuple[Callable[[WriteUnit], Awaitable[None]], Sequence[Named]]
 
 
 def model_gate(db: DatabaseGate, config: Config) -> llm.ModelGate:
@@ -45,17 +42,6 @@ class RunRecord:
         self.counts[name] = self.counts.get(name, 0) + n
 
 
-class UnclosedError(RuntimeError):
-    """A run whose close carries a write (`closing`) did not close: that unit failed, so
-    neither the run's end nor its write stands. Raised from the close's error, in place of the
-    job's own when the job failed first (`failure`), so its caller knows the run is still open
-    and the write left to do: the scheduled nightly tries its fire again."""
-
-    def __init__(self, run_id: int, failure: BaseException | None) -> None:
-        super().__init__(f"run {run_id} did not close; its jobs wait for it")
-        self.run_id, self.failure = run_id, failure
-
-
 @asynccontextmanager
 async def run_record(
     db: DatabaseGate,
@@ -63,35 +49,30 @@ async def run_record(
     *,
     window: tuple[datetime, datetime] | None = None,
     job_id: int | None = None,
-    closing: Closing | None = None,
     tallied: bool = False,
 ) -> AsyncIterator[RunRecord]:
     """Open a run, alive while the work item it runs in holds its lease (`store.runs.ALIVE`),
     and close it with what the job recorded on it and the error that ended it, whatever happens
-    inside, a cancelled job included. Each is a unit of its own; `closing` is written in the
-    closing one, under its locks, so it stands or falls with the run's end (the nightly's
-    release of the jobs it held back): when that unit fails, `UnclosedError` is raised. A run
-    that calls models (`tallied`) closes with its cost and calls by role from its journal's
-    rows, under its `retally` lock (`store.calls.tally`)."""
+    inside, a cancelled job included. Each is a unit of its own. A run that calls models
+    (`tallied`) closes with its cost and calls by role from its journal's rows, under its
+    `retally` lock (`store.calls.tally`)."""
     async with db.write(f"open {kind} run") as unit:
         run_id = await runs.start(unit, kind, *(window or (None, None)), job_id=job_id)
     record = RunRecord(run_id)
-    failure: BaseException | None = None
+    failed = False
     try:
         yield record
     except BaseException as exc:
-        failure = exc
+        failed = True
         record.fields["error"] = _error(exc)
         raise
     finally:
         try:
-            await _finish(db, record, closing, tallied)
-        except BaseException as exc:
+            await _finish(db, record, tallied)
+        except BaseException:
             # A failure here after the job's (a cancellation included) is logged, so the job's
-            # error is the one recorded and raised; but not a close that carried a write.
-            if closing is not None and isinstance(exc, Exception):
-                raise UnclosedError(record.run_id, failure) from exc
-            if failure is None:
+            # error is the one recorded and raised.
+            if not failed:
                 raise
             log.exception("run %s: closing it failed after the job did", record.run_id)
 
@@ -104,17 +85,12 @@ def _error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-async def _finish(
-    db: DatabaseGate, record: RunRecord, closing: Closing | None, tallied: bool
-) -> None:
-    write, locks = closing or (None, ())
+async def _finish(db: DatabaseGate, record: RunRecord, tallied: bool) -> None:
     retally: list[Named] = [("retally", record.run_id)] if tallied else []
-    async with db.write("close run", locks=[*locks, *retally]) as unit:
+    async with db.write("close run", locks=retally) as unit:
         await runs.finish(unit, record.run_id, counts=record.counts, **record.fields)
         if tallied:
             await tally(unit, record.run_id)
-        if write is not None:
-            await write(unit)
 
 
 @dataclass
@@ -154,6 +130,14 @@ class ModelRun:
         self.began = None
 
 
+def on_run(db: DatabaseGate, models: llm.ModelGate, run_id: int) -> ModelRun:
+    """A model run on the open run `run_id`, which another opened and closes (a nightly's,
+    which its parent owns): its calls journalled on it, its counts kept here for the caller to
+    report (a step's result)."""
+    journal = CallJournal(db, run_id)
+    return ModelRun(RunRecord(run_id), models.on(journal), journal)
+
+
 @asynccontextmanager
 async def model_run(
     db: DatabaseGate,
@@ -162,14 +146,11 @@ async def model_run(
     models: llm.ModelGate,
     window: tuple[datetime, datetime] | None = None,
     job_id: int | None = None,
-    closing: Closing | None = None,
 ) -> AsyncIterator[ModelRun]:
-    """A run record (`run_record`, with `closing`) whose calls go through `models`, the
-    process's Model gate, journalled on the run, each in units of its own on `db`; it closes
-    with their cost and counts by role."""
-    async with run_record(
-        db, kind, window=window, job_id=job_id, closing=closing, tallied=True
-    ) as record:
+    """A run record (`run_record`) whose calls go through `models`, the process's Model gate,
+    journalled on the run, each in units of its own on `db`; it closes with their cost and
+    counts by role."""
+    async with run_record(db, kind, window=window, job_id=job_id, tallied=True) as record:
         # An evaluation run writes its own tables only (AGENTS.md): no provider observations.
         journal = CallJournal(db, record.run_id, observes=kind != EVAL)
         yield ModelRun(record, models.on(journal), journal)

@@ -313,6 +313,14 @@ async def revision(unit: ReadUnit, paper_id: str) -> int:
     return row["revision"] if row else 1
 
 
+async def revisions(unit: ReadUnit, ids: list[str]) -> dict[str, int]:
+    """The revision of each of the papers `ids` stored."""
+    rows = await (
+        await unit.execute("SELECT id, revision FROM papers WHERE id = ANY(%s)", (ids,))
+    ).fetchall()
+    return {r["id"]: r["revision"] for r in rows}
+
+
 async def still_current(unit: WriteUnit, paper: Paper) -> bool:
     """Whether a result about `paper` may still be recorded: the stored paper has the same text
     (revision) and has not been dropped (dismissed or withdrawn). Call it inside the recording

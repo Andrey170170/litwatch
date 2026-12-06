@@ -505,17 +505,27 @@ def _opened(call: CallStart) -> Usage:
     return Usage(model=call.model, via=call.via, effort=call.effort)
 
 
+# A call's row that counts as a call: answered, failed, or out in a provider's batch. A row
+# opened and never sent (its batch only staged) nor answered, which an attempt killed meanwhile
+# leaves, costs nothing and counts nothing; the attempt tried again asks on rows of its own.
+_SENT = (
+    "(responded_at IS NOT NULL OR error IS NOT NULL "
+    "OR (batch_id IS NOT NULL AND batch_id NOT LIKE 'staged:%%'))"  # `llm.batches.STAGED`
+)
+
+
 async def tally(unit: WriteUnit, run_id: int) -> None:
-    """Set the run's cost, and its calls and cost by role, from its calls' rows as they stand:
-    under the run's `retally` lock, which the unit holds, so a tally that waited for another
-    sees what that one saw and more."""
+    """Set the run's cost, and its calls and cost by role, from its calls' rows as they stand
+    (those sent, `_SENT`): under the run's `retally` lock, which the unit holds, so a tally that
+    waited for another sees what that one saw and more."""
     await unit.execute(
         "UPDATE runs SET cost = t.cost, counts = jsonb_set(counts, '{calls}', t.calls) "
         "FROM (SELECT round(coalesce(sum(cost), 0)::numeric, 4) AS cost, "
         "coalesce(jsonb_object_agg(operation, jsonb_build_object('calls', calls, "
         "'cost', cost)), '{}') AS calls FROM (SELECT operation, count(*) AS calls, "
         "coalesce(sum((usage->>'cost')::numeric), 0)::float AS cost FROM inference_calls "
-        "WHERE run_id = %(run)s GROUP BY operation) roles) t WHERE runs.id = %(run)s",
+        f"WHERE run_id = %(run)s AND {_SENT} GROUP BY operation) roles) t "
+        "WHERE runs.id = %(run)s",
         {"run": run_id},
     )
 

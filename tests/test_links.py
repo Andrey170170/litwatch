@@ -34,7 +34,7 @@ from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Done, Later
 from litwatch.intake import batch
 from litwatch.integrations.deep import Deep, DeepClient
-from litwatch.jobs import nightly
+from litwatch.jobs import steps
 from litwatch.jobs.context import model_run
 from litwatch.links import adapter
 from litwatch.links import worker as worker_module
@@ -336,7 +336,7 @@ async def test_a_failed_find_fails_its_item_with_its_cost_and_the_next_nightly_f
         # A Process chunk's analysis of other papers does not retry it; the nightly does.
         with spending(deadline=datetime.now(UTC) + timedelta(hours=1)):
             async with model_run(db, "job", models=models.gate(SERVED)) as run:
-                await nightly.analyse(db, SERVED, run, ids=["2601.99999"])
+                await steps.analyse(db, SERVED, run, ids=["2601.99999"])
         assert len(await finds(held)) == 1
         await night(db, held)
         await until(all_ended(held, 2), "the second find ends")

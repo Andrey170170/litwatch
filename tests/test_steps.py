@@ -19,7 +19,6 @@ from litwatch.core import FAILED_RUNS, Cause, Paper
 from litwatch.core.budget import CallStart
 from litwatch.gates.database import WriteUnit
 from litwatch.jobs import context as job_context
-from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run, run_record
 from litwatch.llm import ModelGate, ProviderError, Usage
 from litwatch.store import classifications as classifications_store
@@ -44,6 +43,7 @@ from tests.scripted import (
     rows,
 )
 from tests.sessions import Session, in_read, in_write
+from tests.working import nightly_run
 
 
 @pytest.fixture
@@ -331,10 +331,11 @@ async def test_a_retry_that_did_not_count_still_comes_after_new_papers(conn: Ses
     ]
 
 
-async def test_a_failing_record_stops_every_call_before_the_run_closes(
+async def test_a_failing_record_stops_every_call_and_the_night_names_its_step(
     conn: Session, db, models, monkeypatch
 ):
-    """B's call never returns; recording A fails. The run must not end with B still asking."""
+    """B's call never returns; recording A fails. The classify step fails without B still
+    asking, and the night goes on: its run closes done, its error naming the step."""
     stalled, cancelled = asyncio.Event(), []
 
     class Stalling(ScriptedProvider):
@@ -356,11 +357,19 @@ async def test_a_failing_record_stops_every_call_before_the_run_closes(
         raise RuntimeError("the database went away")
 
     monkeypatch.setattr(classification, "record", boom)
-    with pytest.raises(RuntimeError):
-        await nightly.run(db, CONFIG, fetch=False, models=gate)
+    await nightly_run(db, CONFIG, fetch=False, models=gate)
     assert cancelled == [B.id]
     (run,) = await rows(conn, "SELECT error, finished_at FROM runs")
-    assert run["finished_at"] and "the database went away" in run["error"]
+    assert run["finished_at"]
+    assert run["error"] == "classify failed: RuntimeError: the database went away"
+    steps = await rows(conn, "SELECT kind, outcome FROM work_items WHERE parent_id IS NOT NULL")
+    assert {s["kind"]: s["outcome"] for s in steps} == {
+        "nightly:classify": "failed",
+        "nightly:analyse": "done",
+        "nightly:grade": "done",
+        "nightly:passes": "done",
+        "nightly:digests": "done",
+    }
 
 
 @pytest.mark.parametrize(

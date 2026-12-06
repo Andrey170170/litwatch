@@ -33,14 +33,12 @@ def _record(run: RunRecord, result: intake.IntakeResult) -> None:
 
 
 async def run(db: DatabaseGate, config: Config, days: int | None = None) -> intake.IntakeResult:
-    """Harvest the window ending now and record the run, under the run lock. An incomplete
-    harvest is not an error: the gap stays open in the checkpoints and the next run retries it."""
+    """Harvest the window ending now and record the run, its item holding `nightly`
+    (`core.work.DECLARED`), so never beside a nightly. An incomplete harvest is
+    not an error: the gap stays open in the checkpoints and the next run retries it."""
     until = datetime.now(UTC)
     since = until - timedelta(days=days or config.intake.window_days)
-    async with (
-        db.held("run"),
-        run_record(db, "intake", window=(since, until)) as record,
-    ):
+    async with run_record(db, "intake", window=(since, until)) as record:
         result = await intake.collect(
             db,
             config.intake.categories,
@@ -69,15 +67,12 @@ async def catalog_from(
     report: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Run only the catalog pass (`intake.catalog`), from `since` at the latest, and record the
-    run, under the run lock; its outcome is under `catalog` in the run's intake details."""
+    run, never beside a nightly; its outcome is under `catalog` in the run's intake details."""
     archive = archive_integration.harvester(config)
     if archive is None:
         raise ValueError("the catalog pass is off: set harvest = true under [integrations.archive]")
     window = (datetime.combine(since, time.min, UTC), datetime.now(UTC))
-    async with (
-        db.held("run"),
-        run_record(db, "intake", window=window) as record,
-    ):
+    async with run_record(db, "intake", window=window) as record:
         await catalog.lower(db, since)
         with XmlClient() as client:
             done = await catalog.run(
@@ -95,15 +90,13 @@ async def from_archive(
     until: date,
 ) -> intake.IntakeResult:
     """Read the papers first submitted from `since` to `until` (both inclusive) in the
-    configured categories from the archive, and record the run, under the run lock."""
+    configured categories from the archive, and record the run, never beside a nightly (as
+    serve runs it)."""
     window = (
         datetime.combine(since, time.min, UTC),
         datetime.combine(until + timedelta(days=1), time.min, UTC),
     )
-    async with (
-        db.held("run"),
-        run_record(db, "intake", window=window) as record,
-    ):
+    async with run_record(db, "intake", window=window) as record:
         result = await archive_intake.collect(
             db, client, config.intake.categories, since, until, rules=word.rules(config)
         )

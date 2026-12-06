@@ -169,3 +169,15 @@ async def abstract_gists(unit: ReadUnit, ids: list[str]) -> dict[str, str]:
         )
     ).fetchall()
     return {r["paper_id"]: r["text"] for r in rows}
+
+
+async def recorded(unit: ReadUnit, paper_id: str, revision: int) -> bool:
+    """Whether the paper's text at `revision` has an analysis: a step's write that finds one,
+    under the paper's lock, records nothing (another job's step recorded first)."""
+    row = await (
+        await unit.execute(
+            "SELECT 1 FROM analyses WHERE paper_id = %s AND paper_revision = %s LIMIT 1",
+            (paper_id, revision),
+        )
+    ).fetchone()
+    return row is not None

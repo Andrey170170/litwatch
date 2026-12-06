@@ -13,11 +13,12 @@ bodies:
                                 (results only: an evaluation's answers, its reservations)
 
 `serve` serves the commands it can run (`kinds`): one it cannot (no archive, no deep service, no
-catalog pass) the command refuses. An item whose run lock is taken waits (`Later`) and runs
-then. Each item has one attempt (`store.work.once`): one `serve` stopped under, or that lost
-the database, ends failed (`STOPPED`), and the command submits a fresh one, which goes on
-from what the first committed (the nightly's steps, the passes done, an evaluation's files).
-A `--limit` holds for one item."""
+catalog pass) the command refuses. Each item has one attempt (`store.work.tried_once`): one
+`serve` stopped under, or that lost the database, ends failed (`STOPPED`), and the command
+submits a fresh one, which goes on from what the first committed (the passes done, an
+evaluation's files). A `--limit` holds for one item. The nightly (`command:nightly`) is no
+handler here: it is a parent run in turns by `jobs.nightly`, which `serve` registers whatever
+the schedule; a restart resumes it, its steps and its wait, as the same item."""
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -39,15 +40,14 @@ from litwatch.core import Paper, Taxonomy
 from litwatch.core.work import WorkItem
 from litwatch.feedback import word
 from litwatch.fulltext import deep as deep_passes
-from litwatch.gates.database import BusyError, DatabaseGate
-from litwatch.gates.work import Done, Later, Worker, retryable
+from litwatch.gates.database import DatabaseGate
+from litwatch.gates.work import Done, Later, Worker
 from litwatch.integrations import archive as archive_integration
 from litwatch.integrations.deep import Deep
 from litwatch.jobs import digests as digests_job
 from litwatch.jobs import intake as intake_job
-from litwatch.jobs import nightly as nightly_job
 from litwatch.jobs import publications as lookups
-from litwatch.jobs.context import UnclosedError, run_record
+from litwatch.jobs.context import run_record
 from litwatch.llm import ModelGate, Request
 from litwatch.publications import PublicationSource
 from litwatch.store import papers as papers_store
@@ -58,8 +58,6 @@ from litwatch.store.calls import EVAL, CallJournal
 log = logging.getLogger(__name__)
 
 PREFIX = "command:"
-# How long an item that finds the run lock taken waits before it tries again.
-WAIT = timedelta(seconds=30)
 
 
 def kind(name: str) -> str:
@@ -138,11 +136,7 @@ class CommandWorker:
 
     async def __call__(self, item: WorkItem) -> Done | Later:
         handler, _ = HANDLERS[item.kind.removeprefix(PREFIX)]
-        try:
-            return await handler(self.serving, item, Output(self.serving.db, item))
-        except BusyError:
-            log.info("command: %s waits, another job holds the run lock", item.kind)
-            return Later(datetime.now(UTC) + WAIT)
+        return await handler(self.serving, item, Output(self.serving.db, item))
 
 
 # -- the pipeline's commands ----------------------------------------------------------------------
@@ -159,23 +153,6 @@ async def _ran(db: DatabaseGate, run_id: int, *bodies: dict[str, Any]) -> Done:
         run = await runs.get(unit, run_id)
     assert run is not None  # the run this item opened
     return finished(*bodies, *_record(run))
-
-
-async def _nightly(s: Serving, item: WorkItem, out: Output) -> Done:
-    """`litwatch nightly`. A run that did not close fails the item: its command says so; one
-    whose close lost the database ends as stopped (the lost database raised), so its command
-    submits it again."""
-    o = item.scope
-    try:
-        run_id = await nightly_job.run(
-            s.db, s.config, models=s.models, fetch=o["fetch"], days=o["days"],
-            limit=o["limit"], with_digests=o["digests"],
-        )  # fmt: skip
-    except UnclosedError as exc:
-        if exc.__cause__ is not None and retryable(exc.__cause__):
-            raise exc.__cause__ from exc
-        raise
-    return await _ran(s.db, run_id)
 
 
 async def _digests(s: Serving, item: WorkItem, out: Output) -> Done:
@@ -267,7 +244,7 @@ async def _deep(s: Serving, item: WorkItem, out: Output) -> Done:
             break
         found = await deep_passes.work(
             s.db, s.archive, s.deep, rules=word.rules(s.config),
-            limit=None if limit is None else limit - worked, fires=s.config.schedule.enabled,
+            limit=None if limit is None else limit - worked,
             left=goes_on,
         )  # fmt: skip
         await out.data(dict(found))
@@ -473,7 +450,6 @@ def _deep_served(s: Serving) -> bool:
 
 # Each command by name: its handler, and whether `serve` can run it.
 HANDLERS: Mapping[str, tuple[Handler, Callable[[Serving], bool]]] = {
-    "nightly": (_nightly, _always),
     "digests": (_digests, _always),
     "intake": (_intake, _always),
     "intake-catalog": (_catalog, _harvests),
@@ -487,3 +463,6 @@ HANDLERS: Mapping[str, tuple[Handler, Callable[[Serving], bool]]] = {
     "briefs": (_briefs, _archived),
     "ladders": (_ladders, _always),
 }
+
+# The commands whose item is a parent run in turns (`jobs.orchestrator`).
+TURNS = ("nightly",)

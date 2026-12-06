@@ -32,6 +32,7 @@ from litwatch.store import fulltext as fulltext_store
 from litwatch.store import integrations as integrations_store
 from litwatch.store import papers as papers_store
 from litwatch.store import taxonomy as taxonomy_store
+from litwatch.store import verdicts as verdicts_store
 
 router = protected("/api/settings")
 
@@ -457,7 +458,8 @@ async def grade_now(
     """A grading failed three runs in a row on this text: grade it now, as a run of its own.
     It counts as the first of three more runs. Until it is recorded the grading stays a pending
     failure, so a request cut short leaves it to the next nightly run; 409 when the paper's text
-    changed, it was dismissed or the topic was paused while it was graded."""
+    changed, it was dismissed or the topic was paused while it was graded. One whose verdict
+    another grading (the nightly's) recorded first on the same text answers with its Fit."""
     # The topic is read under the taxonomy lock, shared, in the change that resets the count.
     async with word.change(
         db, paper_id, cause=Cause.OWNER, rules=rules, name="grade now: reset"
@@ -484,7 +486,11 @@ async def grade_now(
                 recorded = await grading.record(done.unit, g)
             if recorded:
                 run.add("graded" if g.verdict is not None else "grading_failed")
-    if not recorded:
+    if not recorded:  # another grading (the nightly's) recorded first: its verdict stands
+        async with db.read("grade now: the verdict that stands") as unit:
+            fit = await verdicts_store.standing(unit, paper.id, topic, paper.revision)
+        if fit is not None:
+            return GradedOut(graded=True, fit=fit)
         raise HTTPException(
             status_code=409, detail="the paper's text changed, or the topic was paused, meanwhile"
         )

@@ -198,7 +198,10 @@ async def test_settings_refuse_what_does_not_exist(client):
 
 
 async def _classify(conn: Session, paper, probabilities, primary):
-    """Record a classification as the nightly step would, with the memberships it makes."""
+    """Record a classification as the nightly step would, with the memberships it makes. The
+    paper's earlier classifications of its text go first, the owner's class labels staying: a
+    text classified already is due for no classifier (record once), and each call here stands
+    for a fresh answer."""
     from litwatch import classification
     from litwatch.core.classification import Classified, memberships
 
@@ -211,6 +214,10 @@ async def _classify(conn: Session, paper, probabilities, primary):
         memberships=memberships(TREE, found, paper.title, paper.abstract),
         response={"probabilities": probabilities},
         model="m",
+    )
+    await conn.execute(
+        "DELETE FROM classifications WHERE paper_id = %s AND paper_revision = %s",
+        (paper.id, paper.revision),
     )
     async with settling.change(conn, paper.id, cause=Cause.VERDICT) as change:
         assert await classification.record(change.unit, c)

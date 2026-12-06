@@ -18,7 +18,17 @@ from pydantic import BaseModel, Field
 from litwatch import events
 from litwatch.concurrency import bounded
 from litwatch.config import Grading
-from litwatch.core import Depth, Fit, Opinion, Paper, Status, Taxonomy, Topic, Verdict
+from litwatch.core import (
+    FAILED_RUNS,
+    Depth,
+    Fit,
+    Opinion,
+    Paper,
+    Status,
+    Taxonomy,
+    Topic,
+    Verdict,
+)
 from litwatch.core.grading import FIT_DEFINITIONS, grading_topics
 from litwatch.core.grading import grade as derived
 from litwatch.gates.database import ReadUnit, WriteUnit
@@ -275,18 +285,26 @@ async def due(
     return due, passes
 
 
-async def record(unit: WriteUnit, g: Graded) -> bool:
+async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool:
     """Store one grading with `verdict.recorded`, or record its failure, in the unit of a
     change of the paper (`word.change`), which settles it: its effective grade, rarity and
     library state follow. Returns False when there was nothing to record: the paper's text
-    changed meanwhile, it was dismissed, or the topic is no longer active (paused during the
-    call: a paused topic grades nothing)."""
+    changed meanwhile, it was dismissed, the topic is no longer active (paused during the
+    call: a paused topic grades nothing), or another job's grading recorded a verdict first
+    (record once): one on the paper's text, or `versioned`, a re-run's, one under the topic's
+    version it graded; or, for a failure, another's failure stopped the grading meanwhile
+    (`failures.stopped`)."""
     paper, slug = g.due.paper, g.due.topic.slug
     if not await papers_store.still_current(unit, paper):
         return False
     if slug not in {t.slug for t in await taxonomy_store.topics(unit, Status.ACTIVE)}:
         return False
+    version = g.due.topic.version if versioned else None
+    if await store.recorded(unit, paper.id, slug, paper.revision, version):
+        return False
     if g.verdict is None:
+        if await failures.stopped(unit, paper, "grading", FAILED_RUNS, topic=slug):
+            return False
         error = g.error or "no answer"
         await failures.failed(
             unit,

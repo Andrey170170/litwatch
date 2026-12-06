@@ -165,18 +165,20 @@ service's workers, the CLI's other commands and a nightly started outside that w
   answered); the answers are kept, and the cancelled requests are sent as normal calls, as is everything the run asks
   after the deadline. A batch still cancelling 30 minutes after the deadline has its unanswered requests sent as normal
   calls all the same, at the risk of paying twice for some.
-- **A run started again.** The run lock means no other nightly runs, so a nightly that takes it takes back the leases
-  of the automatic full-text passes a dead run held (pipeline.md, section 6), asks their calls again (which attach to
-  the open batches), and waits, before the digests, for the passes queued since the night's first run started. The
+- **A run started again.** One nightly runs at a time (its parent holds `nightly` from its first turn to its end),
+  and one whose process died goes on from its parent's turns at the next `serve`: each automatic full-text pass it
+  took on is taken back at once by its own work item from the claim the dead run held (pipeline.md,
+  section 6), which asks its calls again (they attach to the open batches); the digests wait for the passes queued
+  since the night's first run started. The
   batches a dead process left open are taken over once by the process's one Model gate (architecture.md): as
   `serve` starts, or, for one whose item's lease was still live then (a restart within it), once that lease lapses
   unrenewed. Inside the night's window they are waited for until its deadline, so a nightly run again that night
   shares them; outside it they are settled as at a deadline, cancelled at once and waited for (at most 30
   minutes), their answers kept, and what is asked again is sent as normal calls.
-- **The owner's actions during a nightly.** While a nightly holds the run lock, the service's full-text worker leaves
-  automatic passes to it and works only the passes the owner asked for ("run it now", "Use the PDF"), with its gateway
-  without batching; the nightly does not claim those. A pass the owner's word queues meanwhile (a label that makes a
-  paper central) is automatic: the nightly takes it, batched.
+- **The owner's actions during a nightly.** The passes the owner asked for ("run it now", "Use the PDF") run beside a
+  nightly as normal calls: the night takes them on without its batch deadline. A pass the owner's word queues
+  meanwhile (a label that makes a paper central) is automatic: the night takes it on with its batch deadline,
+  batched.
 - **Providers.** Batching is a provider capability (submit, poll, cancel, results with usage per call). `anthropic`
   and `openai` (the Batch API, also at half price) have it; a role on a provider without it is sent as normal calls in
   any job. An OpenAI batch holds one model's requests, so a step whose calls go to two models is two batches. Its

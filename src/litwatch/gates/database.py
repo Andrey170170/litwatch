@@ -15,9 +15,9 @@ without it. So does a unit, a session lock or a model call that knows nothing of
 (`attributed_call`: no `gates.context.attributed` around it).
 
 A write unit names its locks when it opens and the gate takes them in one order: the taxonomy,
-then papers by id, then the other locks as `REGISTRY` lists them. The session locks held across
-network calls (`HELD_ACROSS_CALLS`) are not units: `db.held` keeps each on a connection of its
-own, outside the pool; so does `db.startup` the migration lock, and `db.listen` the Work gate's
+then papers by id, then the other locks as `REGISTRY` lists them. No lock is held across
+network calls (`HELD_ACROSS_CALLS` is empty since A3 removed the run lock). `db.startup` keeps
+the migration lock on a connection of its own, outside the pool, and `db.listen` the Work gate's
 LISTEN.
 
 The pool is shared out (`Shares`), so no class of unit can make another wait toward the
@@ -104,21 +104,9 @@ class PoolTimeoutError(RuntimeError):
     opening made none in that time."""
 
 
-class BusyError(RuntimeError):
-    """Another session holds the session lock asked for."""
-
-
 class LeaseLostError(RuntimeError):
     """A write unit was opened for a work item whose lease the task no longer holds: it
     expired, or the item was taken back."""
-
-
-@dataclass(frozen=True)
-class Hold:
-    """A session lock `DatabaseGate.held` took: its name, and the backend that holds it."""
-
-    name: str
-    pid: int
 
 
 # -- the lock registry -----------------------------------------------------------------------------
@@ -130,12 +118,11 @@ class Lock:
     lock is taken for (`arg`): a text, hashed by `hashtext`, or an integer as it is.
 
     `scope` says how long it is held: `unit` to the end of the write unit that named it,
-    `session` until its holder lets go (`DatabaseGate.held`), `startup` while a process
-    starts."""
+    `startup` while a process starts."""
 
     name: str
     key: int
-    scope: Literal["unit", "session", "startup"]
+    scope: Literal["unit", "startup"]
     arg: Literal["text", "int"] | None = None
 
 
@@ -157,22 +144,17 @@ REGISTRY: tuple[Lock, ...] = (
     # Putting jobs on tonight's run, and a nightly releasing them as it closes its run, so one
     # of the two sees the other (`store.jobs.release`).
     Lock("tonight", 7213918, "unit"),
-    # Publishing a nightly fire and admitting a job's chunk, so a due nightly and a chunk are
-    # one decision (`jobs.scheduler.unpublished`).
-    Lock("fire", 7213919, "unit"),
     # One retally of a run's totals at a time, by run id.
     Lock("retally", 7213912, "unit", "int"),
-    # One job that changes pipeline state at a time.
-    Lock("run", 7213911, "session"),
     # Migrations, applied by one process at a time as it starts.
     Lock("migration", 7213910, "startup"),
 )
 LOCKS = {lock.name: lock for lock in REGISTRY}
 _ORDER = {lock.name: position for position, lock in enumerate(REGISTRY)}
 
-# The session locks held across network calls, against the rule that only a unit holds a lock.
-# The list only shrinks: A3 removes the run lock.
-HELD_ACROSS_CALLS = ("run",)
+# The session locks held across network calls, against the rule that only a unit holds a lock:
+# none since A3 removed the run lock, and the list only shrinks.
+HELD_ACROSS_CALLS: tuple[str, ...] = ()
 
 _ARGS: dict[str | None, LiteralString] = {None: "%s", "text": "%s, hashtext(%s)", "int": "%s, %s"}
 
@@ -591,18 +573,6 @@ class DatabaseGate:
                 await unit._committing()
 
     @asynccontextmanager
-    async def held(self, name: str) -> AsyncIterator[Hold]:
-        """Hold the session lock `name` (one of `HELD_ACROSS_CALLS`) for the block, on a
-        connection of its own outside the pool. Raises `BusyError` when another session holds
-        it, another `held` of this gate included: the lock is not taken twice. Yields the
-        `Hold`, which `held_elsewhere` takes to leave the holder's own hold out."""
-        if name not in HELD_ACROSS_CALLS:
-            raise ValueError(f"{name!r} is not a session lock held across calls")
-        attributed_call(f"the {name} lock")
-        async with self._session_lock(LOCKS[name], wait=False) as (hold, _):
-            yield hold
-
-    @asynccontextmanager
     async def startup(self, name: str) -> AsyncIterator[Connection]:
         """Hold the startup lock `name` (the migration lock) for the block, on a connection of
         its own outside the pool, waiting while another process holds it. Yields that
@@ -613,7 +583,7 @@ class DatabaseGate:
         if lock is None or lock.scope != "startup":
             raise ValueError(f"{name!r} is not a startup lock")
         attributed_call(f"the {name} startup lock")
-        async with self._session_lock(lock, wait=True) as (_, conn):
+        async with self._session_lock(lock) as conn:
             yield conn
 
     @asynccontextmanager
@@ -633,13 +603,10 @@ class DatabaseGate:
             await conn.close()
 
     @asynccontextmanager
-    async def _session_lock(
-        self, lock: Lock, *, wait: bool
-    ) -> AsyncIterator[tuple[Hold, Connection]]:
+    async def _session_lock(self, lock: Lock) -> AsyncIterator[Connection]:
         """A session lock on a connection of its own, autocommit with dict rows on the gate's
-        schema: waited for, or tried once (`BusyError` when another session holds it). Yields
-        the hold and its connection. Its loss with its connection is logged. Refused while a
-        unit is open on the task, as opening a unit is."""
+        schema, waited for. Yields its connection. Its loss with its connection is logged.
+        Refused while a unit is open on the task, as opening a unit is."""
         params, label = _params(lock, None), lock.name
         outside_unit(f"taking the {label} lock")
         conn = await psycopg.AsyncConnection[dict[str, Any]].connect(
@@ -647,14 +614,9 @@ class DatabaseGate:
         )
         try:
             await self._configure(conn)
-            if wait:
-                await conn.execute(_statement("pg_advisory_lock", lock), params)
-            else:
-                taken = await conn.execute(_statement("pg_try_advisory_lock", lock), params)
-                if not (await taken.fetchone())["ok"]:
-                    raise BusyError(f"the {label} lock is held by another session")
+            await conn.execute(_statement("pg_advisory_lock", lock), params)
             try:
-                yield Hold(lock.name, conn.info.backend_pid), conn
+                yield conn
             finally:
                 # A connection that ended let the lock go while the block still ran under it.
                 try:
@@ -666,25 +628,3 @@ class DatabaseGate:
                     log.error("the %s lock was lost while held: its connection ended", label)
         finally:
             await conn.close()
-
-    async def held_elsewhere(self, name: str, *, mine: Hold | None = None) -> bool:
-        """Whether a session holds the session lock `name`, other than the caller's own `mine`:
-        for the run lock, whether a job is running. Another task's hold in this process
-        counts."""
-        lock = LOCKS[name]
-        if name not in HELD_ACROSS_CALLS:
-            raise ValueError(f"{name!r} is not a session lock held across calls")
-        attributed_call(f"the {name} lock's holders read")
-        # Our keys fit in the low half of the one-key form: classid 0, the key in objid.
-        query = (
-            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
-            "WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted "
-            "AND l.classid = 0 AND l.objid = %s AND l.objsubid = 1 "
-            "AND l.pid IS DISTINCT FROM %s) AS held"
-        )
-        if mine is not None and mine.name != name:
-            raise ValueError(f"the hold given is {mine.name!r}'s, not {name!r}'s")
-        params = (lock.key, mine.pid if mine else None)
-        share = self._share(work_gate=False, bounded=False)
-        async with self._connection(f"held_elsewhere {name}", share) as conn:
-            return (await (await conn.execute(query, params)).fetchone())["held"]

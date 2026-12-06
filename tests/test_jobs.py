@@ -1,14 +1,14 @@
 """The owner's queue (docs/plans/jobs.md, P1): the worker runs a job's papers, and only those,
-through classification, analysis and grading, a chunk at a time under the run lock; two workers
-never run one job, and a job whose chunk's item was taken back goes on; no chunk starts while a
-nightly run is due or running; `/api/jobs` lists and acts on jobs, and Process queues one. Each
-chunk runs as a work item through a Work gate (`tests.working`). Models are scripted
-(`test_steps.Scripted`)."""
+through classification, analysis and grading, a chunk at a time; two workers never run one job,
+and a job whose chunk's item was taken back goes on; a Process job's chunk runs beside a nightly
+(A3's P3), and the jobs on tonight's run go as the nightly ends; `/api/jobs` lists and acts on
+jobs, and Process queues one. Each chunk runs as a work item through a Work gate
+(`tests.working`). Models are scripted (`test_steps.Scripted`)."""
 
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -18,12 +18,11 @@ from litwatch.api import jobs as jobs_api
 from litwatch.api import reading as api_reading
 from litwatch.core import Cause, Depth, Status
 from litwatch.core.fulltext import REQUEST_PRIORITY, TEXT_REQUEST_PRIORITY
-from litwatch.core.work import NIGHTLY
 from litwatch.feedback import misses
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Later, WorkGate
-from litwatch.jobs import nightly, worker
-from litwatch.jobs.context import UnclosedError, model_run
+from litwatch.jobs import steps, worker
+from litwatch.jobs.context import model_run
 from litwatch.llm import ModelGate, prices
 from litwatch.llm.context import spending
 from litwatch.store import failures, runs
@@ -32,7 +31,7 @@ from litwatch.store import papers as papers_store
 from litwatch.store import work as queue
 from litwatch.store.calls import CallJournal
 from tests import sessions, settling
-from tests.conftest import AGENTS, TREE, AppClient, answering, lease_lapses, paper, started
+from tests.conftest import AGENTS, TREE, AppClient, answering, paper, started
 from tests.fakes import FAST, BatchingProvider, ScriptedProvider
 from tests.scripted import CONFIG, Scripted, decision
 from tests.sessions import Session, in_read, in_write, staged
@@ -41,11 +40,12 @@ from tests.working import (
     chunks,
     job_of,
     killed,
-    nightly_done,
     nightly_due,
+    nightly_run,
     on_tonight,
     step,
     stranded,
+    take,
     work_out,
 )
 
@@ -105,7 +105,7 @@ async def test_a_process_job_runs_its_paper_through_every_step_and_no_other(
     (run,) = await rows(conn, "SELECT * FROM runs WHERE job_id = %s", job)
     assert (run["kind"], run["error"]) == ("job", None) and run["finished_at"] is not None
     assert run["cost"] > 0 and run["counts"]["classified"] == 1
-    await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
     async with api(conn) as http:
         nights = (await http.get("/api/settings/runs")).json()
     assert [r["kind"] for r in nights] == ["nightly"]
@@ -196,7 +196,7 @@ async def test_a_failure_the_owner_clears_before_the_job_ends_runs_the_step_agai
     """Analysis fails; while the job grades, the owner's Try again clears the failure. The job
     does not end done with the analysis left: it goes back in the queue and does it."""
     models.analyses[A.title] = {"broken": True}
-    grade = nightly.grade
+    grade = steps.grade
 
     async def owner_retries(*args, **kwargs):
         async with (
@@ -207,12 +207,12 @@ async def test_a_failure_the_owner_clears_before_the_job_ends_runs_the_step_agai
         del models.analyses[A.title]
         return await grade(*args, **kwargs)
 
-    monkeypatch.setattr(nightly, "grade", owner_retries)
+    monkeypatch.setattr(steps, "grade", owner_retries)
     job = await queued(conn, A.id)
     w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
     assert await step(w)
     assert (await in_read(conn, jobs_store.get, job))["state"] == "queued"
-    monkeypatch.setattr(nightly, "grade", grade)
+    monkeypatch.setattr(steps, "grade", grade)
     await work_out(w)
     assert (await in_read(conn, jobs_store.get, job))["state"] == "done"
     assert asked(models, "analyse", A.title) == 2
@@ -225,7 +225,7 @@ async def test_a_failed_job_put_back_by_a_settle_gives_its_passes_the_owners_pri
     passes it queued the owner's priorities, in one go."""
     models.decisions[A.title] = decision("cot-faithfulness", **{"cot-faithfulness": 0.9})
     models.fits = {(r, A.title): {"reason": "Core.", "fit": "central"} for r in ("judge", "check")}
-    await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
     job = await in_write(conn, jobs_store.create, "process", {"papers": [A.id]}, 1, "failed")
     await conn.execute(
         "INSERT INTO step_failures (paper_id, step, topic, paper_revision, failed_runs, last_error)"
@@ -280,8 +280,8 @@ async def test_a_job_answers_a_call_a_dead_nightly_left_in_an_ended_batch_from_i
 
     with spending(deadline=datetime.now(UTC) + timedelta(hours=1)):  # as the nightly's
         async with model_run(db, "nightly", models=gate()) as night:
-            await nightly.classify(db, CONFIG, night, ids=[A.id])
-            await nightly.analyse(db, CONFIG, night, ids=[A.id])
+            await steps.classify(db, CONFIG, night, ids=[A.id])
+            await steps.analyse(db, CONFIG, night, ids=[A.id])
     assert anthropic.batched and not anthropic.calls
     await conn.execute("DELETE FROM analyses")  # as if it died before reading the batch
     await conn.execute(
@@ -321,7 +321,7 @@ async def test_a_job_whose_paper_is_dismissed_while_it_runs_is_discarded_however
             await papers_store.dismiss(change.unit, A.id)
         raise RuntimeError("the store went away")
 
-    monkeypatch.setattr(nightly, "analyse", dismissed_then_broken)
+    monkeypatch.setattr(steps, "analyse", dismissed_then_broken)
     job = await queued(conn, A.id)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await in_read(conn, jobs_store.get, job))["state"] == "discarded"
@@ -355,7 +355,7 @@ async def test_a_process_jobs_paper_the_nightly_took_first_still_goes_as_the_own
     models.decisions[A.title] = decision("cot-faithfulness", **{"cot-faithfulness": 0.9})
     models.fits = {(r, A.title): {"reason": "Core.", "fit": "central"} for r in ("judge", "check")}
     await queued(conn, A.id)
-    await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
     passes = await rows(conn, "SELECT * FROM fulltext_passes WHERE paper_id = %s", A.id)
     assert {(p["kind"], p["priority"]) for p in passes} == {
         ("brief", TEXT_REQUEST_PRIORITY),
@@ -369,7 +369,7 @@ async def test_a_job_that_raises_fails_with_its_error_and_its_run_records_it(
     async def broken(*_, **__):
         raise RuntimeError("the store went away")
 
-    monkeypatch.setattr(nightly, "analyse", broken)
+    monkeypatch.setattr(steps, "analyse", broken)
     job = await queued(conn, A.id)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     failed = await in_read(conn, jobs_store.get, job)
@@ -396,13 +396,21 @@ async def test_two_workers_never_run_one_job(conn: Session, db, models):
 async def test_a_process_job_taken_back_after_its_chunk_does_what_the_owner_left_due(
     conn: Session, db, models, monkeypatch
 ):
-    """Its process died after recording its chunk, before ending it; meanwhile the owner's Try
-    again left analysis due. Taken back, it starts over from its paper and does it."""
+    """Its process died after recording its last chunk, which ended it failed (its analysis
+    broken) in that unit, before closing its run; meanwhile the owner's Try again left analysis
+    due, which puts the job back. Taken again, it starts over from its paper and does it."""
     models.analyses[A.title] = {"broken": True}
     job = await queued(conn, A.id)
     async with DatabaseGate(conn.test_dsn, conn.test_schema) as dead:  # another process's
         gone = worker.JobWorker(dead, CONFIG, models.gate(CONFIG))
-        await killed(gone, monkeypatch, "_end")
+        chunk = gone._chunk
+
+        async def recorded_then_killed(job: dict[str, Any], run: Any) -> Any:
+            await chunk(job, run)
+            return await gone._finish(job, "never")  # where `killed` stops the process
+
+        monkeypatch.setattr(gone, "_chunk", recorded_then_killed)
+        await killed(gone, monkeypatch, "_finish")
         await gone.close(RuntimeError("killed"))
     assert (await in_read(conn, jobs_store.get, job))["done"] == 1
     del models.analyses[A.title]
@@ -484,7 +492,7 @@ async def test_a_job_taken_back_mid_chunk_skips_the_steps_it_had_done(conn: Sess
         async with dead.write("claim") as unit:
             await jobs_store.claim(unit, job, afresh=True)
         async with model_run(dead, "job", models=models.gate(CONFIG)) as run:
-            await nightly.classify(dead, CONFIG, run, ids=[A.id])
+            await steps.classify(dead, CONFIG, run, ids=[A.id])
     await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert asked(models, "classify", A.title) == 1 and asked(models, "analyse", A.title) == 1
     assert (await in_read(conn, jobs_store.get, job))["state"] == "done"
@@ -496,7 +504,7 @@ async def test_a_chunk_that_loses_the_database_is_tried_again_by_the_gate(
     """The database goes away under a chunk's step: the error reaches the gate, which puts the
     item back, and the job goes on in the same run, not failed."""
     job = await queued(conn, A.id)
-    grade, lost = nightly.grade, []
+    grade, lost = steps.grade, []
 
     async def drops(*args, **kwargs):
         if not lost:
@@ -504,7 +512,7 @@ async def test_a_chunk_that_loses_the_database_is_tried_again_by_the_gate(
             raise psycopg.OperationalError("the server closed the connection unexpectedly")
         return await grade(*args, **kwargs)
 
-    monkeypatch.setattr(nightly, "grade", drops)
+    monkeypatch.setattr(steps, "grade", drops)
     found = await chunks(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert isinstance(found[0], psycopg.OperationalError) and found[1:] == [None]
     finished = await job_of(conn, job)
@@ -520,25 +528,25 @@ async def test_a_chunk_that_loses_the_database_is_tried_again_by_the_gate(
 async def test_a_chunk_whose_first_look_fails_fails_its_job_or_keeps_its_chunk(
     conn: Session, db, models, monkeypatch, recorded
 ):
-    """The chunk's read before the run lock raises (a statement failed): the job fails, as for a
-    chunk's own error, rather than left runnable with its item ended; when that failure cannot
-    be recorded either, the chunk is kept, to look again. Never a job with no chunk."""
+    """The chunk's claim raises (a statement failed): the job fails, as for a chunk's own
+    error, rather than left runnable with its item ended; when that failure cannot be recorded
+    either, the chunk is kept, to look again. Never a job with no chunk."""
     monkeypatch.setattr(worker, "WAIT", timedelta(0))
     job = await queued(conn, A.id)
-    real_waits, real_fail, raised = jobs_store.nightly_waits, jobs_store.fail, []
+    real_may, real_fail, raised = jobs_store.may_run, jobs_store.fail, []
 
-    async def waits(unit, **kwargs):
+    async def may_run(unit, *args, **kwargs):
         if not raised:
             raised.append(True)
             raise RuntimeError("the read failed")
-        return await real_waits(unit, **kwargs)
+        return await real_may(unit, *args, **kwargs)
 
     async def fail(unit, *args, **kwargs):
         if not recorded:
             raise RuntimeError("the failure is not recorded")
         return await real_fail(unit, *args, **kwargs)
 
-    monkeypatch.setattr(jobs_store, "nightly_waits", waits)
+    monkeypatch.setattr(jobs_store, "may_run", may_run)
     monkeypatch.setattr(jobs_store, "fail", fail)
     (ended,) = await chunks(worker.JobWorker(db, CONFIG, models.gate(CONFIG)), limit=1)
     assert await stranded(conn) == []
@@ -551,13 +559,22 @@ async def test_a_chunk_whose_first_look_fails_fails_its_job_or_keeps_its_chunk(
         assert (await job_of(conn, job))["state"] == "done"
 
 
-@pytest.mark.parametrize("op", ["release", "wake", "link"])
+@pytest.mark.parametrize("op", ["release", "link"])
 async def test_scheduling_a_chunk_takes_its_jobs_row_before_its_item(conn: Session, db, op):
-    """The nightly's release, its wake and a chunk linking its run each take the job's row
-    before its item's, as every write to both does: held at the job's row, it holds nothing of
-    the item yet."""
+    """The nightly's release and a chunk linking its run each take the job's row before its
+    item's, as every write to both does: held at the job's row, it holds nothing of the item
+    yet."""
     job = await queued(conn, A.id)
-    await conn.execute(  # waiting on a nightly
+    if op == "release":  # on tonight's run, which a nightly's close makes runnable
+        await conn.execute(
+            "UPDATE jobs SET state = 'tonight', queued_at = now() - interval '1 minute' "
+            "WHERE id = %s",
+            (job,),
+        )
+        await conn.execute(
+            "INSERT INTO runs (kind, started_at, finished_at) VALUES ('nightly', now(), now())"
+        )
+    await conn.execute(  # waiting
         "UPDATE work_items SET not_before = now() + interval '1 hour' WHERE kind = %s",
         (jobs_store.WORK,),
     )
@@ -608,7 +625,7 @@ async def test_a_running_job_is_alive_while_its_chunk_holds_its_lease(
     """The job's run reads alive by its chunk's item's lease, and dead once the lease lapses."""
     job = await queued(conn, A.id)
     started_, hold = asyncio.Event(), asyncio.Event()
-    classify = nightly.classify
+    classify = steps.classify
 
     async def holding(*args, **kwargs):
         started_.set()
@@ -625,7 +642,7 @@ async def test_a_running_job_is_alive_while_its_chunk_holds_its_lease(
             f"UPDATE work_items SET lease_until = now() {by} interval '1 hour' WHERE kind = 'job'"
         )
 
-    monkeypatch.setattr(nightly, "classify", holding)
+    monkeypatch.setattr(steps, "classify", holding)
     task = asyncio.create_task(chunks(worker.JobWorker(db, CONFIG, models.gate(CONFIG))))
     await asyncio.wait_for(started_.wait(), 10)
     (run,) = await rows(conn, "SELECT * FROM runs WHERE job_id = %s", job)
@@ -639,105 +656,16 @@ async def test_a_running_job_is_alive_while_its_chunk_holds_its_lease(
     assert (await job_of(conn, job))["state"] == "done"
 
 
-# -- V3: the nightly first; the most urgent job at every chunk ----------------------------------
+# -- V3: the nightly and the jobs; the most urgent job at every chunk -----------------------------
 
 
-async def test_no_chunk_starts_while_a_nightly_is_due_or_running(
-    conn: Session, db, models, monkeypatch
-):
-    """A scheduled nightly's item waits: the chunk waits too. The CLI's nightly runs, alive by
-    its item's lease: the chunk waits. Its lease lapses (its process died): the chunk goes."""
-    monkeypatch.setattr(worker, "WAIT", timedelta(0))
+async def test_a_process_chunk_runs_beside_a_nightly_due(conn: Session, db, models):
+    """A Process job is the owner's: its chunk runs in the owner lane while a nightly is due
+    (A3's P3), holding nothing the nightly holds."""
     job = await queued(conn, A.id)
-    w = worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED))
     await nightly_due(conn)
-    assert not await step(w)  # due, not started
-    await nightly_done(conn)
-    night = await started(conn, "nightly", alive=True)
-    assert not await step(w)  # started, still running
-    assert (await in_read(conn, jobs_store.get, job))["state"] == "queued" and not await classified(
-        conn
-    )
-    await lease_lapses(conn, night)
-    assert await step(w)  # the night's run is dead: the job goes
-    assert await classified(conn) == {A.id}
-
-
-async def test_a_nightly_due_mid_job_runs_before_its_next_chunk(
-    conn: Session, db, models, monkeypatch
-):
-    """The nightly's end releases the chunk that waited for it, without waiting `WAIT`."""
-    monkeypatch.setattr(worker, "CHUNK", 1)
-    job = await queued(conn, A.id, B.id)
-    w = worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED))
-    assert await step(w)  # A's chunk, before the nightly is due
-    await nightly_due(conn)
-    (waited,) = await chunks(w, limit=1)  # due now: the job waits
-    assert isinstance(waited, Later)
-    assert (await in_read(conn, jobs_store.get, job))["done"] == 1
-    await nightly_done(conn)
-    await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
-    assert await classified(conn) == {A.id, B.id, C.id}  # the night took B and C
-    assert await step(w)  # due at once: the nightly's end submitted it
-    finished = await in_read(conn, jobs_store.get, job)
-    assert (finished["state"], finished["done"]) == ("done", 2)
-    assert asked(models, "classify", B.title) == 1  # not again for the job
-
-
-async def test_a_chunk_claimed_as_a_fire_is_published_waits_for_that_nightly(
-    conn: Session, db, models
-):
-    """The scheduler publishes a nightly fire under the `fire` lock, not committed yet, as the
-    chunk comes to its claim: the claim waits for the lock, then sees the fire's item, and the
-    chunk waits for that nightly, not claimed."""
-    job = await queued(conn, A.id)
-    published, commit = asyncio.Event(), asyncio.Event()
-
-    async def publish() -> None:
-        async with sessions.Bridge(conn).write("schedule: nightly", locks=["fire"]) as unit:
-            await queue.submit(unit, NIGHTLY, "a fire", lasting=True)
-            published.set()
-            await commit.wait()
-
-    publisher = asyncio.create_task(publish())
-    await asyncio.wait_for(published.wait(), 10)
-    stepping = asyncio.create_task(
-        chunks(worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED)), 1)
-    )
-    await asyncio.sleep(0.5)  # the chunk comes to its claim and waits on the lock
-    commit.set()
-    await publisher
-    (waited,) = await asyncio.wait_for(stepping, 10)
-    assert isinstance(waited, Later)
-    assert (await job_of(conn, job))["state"] == "queued" and not await classified(conn)
-
-
-async def test_a_chunk_waits_for_a_nightly_fire_due_but_not_published_yet(
-    conn: Session, db, models
-):
-    """The nightly fired two minutes ago and the scheduler has not submitted its item yet (it
-    is about to, or late): the chunk counts it as a nightly that waits."""
-    fired = datetime.now(CONFIG.schedule.zone) - timedelta(minutes=2)
-    cron = f"{fired.minute} {fired.hour} * * *"
-    due = CONFIG.model_copy(update={"schedule": QUIET.model_copy(update={"nightly": cron})})
-    job = await queued(conn, A.id)
-    (waited,) = await chunks(worker.JobWorker(db, due, models.gate(due)), limit=1)
-    assert isinstance(waited, Later)
-    assert (await job_of(conn, job))["state"] == "queued" and not await classified(conn)
-
-
-async def test_a_held_run_lock_holds_every_chunk(conn: Session, db, models, monkeypatch):
-    job = await queued(conn, A.id)
-    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
-    monkeypatch.setattr(worker, "WAIT", timedelta(0))
-    async with db.held("run"):  # as another task's job or nightly
-        assert not await step(w)
-    # Not claimed either: a job is claimed under the lock.
-    assert (await in_read(conn, jobs_store.get, job))["state"] == "queued" and not await classified(
-        conn
-    )
-    assert await step(w)
-    assert (await in_read(conn, jobs_store.get, job))["state"] == "done"
+    assert await step(worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED)))
+    assert (await job_of(conn, job))["state"] == "done" and await classified(conn) == {A.id}
 
 
 async def test_a_process_job_queued_during_a_longer_job_goes_at_its_next_chunk(
@@ -766,7 +694,7 @@ async def test_a_job_with_tonights_run_waits_for_a_nightly_to_finish(conn: Sessi
     await on_tonight(conn, job)
     w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
     assert not await step(w)
-    await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
     asked_before = asked(models, "classify", A.title)
     assert await step(w)
     assert (await in_read(conn, jobs_store.get, job))["state"] == "done"
@@ -790,7 +718,7 @@ async def test_a_job_put_on_tonights_run_as_the_nightly_closes_is_released(
     mover = asyncio.create_task(put_on_tonight())
     await asyncio.wait_for(moved.wait(), 10)
     night = asyncio.create_task(
-        nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+        nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
     )
     await asyncio.sleep(0.5)  # the nightly runs up to its close
     commit.set()
@@ -799,64 +727,6 @@ async def test_a_job_put_on_tonights_run_as_the_nightly_closes_is_released(
     assert await stranded(conn) == []
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await job_of(conn, job))["state"] == "done"
-
-
-async def test_a_job_put_on_tonights_run_while_the_fires_close_waits_is_released(
-    conn: Session, db, models, monkeypatch
-):
-    """The fire's nightly begins its closing unit, which waits on its item's row (a settling
-    holds it) before the `tonight` lock; meanwhile With tonight's run puts the job there and
-    commits. The close, stamped by the clock after the lock rather than as its unit began,
-    comes after the job's move, so it releases the job."""
-    from litwatch.jobs import scheduler  # noqa: PLC0415
-    from tests.working import items_of, serving, until  # noqa: PLC0415
-
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
-    job = await in_write(conn, jobs_store.create, "process", {"papers": [A.id]}, 1, "offered")
-    in_steps, go, held, let_go = (asyncio.Event() for _ in range(4))
-
-    async def steps(*_, **__) -> None:
-        in_steps.set()
-        await go.wait()
-
-    async def hold() -> None:  # the fire's item's row, as its gate's settling holds it
-        async with sessions.Bridge(conn).write("hold the fire's item") as unit:
-            await unit.execute("SELECT 1 FROM work_items WHERE kind = 'nightly' FOR UPDATE")
-            held.set()
-            await let_go.wait()
-
-    monkeypatch.setattr(nightly, "_steps", steps)
-    async with db.write("a fire's item") as unit:
-        fired = scheduler.fire_key(datetime(2026, 10, 12, tzinfo=UTC))
-        item = await queue.submit(unit, NIGHTLY, fired, lasting=True)
-    nightly_worker = scheduler.NightlyWorker(db, CONFIG, models.gate(CONFIG))
-    async with serving(WorkGate(db, poll=0.1), {"nightly": nightly_worker}):
-        holder = None
-        try:
-            await asyncio.wait_for(in_steps.wait(), 10)
-            holder = asyncio.create_task(hold())
-            await asyncio.wait_for(held.wait(), 10)
-            go.set()
-            await asyncio.sleep(0.5)  # its closing unit has begun, and waits on the row
-
-            async def move() -> None:
-                async with db.write("with tonight's run", locks=["tonight"]) as unit:
-                    moved = await jobs_store.move(unit, job, jobs_store.NOT_RUN, "tonight")
-                    assert moved is not None
-
-            await asyncio.wait_for(move(), 10)  # the `tonight` lock included
-        finally:  # a failure above lets the holder and the nightly go, rather than hang
-            go.set()
-            let_go.set()
-            if holder is not None:
-                await asyncio.wait_for(holder, 10)
-
-        async def ended() -> bool:
-            (row,) = await items_of(conn, "nightly", item.key)
-            return row["state"] == "ended"
-
-        await until(ended, "the fire's nightly to end")
-    assert job in await in_read(conn, jobs_store.open_ids) and await stranded(conn) == []
 
 
 async def test_a_job_put_on_tonights_run_waiting_on_the_close_waits_for_the_next_nightly(
@@ -881,26 +751,31 @@ async def test_a_job_put_on_tonights_run_waiting_on_the_close_waits_for_the_next
 
     monkeypatch.setattr(runs, "finish", slow)
     await asyncio.gather(
-        nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False),
+        nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False),
         put_on_tonight(),
     )
     assert (await job_of(conn, job))["state"] == "tonight" and await stranded(conn) == []
     assert job not in await in_read(conn, jobs_store.open_ids)
 
 
-async def test_a_nightly_that_fails_still_releases_tonights_jobs(
+async def test_a_nightly_whose_step_fails_still_releases_tonights_jobs(
     conn: Session, db, models, monkeypatch
 ):
+    """A failed step does not stop the night: its run closes naming the step, and the jobs it
+    held back go."""
+
     async def broken(*_, **__):
         raise RuntimeError("the grading went away")
 
     job = await in_write(conn, jobs_store.create, "process", {"papers": [A.id]}, 1, "offered")
     await on_tonight(conn, job)
-    monkeypatch.setattr(nightly, "_steps", broken)
-    with pytest.raises(RuntimeError, match="the grading went away"):
-        await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    grade = steps.grade
+    monkeypatch.setattr(steps, "grade", broken)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    monkeypatch.setattr(steps, "grade", grade)  # the job's chunk grades
     (night,) = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly'")
-    assert night["finished_at"] is not None and "the grading went away" in night["error"]
+    assert night["finished_at"] is not None
+    assert night["error"] == "grade failed: RuntimeError: the grading went away"
     assert await stranded(conn) == []
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await job_of(conn, job))["state"] == "done"
@@ -909,74 +784,31 @@ async def test_a_nightly_that_fails_still_releases_tonights_jobs(
 async def test_a_nightly_closes_its_run_and_releases_its_jobs_together_or_not_at_all(
     conn: Session, db, models, monkeypatch
 ):
-    """The database is lost as the nightly releases its jobs: its run stays open too, so a job
-    on tonight's run is not left runnable with no chunk; it waits for a nightly that closes.
-    The nightly says its run did not close (`UnclosedError`), from the error that stopped it."""
+    """The database is lost as the nightly releases its jobs: its run's close is lost with it
+    (one unit with the parent's end), so a job on tonight's run is not left runnable with no
+    chunk. The gate tries the turn again, which closes the run and releases the job."""
+    from litwatch.gates import work as work_gate  # noqa: PLC0415
 
-    async def lost(unit):
-        raise psycopg.OperationalError("the server closed the connection unexpectedly")
-
+    monkeypatch.setattr(work_gate, "RETRY_FIRST", timedelta(milliseconds=50))
     job = await in_write(conn, jobs_store.create, "process", {"papers": [A.id]}, 1, "offered")
     await on_tonight(conn, job)
-    monkeypatch.setattr(jobs_store, "release", lost)
-    with pytest.raises(UnclosedError) as raised:
-        await nightly.run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
-    assert isinstance(raised.value.__cause__, psycopg.OperationalError)
+    real, seen = jobs_store.release, []
+
+    async def lost_once(unit):
+        if not seen:
+            seen.append("lost")
+            raise psycopg.OperationalError("the server closed the connection unexpectedly")
+        (night,) = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly'")
+        (held,) = await rows(conn, "SELECT state FROM jobs WHERE id = %s", job)
+        seen.append((night["finished_at"], held["state"]))  # as another session sees them
+        await real(unit)
+
+    monkeypatch.setattr(jobs_store, "release", lost_once)
+    await nightly_run(db, CONFIG, fetch=False, models=models.gate(CONFIG), with_digests=False)
+    assert seen == ["lost", (None, "tonight")]  # neither had happened as the turn came again
     (night,) = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly'")
-    assert night["finished_at"] is None
-    assert await stranded(conn) == [] and (await job_of(conn, job))["state"] == "tonight"
-
-
-async def test_a_fire_whose_lease_lapsed_holds_back_every_chunk_until_taken_back(
-    conn: Session, db, models, monkeypatch
-):
-    """The fire's item runs on with its lease lapsed and its run not closed (its process died,
-    its take-back not made yet): it is to run again, so the chunk waits for it."""
-    monkeypatch.setattr(worker, "WAIT", timedelta(0))
-    job = await queued(conn, A.id)
-    await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lasting, state, lease_token, lease_until) "
-        "VALUES ('nightly', 'a fire', 'nightly', true, 'running', gen_random_uuid(), "
-        "now() - interval '1 second')"
-    )
-    assert not await step(worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED)))
-    assert (await job_of(conn, job))["state"] == "queued" and not await classified(conn)
-
-
-async def test_a_nightly_item_taken_holds_back_every_chunk_before_its_run_opens(
-    conn: Session, db, models, monkeypatch
-):
-    """The fire's item is running under a live lease and has not opened its run yet: the chunk
-    waits, whether it sees that before the run lock or only under it. Once the run that claim
-    opened has closed, the chunk goes."""
-    monkeypatch.setattr(worker, "WAIT", timedelta(0))
-    job = await queued(conn, A.id)
-    take = (
-        "INSERT INTO work_items (kind, key, admission, lasting, state, lease_token, lease_until) "
-        "VALUES ('nightly', %s, 'nightly', true, 'running', gen_random_uuid(), "
-        "now() + interval '1 hour')"
-    )
-    await conn.execute(take, ("a fire",))
-    assert await in_read(conn, jobs_store.nightly_waits)
-    w = worker.JobWorker(db, SCHEDULED, models.gate(SCHEDULED))
-    assert not await step(w)
-    await conn.execute(
-        "INSERT INTO runs (kind, lease_token, finished_at) SELECT 'nightly', lease_token, now() "
-        "FROM work_items WHERE kind = 'nightly'"
-    )
-    assert not await in_read(conn, jobs_store.nightly_waits)
-
-    async def taken_meanwhile() -> None:  # between the look before the lock and the claim
-        await conn.execute(
-            "UPDATE work_items SET state = 'ended', outcome = 'done', lease_token = NULL, "
-            "lease_until = NULL WHERE kind = 'nightly'"
-        )
-        await conn.execute(take, ("the next fire",))
-
-    monkeypatch.setattr(w, "_evict", taken_meanwhile)
-    (waited,) = await chunks(w, limit=1)
-    assert isinstance(waited, Later)
-    assert (await job_of(conn, job))["state"] == "queued" and not await classified(conn)
+    assert night["finished_at"] is not None and night["error"] is None
+    assert await stranded(conn) == [] and job in await in_read(conn, jobs_store.open_ids)
 
 
 async def test_a_job_whose_chunk_raises_past_its_handling_fails_rather_than_runs_on_with_no_chunk(
@@ -987,7 +819,7 @@ async def test_a_job_whose_chunk_raises_past_its_handling_fails_rather_than_runs
 
     job = await queued(conn, A.id)
     w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
-    monkeypatch.setattr(w, "_end", broken)
+    monkeypatch.setattr(worker, "_ended", broken)  # in its last progress, then its handling
     (ended,) = await chunks(w)
     assert isinstance(ended, RuntimeError)
     failed = await job_of(conn, job)
@@ -1011,13 +843,12 @@ async def test_a_job_queued_again_as_it_ends_runs_again_though_closing_its_run_f
             raise RuntimeError("the run record could not be written")
         return await finish(unit, run_id, **kwargs)
 
-    async def asked_again(job, run):
-        found = await chunk(job, run)
+    async def asked_again(job, run):  # as the chunk runs, before it ends the job
         async with db.write("the owner asks again") as unit:
             await unit.execute(
                 "UPDATE jobs SET queued_at = clock_timestamp() WHERE id = %s", (job["id"],)
             )
-        return found
+        return await chunk(job, run)
 
     job = await queued(conn, A.id)
     w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
@@ -1327,6 +1158,34 @@ async def test_process_on_a_dismissed_paper_is_refused_and_keeps_nothing(conn: S
     assert refused.status_code == 409 and await rows(conn, "SELECT 1 FROM jobs") == []
 
 
+async def test_a_process_jobs_paper_given_new_text_during_its_chunk_is_worked_again(
+    conn: Session, db, models, monkeypatch
+):
+    """Intake commits the paper's next revision after the chunk graded the one before, before
+    the job records its progress (no run lock excludes it now): the chunk does not count the
+    paper done, and the job's next chunk works its new text through to its grading."""
+    job = await queued(conn, A.id)
+    grade, bumped = steps.grade, []
+
+    async def then_new_text(*args, **kwargs):
+        graded = await grade(*args, **kwargs)
+        if not bumped:
+            bumped.append(True)
+            await conn.execute("UPDATE papers SET revision = 2 WHERE id = %s", (A.id,))
+        return graded
+
+    monkeypatch.setattr(steps, "grade", then_new_text)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(w)  # the chunk
+    after = await in_read(conn, jobs_store.get, job)
+    assert after is not None and (after["state"], after["done"]) == ("running", 0)
+    await work_out(w)
+    after = await in_read(conn, jobs_store.get, job)
+    assert after is not None and after["state"] == "done"
+    passed = await rows(conn, "SELECT paper_revision FROM grading_passes WHERE paper_id = %s", A.id)
+    assert 2 in {r["paper_revision"] for r in passed}
+
+
 async def test_process_on_a_paper_dismissed_while_its_job_waits_is_refused(conn: Session, models):
     await queued(conn, A.id)
     await in_write(conn, papers_store.dismiss, A.id)
@@ -1336,3 +1195,84 @@ async def test_process_on_a_paper_dismissed_while_its_job_waits_is_refused(conn:
         409,
         "the paper is dismissed or withdrawn",
     )
+
+
+class CommitFails:
+    """The worker's database gate, but the unit that claims a job fails as it commits."""
+
+    def __init__(self, db: DatabaseGate) -> None:
+        self.db = db
+
+    def __getattr__(self, name: str):
+        return getattr(self.db, name)
+
+    def write(self, name: str, **kwargs):
+        unit = self.db.write(name, **kwargs)
+        if name != "claim a job":
+            return unit
+
+        @asynccontextmanager
+        async def failing():
+            async with unit as u:
+                yield u
+                raise psycopg.OperationalError("the commit failed")
+
+        return failing()
+
+
+async def test_a_claim_whose_commit_fails_holds_no_slot_of_the_workers(conn: Session, db, models):
+    """The unit claiming a job afresh fails on its way out, after the job took one of the
+    worker's `OPEN_MOST` slots: the slot is given back, so later claims are not put off."""
+    await queued(conn, A.id)
+    w = worker.JobWorker(cast(Any, CommitFails(db)), CONFIG, models.gate(CONFIG))
+    item = await take(WorkGate(db), [jobs_store.WORK])
+    assert item is not None
+    with pytest.raises(psycopg.OperationalError):
+        await w._claimed(item, Later(datetime.now(UTC)))
+    assert w.starting == set()
+
+
+async def test_a_nightlys_close_releases_tonights_jobs_without_waiting_on_a_running_one(
+    conn: Session, db, models
+):
+    """A running job's row is held by its chunk, which may in turn wait for the nightly's row
+    (a re-run's pass submitted under the night): the close, holding the nightly's row, releases
+    only the jobs on tonight's run, and does not wait for it; a queued or running job has its
+    chunk's item already (review round 1 of the cap, item 3)."""
+    running = await queued(conn, A.id)
+    await conn.execute("UPDATE jobs SET state = 'running' WHERE id = %s", (running,))
+    async with await sessions.sibling(conn) as chunk, chunk.transaction():
+        await chunk.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (running,))
+
+        async def close() -> None:
+            async with db.write("test: the nightly's close", locks=["tonight"]) as unit:
+                await jobs_store.release(unit)
+
+        await asyncio.wait_for(close(), 5)
+
+
+async def test_a_process_job_ends_in_the_unit_of_its_last_progress(
+    conn: Session, db, models, monkeypatch
+):
+    """The chunk that completes a Process job checks its paper's revision, records its progress
+    and ends the job in one unit under the paper's lock: a revision intake commits after the
+    check cannot be passed over by a later end (review round 1 of the cap, item 9)."""
+    job = await queued(conn, A.id)
+    end = worker.JobWorker._end
+
+    async def revised_first(self, job_: dict[str, Any], error: str | None = None) -> None:
+        # Intake commits a new revision between the progress and a later end.
+        await conn.execute("UPDATE papers SET revision = revision + 1 WHERE id = %s", (A.id,))
+        await end(self, job_, error)
+
+    monkeypatch.setattr(worker.JobWorker, "_end", revised_first)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    done = await in_read(conn, jobs_store.get, job)
+    (current,) = await rows(conn, "SELECT revision FROM papers WHERE id = %s", A.id)
+    graded = await rows(
+        conn,
+        "SELECT 1 FROM grading_passes WHERE paper_id = %s AND paper_revision = %s",
+        A.id,
+        current["revision"],
+    )
+    assert done is not None and done["state"] == "done" and graded  # on its current text

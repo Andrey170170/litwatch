@@ -1,5 +1,5 @@
 """The Database gate (docs/plans/a1-database-gate.md, V1 and V2's gate part): units, the order
-of their locks, the nesting check, the session locks, and the tests' own gate on one connection
+X
 (`sessions.Bridge`). On real Postgres. Where a test needs a lock held elsewhere, it takes it at
 its key written out, as the code before the gate did: a process from before it and one after
 must exclude each other."""
@@ -17,7 +17,6 @@ from litwatch.config import Models, RoleConfig
 from litwatch.gates import database
 from litwatch.gates.database import (
     STRICT_ENV,
-    BusyError,
     DatabaseGate,
     LateLockError,
     NestingError,
@@ -37,7 +36,7 @@ WAIT = 10.0  # how long a test waits on something that must happen; a deadlock e
 # Today's keys, written out: the gate's registry is checked against the locks Postgres holds.
 TAXONOMY = (0, 7213913, 1)
 REPLAY = (0, 7213917, 1)
-RUN = (0, 7213911, 1)
+MIGRATION = (0, 7213910, 1)
 
 
 @pytest.fixture
@@ -414,7 +413,7 @@ async def test_two_units_on_overlapping_papers_named_in_reverse_order_both_finis
         ({"papers": ["2609.1"]}, "names papers without the taxonomy lock"),
         ({"papers": "2609.1", "taxonomy": "shared"}, "a collection of ids"),
         ({"taxonomy": "shard"}, "shared or exclusive"),
-        ({"locks": ["run"]}, "'run' is not a lock a unit takes"),
+        ({"locks": ["migration"]}, "'migration' is not a lock a unit takes"),
         ({"locks": ["settle"]}, "'settle' is not a lock a unit takes"),
         ({"locks": ["taxonomy"]}, "named by `taxonomy` and `papers`"),
         ({"locks": ["rerun"]}, "the rerun lock is taken for text"),
@@ -431,57 +430,9 @@ async def test_a_write_unit_refuses_locks_it_cannot_take(db, named, error):
 # -- V2: session locks -----------------------------------------------------------------------------
 
 
-async def test_a_session_lock_held_by_one_gate_is_busy_for_another(db, conn: Session):
-    async with DatabaseGate(conn.test_dsn, conn.test_schema) as other:
-        async with db.held("run") as mine:
-            with pytest.raises(BusyError, match="the run lock is held by another session"):
-                async with other.held("run"):
-                    pass
-            with pytest.raises(BusyError):  # nor twice by one gate: each has its own session
-                async with db.held("run"):
-                    pass
-            assert await other.held_elsewhere("run")
-            assert await db.held_elsewhere("run")  # another task of this process holding it counts
-            assert not await db.held_elsewhere("run", mine=mine)  # the holder's own does not
-            async with db.read("a unit meanwhile") as unit:  # the lock is not a unit
-                assert (await backend(unit)) not in await holders(conn, RUN)
-        assert not await other.held_elsewhere("run")
-        async with other.held("run"):  # let go at the block's end
-            assert await db.held_elsewhere("run")
-
-
 async def holders(conn: Session, key: tuple[int, int, int]) -> list[int]:
     query = ADVISORY + " AND l.granted AND (l.classid, l.objid, l.objsubid) = (%s, %s, %s)"
     return [r["pid"] for r in await (await conn.execute(query, key)).fetchall()]
-
-
-# Each session lock's key as the code before the gate took it, and its argument.
-SESSION = {"run": ("7213911", None)}
-
-
-async def todays(conn: Session, name: str) -> bool:
-    """Take a session lock on `conn` as the code before the gate did; whether it got it."""
-    key, arg = SESSION[name]
-    query = f"SELECT pg_try_advisory_lock({key}) AS ok"
-    return (await (await conn.execute(query, (arg,) if arg else None)).fetchone())["ok"]
-
-
-async def let_go(conn: Session, name: str) -> None:
-    key, arg = SESSION[name]
-    await conn.execute(f"SELECT pg_advisory_unlock({key})", (arg,) if arg else None)
-
-
-@pytest.mark.parametrize("name", SESSION)
-async def test_the_session_locks_are_todays(db, conn: Session, name):
-    assert await todays(conn, name)
-    with pytest.raises(BusyError):
-        async with db.held(name):
-            pass
-    await let_go(conn, name)
-    async with db.held(name):
-        assert not await todays(conn, name)
-    assert await todays(conn, name)
-    await let_go(conn, name)
 
 
 async def test_the_migration_lock_is_todays_and_waits_for_its_holder(db, conn: Session):
@@ -500,7 +451,7 @@ async def test_the_migration_lock_is_todays_and_waits_for_its_holder(db, conn: S
         await task
     assert held.is_set()
     with pytest.raises(ValueError, match="not a startup lock"):
-        async with db.startup("run"):
+        async with db.startup("replay"):
             pass
 
 
@@ -513,41 +464,24 @@ async def test_the_migrations_run_on_the_migration_locks_own_session(db, conn: S
         assert row == {"here": conn.test_schema}  # dict rows, on the gate's schema
 
 
-@pytest.mark.parametrize(
-    "asking",
-    [
-        lambda db: db.held("run"),
-        lambda db: db.startup("migration"),
-    ],
-    ids=["held", "startup"],
-)
-async def test_a_session_lock_asked_for_inside_a_unit_raises_when_strict(db, asking):
+async def test_the_startup_lock_asked_for_inside_a_unit_raises_when_strict(db):
     async with db.read("the outer"):
         with pytest.raises(NestingError, match="while unit 'the outer' is open"):
-            async with asking(db):
+            async with db.startup("migration"):
                 pass
-    async with asking(db):  # after it, they are had again
+    async with db.startup("migration"):  # after it, it is had again
         pass
 
 
-async def test_only_the_listed_session_locks_are_held_across_calls(db):
-    for name in ("replay", "migration", "paper", "nightly", "schedule"):
-        with pytest.raises(ValueError, match="not a session lock held across calls"):
-            async with db.held(name):
-                pass
-    with pytest.raises(ValueError, match="not a session lock held across calls"):
-        await db.held_elsewhere("migration")
-
-
-async def test_a_session_lock_lost_with_its_connection_is_logged(db, conn: Session, caplog):
+async def test_the_startup_lock_lost_with_its_connection_is_logged(db, conn: Session, caplog):
     with caplog.at_level(logging.ERROR, logger=LOG):
-        async with db.held("run"):
-            (pid,) = await holders(conn, RUN)
+        async with db.startup("migration"):
+            (pid,) = await holders(conn, MIGRATION)
             await conn.execute("SELECT pg_terminate_backend(%s)", (pid,))
     assert [r.getMessage() for r in logged(caplog)] == [
-        "the run lock was lost while held: its connection ended"
+        "the migration lock was lost while held: its connection ended"
     ]
-    async with db.held("run"):  # kept to the end, it is let go without a word
+    async with db.startup("migration"):  # kept to the end, it is let go without a word
         pass
     assert len(logged(caplog)) == 1
 

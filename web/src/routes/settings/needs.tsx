@@ -268,8 +268,8 @@ function TextPass({ s }: { s: TextPassStuck }) {
   );
 }
 
-/** A failed digest: which one and why; Write it again queues a job that writes it as soon as the run lock is free,
- * and the row notes where the job is (`note`) until it ends. A digest still failed after it (the writer failed
+/** A failed digest: which one and why; Write it again queues a job that writes it once no nightly run or other
+ * digest writing holds the digests, and the row notes where the job is (`note`) until it ends. A digest still failed after it (the writer failed
  * again, or no worker runs jobs) stays on the page with the reason, still to be written, as the server still counts
  * it; one written settles, and one the API says is no longer one to write again (written meanwhile, its topic
  * paused) settles with that reason, as the server no longer counts it. */

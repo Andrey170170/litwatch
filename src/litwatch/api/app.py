@@ -24,13 +24,14 @@ from litwatch.config import Config
 from litwatch.core import (
     SEARCH_TIMEOUT_SECONDS,
 )
+from litwatch.core.work import NIGHTLY, NIGHTLY_COMMAND
 from litwatch.events import Integration
 from litwatch.events.worker import DeliveryWorker
 from litwatch.fulltext.worker import DeepPassWorker, TextPassWorker
 from litwatch.gates.context import Attribution, attributed, bookkeeping
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Worker, WorkGate
-from litwatch.jobs import commands, scheduler
+from litwatch.jobs import commands, nightly, scheduler
 from litwatch.jobs.context import model_gate
 from litwatch.jobs.worker import JobWorker
 from litwatch.links.worker import FindWorker, RecheckWorker
@@ -87,7 +88,9 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     scheduler, its fires (the nightly, the publication lookup), the jobs and the re-checks of
     placeholder links; full-text passes when an archive is configured too (they call models and
     have the archive fetch, so, like the schedule, they wait for cutover), Deep passes and finds
-    of release links when a card provider is loaded as well;
+    of release links when a card provider is loaded as well; whatever the schedule, the
+    nightly's parents and steps (a fire the schedule off does not run, but one started goes
+    on), and with an archive the text passes a nightly took on (docs/plans/a3-lanes.md, P3);
     and deliveries when any integration that reacts to events is loaded. Each kind is swept for
     what waits before the gate starts; the gate serves no other integration's deliveries, and
     ends their turns as it takes back (`store.work.UNSERVED`). And the MCP server (its session
@@ -99,8 +102,9 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     everything has stopped. Before any work starts, it takes over the batches left open that no
     live claim will read (`ModelGate.recover`), once for the process's life.
 
-    Before the sweeps, every open work item is given its priority's level (`store.work.relevel`),
-    which the image before declared work, run after a rollback, does not keep.
+    Before the sweeps, every open work item is given the level it stands at, from its kind and
+    priority (`store.work.relevel`), which the image before declared work, run after a
+    rollback, does not keep.
 
     The gate also runs the CLI's commands (`jobs.commands`), whatever the schedule: each is the
     owner's own request, which the command submits and follows. Startup and the stop run under
@@ -110,16 +114,21 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     models: ModelGate = app.state.models or model_gate(db, config)
     app.state.models = models
     workers: dict[str, Worker] = {}
-    swept: list[Callable[[], Awaitable[None]]] = []
+    # The nightlies an earlier image left open, made parents before anything is taken.
+    swept: list[Callable[[], Awaitable[None]]] = [lambda: nightly.sweep(db, config)]
     enabled = config.schedule.enabled
     archive = app.state.archive if enabled else None
     job_worker = None
+    # The nightly's parents and steps whatever the schedule: the CLI's runs on a `serve` with
+    # it off, and a scheduled one a killed `serve` left goes on, rather than hold what it holds.
+    workers |= nightly.step_workers(db, config, models, archived=app.state.archive is not None)
+    workers[NIGHTLY_COMMAND.kind] = nightly.worker(db, config, models)
+    workers[NIGHTLY.kind] = scheduler.nightly_worker(db, config, models)
     if enabled:
         schedule = scheduler.ScheduleWorker(db, config)
         job_worker = JobWorker(db, config, models, archive)
         workers |= {
             scheduler.SCHEDULE: schedule,
-            "nightly": scheduler.NightlyWorker(db, config, models),
             "publications": scheduler.PublicationsWorker(db, app.state.publications),
             jobs_store.WORK: job_worker,
             links_store.RECHECK: RecheckWorker(db),
@@ -131,6 +140,10 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
         if maker := integrations_api.card_maker(app.state.integrations):
             deep = workers[fulltext_store.DEEP_WORK] = DeepPassWorker(db, config, archive, maker)
             swept.append(deep.sweep)
+    elif app.state.archive is not None:  # the passes the CLI's nightly took on, no other
+        workers[fulltext_store.TEXT_WORK] = TextPassWorker(
+            db, config, app.state.archive, models, adopted_only=True
+        )
     if finder := integrations_api.link_finder(app.state):
         workers[links_store.FIND] = FindWorker(db, app.state.archive, finder)
     serving = commands.Serving(
@@ -189,8 +202,8 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
 
 
 async def _relevel(db: DatabaseGate) -> None:
-    """Give every open work item its priority's level (`store.work.relevel`), before anything is
-    submitted or taken: after a rollback, the image before declared work leaves them out."""
+    """Give every open work item the level it stands at (`store.work.relevel`), before anything
+    is submitted or taken: after a rollback, the image before declared work leaves it out."""
     async with db.write("relevel work") as unit:
         await work_queue.relevel(unit)
 

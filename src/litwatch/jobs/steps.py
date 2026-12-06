@@ -1,0 +1,318 @@
+"""The pipeline's step Services (docs/plans/a3-lanes.md, P3): intake, classification, analysis,
+grading, the text passes and the digests. The nightly runs each as a step of its own,
+a child item of its parent (`jobs.nightly`); a job's chunk runs classification, analysis,
+grading and a re-run's text passes inline, on its own papers (`jobs.worker`, `jobs.reruns`: D3).
+
+Each takes the run its calls and counts go on (`ModelRun`) and adds what it did to the run's
+counts; its caller reports them (a step's result: `timed`). Each recorded result settles its
+paper (effective grades, rarity, the library, its full-text pass) as it is recorded, in a
+change of the paper, which rechecks under the paper's lock that the paper is still due for the
+step (record once: `classification.record`, `analysis.record`, `grading.record`): two jobs that
+take the same due paper (a Process job and the nightly) record one result, and one event."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import Counter
+from collections.abc import Awaitable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+from litwatch import analysis, classification, digests, fulltext, grading, intake, links
+from litwatch.archive import ArchiveClient
+from litwatch.config import Config
+from litwatch.core import FAILED_RUNS, Cause, Paper, Topic
+from litwatch.core.fulltext import RECONCILE_LOOKBACK
+from litwatch.feedback import word
+from litwatch.gates.database import DatabaseGate
+from litwatch.integrations import archive as archive_integration
+from litwatch.jobs.context import ModelRun
+from litwatch.store import analyses as analyses_store
+from litwatch.store import classifications as classifications_store
+from litwatch.store import fulltext as fulltext_store
+from litwatch.store import papers as papers_store
+from litwatch.store import runs
+from litwatch.store import taxonomy as taxonomy_store
+from litwatch.store import verdicts as verdicts_store
+from litwatch.store import work as queue
+
+log = logging.getLogger(__name__)
+
+
+async def timed(run: ModelRun, service: Awaitable[dict[str, Any] | None]) -> dict[str, Any]:
+    """A step's result, its one shape: the counts its Service added to `run` (a run of the step's
+    own record, `jobs.context.on_run`), when it started and ended, and what more it returned."""
+    started = datetime.now(UTC)
+    extra = await service or {}
+    ended = datetime.now(UTC)
+    return {
+        "counts": dict(run.counts),
+        "started": started.isoformat(),
+        "ended": ended.isoformat(),
+        **extra,
+    }
+
+
+async def collect(db: DatabaseGate, config: Config, run: ModelRun, since: datetime) -> None:
+    """Harvest arXiv from `since`, recorded on the run: what it fetched, inserted and updated,
+    and the harvest's details, a try again of the step adding to what an earlier one recorded
+    (`store.runs.harvested`). An incomplete harvest does not stop the rest: what arrived is
+    classified, analysed and graded, and the gap stays open for the next run."""
+    result = await intake.collect(
+        db,
+        config.intake.categories,
+        since,
+        run.run_id,
+        archive=archive_integration.harvester(config),
+        rules=word.rules(config),
+    )
+    async with db.write("nightly: intake") as unit:
+        await runs.harvested(
+            unit,
+            run.run_id,
+            fetched=result.fetched,
+            inserted=result.inserted,
+            updated=result.updated,
+            intake=result.details,
+        )
+    run.add("rewritten", len(result.rewritten))
+
+
+async def classify(
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    limit: int | None = None,
+    ids: list[str] | None = None,
+) -> None:
+    """Classify every paper whose current text has no classification, up to `limit`, of `ids`
+    when given (a job's papers). A paper whose answers were unusable `FAILED_RUNS` runs in a row
+    is left for the owner (awaiting classification)."""
+    async with db.read("classify: due") as unit:
+        tree = await taxonomy_store.load(unit)
+        papers = (
+            [] if tree is None else await classifications_store.due(unit, FAILED_RUNS, limit, ids)
+        )
+    if tree is None:
+        log.warning("no taxonomy: nothing is classified until one is imported")
+        return
+    thresholds = config.classification.thresholds
+    rules = word.rules(config)
+    async with classification.classify(papers, tree, run.gateway, thresholds) as found:
+        async for c in found:
+            async with word.change(
+                db, c.paper.id, cause=Cause.VERDICT, rules=rules, name="record classification"
+            ) as done:
+                recorded = await classification.record(done.unit, c)
+            if recorded:
+                run.add("classified" if c.error is None else "classification_failed")
+
+
+async def analyse(
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    limit: int | None = None,
+    ids: list[str] | None = None,
+) -> None:
+    """Analyse every paper whose current text is classified and not analysed, up to `limit`, of
+    `ids` when given. A paper whose answers were unusable `FAILED_RUNS` runs in a row is left for
+    the owner, who can have it tried again. A paper whose analysis says it releases code or
+    weights has its links found, once per arXiv version (`links.due`)."""
+    async with db.read("analyse: due") as unit:
+        papers = await analyses_store.due(unit, FAILED_RUNS, limit, ids)
+    rules = word.rules(config)
+    async with analysis.analyse(papers, run.gateway) as found:
+        async for a in found:
+            async with word.change(
+                db, a.paper.id, cause=Cause.VERDICT, rules=rules, name="record analysis"
+            ) as done:
+                recorded = await analysis.record(done.unit, a)
+                if recorded and rules.find_links:
+                    await links.due(done.unit, [a.paper.id])
+            if recorded:
+                run.add("analysed" if a.error is None else "analysis_failed")
+
+
+async def retry_links(db: DatabaseGate, config: Config) -> None:
+    """The automatic finds of release links that failed lately, tried again: the nightly's, once
+    a night, after its analysis."""
+    if word.rules(config).find_links:
+        await links.retry(db)
+
+
+async def grade(
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    limit: int | None = None,
+    ids: list[str] | None = None,
+    *,
+    topic: Topic | None = None,
+    ladder: dict[str, Any] | None = None,
+    job: int | None = None,
+) -> dict[str, Any]:
+    """Grade every paper whose current text is due a grading for some topic, up to `limit`
+    papers, of `ids` when given (`grading.due`). A grading whose answers were unusable
+    `FAILED_RUNS` runs in a row is left for the owner, who can have it graded now.
+
+    With `topic`, a re-run's (jobs.md, D3): the papers of `ids` that have no verdict under the
+    topic's current version, each starting as far down its graders' lists as its `ladder` entry
+    says its earlier tries in job `job` reached on the same text (D4). Its recorded verdicts
+    name the job, whose passes their settle queues; one recorded under that version meanwhile
+    drops the result; a failure is not recorded but kept in the ladder for the next try. It
+    leaves alone the papers a nightly not yet past its grade step is still due to grade for the
+    topic (`store.work.night_grading`, `grading.due`): the night grades them under the topic's
+    current version, so their passes stay the night's, outside the re-run's ceiling and inside
+    the digests' wait. Returns the ladder after it (empty for the nightly's) and the papers it
+    left to the night (`night`)."""
+    ladder = dict(ladder or {})
+    night: list[str] = []
+    async with db.read("grade: due") as unit:
+        tree = await taxonomy_store.load(unit)
+        if tree is None:
+            return {"ladder": ladder, "night": night}
+        if topic is None:
+            due, passes = await grading.due(unit, tree, FAILED_RUNS, limit, ids)
+        else:
+            todo = await verdicts_store.ungraded_under(unit, topic.slug, topic.version, ids or [])
+            if todo and await queue.night_grading(unit):
+                tonight, _ = await grading.due(unit, tree, FAILED_RUNS, None, todo)
+                night = sorted({d.paper.id for d in tonight if d.topic.slug == topic.slug})
+                todo = [p for p in todo if p not in night]
+            name = tree.get(topic.slug).name
+            found = await papers_store.get_many(unit, todo)
+            due, passes = [_due(p, topic, name, ladder.get(p.id)) for p in found], []
+    rules = word.rules(config)
+    async with grading.grade(due, run.gateway, config.grading) as graded:
+        async for g in graded:
+            paper_id = g.due.paper.id
+            if topic is not None and g.verdict is None:
+                log.warning("re-run %s: %s failed: %s", job, paper_id, g.error)
+                ladder[paper_id] = {
+                    "revision": g.due.paper.revision,
+                    "runs": g.due.failed_runs + (1 if g.unusable else 0),
+                    # Both sides refused stops the grading: the next try asks both again.
+                    "refused": [] if g.stops else sorted(g.refused),
+                }
+                continue
+            async with word.change(
+                db, paper_id, cause=Cause.VERDICT, rules=rules, job=job, name="record grading"
+            ) as done:
+                recorded = await grading.record(done.unit, g, versioned=topic is not None)
+            if recorded:
+                run.add("graded" if g.verdict is not None else "grading_failed")
+                ladder.pop(paper_id, None)
+    if passes:
+        async with db.write("grading passes") as unit:  # only once every grading is recorded
+            await verdicts_store.passed(unit, passes)
+    return {"ladder": ladder, "night": night}
+
+
+def _due(paper: Paper, topic: Topic, name: str, ladder: dict[str, Any] | None) -> grading.Due:
+    """A re-run's grading of the paper, starting as far down its graders' lists as its earlier
+    tries in the job reached on the same text (D4); new text starts at the top."""
+    if ladder is None or ladder.get("revision") != paper.revision:
+        return grading.Due(paper, topic, name)
+    return grading.Due(paper, topic, name, ladder["runs"], frozenset(ladder["refused"]))
+
+
+@dataclass(frozen=True)
+class Night:
+    """The nightly whose text passes the step takes on: its parent, when it began (its fixed
+    `until`), until when it waits for its passes' first tries (its digests' cutoff), and whether
+    an archive reads their texts (without one, none is worked)."""
+
+    parent: int
+    began: datetime
+    until: datetime
+    archived: bool
+
+
+async def text_passes(
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    *,
+    night: Night | None = None,
+    job: int | None = None,
+    archive: ArchiveClient | None = None,
+    limit: int | None = None,
+) -> Counter[str]:
+    """The text-pass step's Service (D3), on its scope.
+
+    A re-run's (`job`): its passes, tried once each, up to `limit`, on `run` under its ceiling,
+    reading their texts from `archive` (`fulltext.work`); returns how the tries ended.
+
+    The nightly's (`night`): reconcile the full-text queue with the database: settle every
+    candidate paper (`store.fulltext.candidates`: those with a pass open, those the rule may
+    give one, those read for an older version or revision), so a trigger missed costs at most a
+    night (pipeline.md, sections 6 and 8). Then make the failed passes ready again, those with
+    fewer than `FAILED_RUNS` failed runs that failed before the nightly began (one that failed
+    in this night waits for the next, as the queue's wave was tried once). Every pass these
+    writes submit is taken on by the night as it goes (`store.fulltext.submit`), and so is
+    every one open from before, as the nightly worked each due pass before. From then the
+    night's records lend their passes' attempts the night's run and batch deadline
+    (`store.fulltext.routed`); then wait until each the night took on has had its first try
+    (`first_tries`), as the nightly tried each once before composing. Their items work them.
+    Its counts are on `run`."""
+    if job is not None:
+        if archive is None:
+            return Counter()
+        return await fulltext.work(db, config, archive, run=run, job=job, limit=limit)
+    assert night is not None  # a step's scope is a night or a re-run
+    async with db.read("reconcile text passes") as unit:
+        reconciled = await fulltext_store.candidates(unit, RECONCILE_LOOKBACK)
+    await word.settle_all(db, reconciled, cause=Cause.VERDICT, rules=word.rules(config))
+    run.add("fulltext_reconciled", len(reconciled))
+    async with db.write("retry failed text passes", taxonomy="shared") as unit:
+        retried = await fulltext_store.retry_failed(unit, FAILED_RUNS, before=night.began)
+    run.add("fulltext_retried", retried)  # once it committed
+    if not night.archived:
+        log.warning("no archive configured: full-text passes wait")
+        return Counter()
+    async with db.read("text passes: open") as unit:
+        found = await fulltext_store.open_ids(unit)
+    for pass_id in found:  # each in a unit of its own, as a sweep does
+        async with db.write("text passes: take on") as unit:
+            await fulltext_store.submit_open(unit, pass_id)
+    async with db.write("text passes: routed") as unit:
+        await fulltext_store.routed(unit, night.parent)
+    await first_tries(db, night.parent, night.until)
+    return Counter()
+
+
+FIRST_TRY_TICK = 2.0  # how often the passes step looks at the night's first tries
+
+
+async def first_tries(db: DatabaseGate, parent_id: int, until: datetime) -> None:
+    """Wait until each pass the nightly `parent_id` took on has had its first try this night
+    (`store.fulltext.untried`: its record notes it, awaiting its text included), but those whose
+    attempt is not due, or until `until`, as the nightly tried each due pass once before its
+    digests. Their items run them."""
+    while (left := (until - datetime.now(UTC)).total_seconds()) > 0:
+        async with db.read("nightly: the passes' first tries") as unit:
+            if not await fulltext_store.untried(unit, parent_id):
+                return
+        await asyncio.sleep(min(FIRST_TRY_TICK, left))
+
+
+def cutoff(config: Config, deadline: datetime | None, batching: bool, graded: datetime) -> datetime:
+    """When the digests stop waiting for the passes (digests.md, timing): the night's deadline
+    when the night batches; else `[digests] wait_minutes` from when grading ended (`graded`; the
+    passes go as normal calls), though never past the night's deadline when there is one."""
+    waited = graded + timedelta(minutes=config.digests.wait_minutes)
+    if deadline is None:
+        return waited
+    return deadline if batching else min(deadline, waited)
+
+
+async def write_digests(db: DatabaseGate, config: Config, run: ModelRun, today: date) -> None:
+    """The night's digests, those of `today`."""
+    async with db.read("digests: taxonomy") as unit:
+        tree = await taxonomy_store.load(unit)
+    if tree is None:
+        return
+    await digests.nightly(db, run, tree, today, rules=word.rules(config))

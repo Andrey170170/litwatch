@@ -54,9 +54,8 @@ class Level(IntEnum):
 
 
 def by_priority(priority: int) -> Level:
-    """The level of a class of work at `priority` until P3 declares levels by whose work it is
-    (docs/plans/a3-lanes.md): nondecreasing in priority alone, so ordering by level and then
-    priority is today's order by priority. `store.work` writes it in SQL too (`_LEVEL`)."""
+    """The level of a class of work this image does not declare, by its priority alone (a row
+    of a kind written by another image): nondecreasing in priority, as P7 gave every class."""
     return Level(min(max(priority, Level.OWNER), Level.BACKGROUND))
 
 
@@ -140,12 +139,14 @@ class UndeclaredWorkError(LookupError):
     """A class of work with no declaration: it cannot be submitted."""
 
 
-def _in(lane: Lane, *holds: Hold, priority: int = 0) -> Declaration:
-    return Declaration(lane, by_priority(priority), priority, holds)
+def _at(
+    lane: Lane, level: Level, *holds: Hold, priority: int = 0, needs: tuple[str, ...] = ()
+) -> Declaration:
+    return Declaration(lane, level, priority, holds, needs)
 
 
 def _owner(*holds: Hold, priority: int = 0) -> Declaration:
-    return _in(Lane.OWNER, *holds, priority=priority)
+    return _at(Lane.OWNER, Level.OWNER, *holds, priority=priority)
 
 
 _PREFIX = "command:"  # a CLI command's kind (`jobs.commands.kind`)
@@ -153,6 +154,7 @@ _PREFIX = "command:"  # a CLI command's kind (`jobs.commands.kind`)
 # The classes the code names, each declared in `DECLARED`.
 SCHEDULE = WorkClass("schedule")  # the scheduler's one item (`jobs.scheduler`)
 NIGHTLY = WorkClass("nightly")  # a scheduled nightly fire
+NIGHTLY_COMMAND = WorkClass(_PREFIX + "nightly")  # the CLI's nightly
 PUBLICATIONS = WorkClass("publications")  # a scheduled publication lookup
 DELIVERY = WorkClass("deliver")  # an integration's delivery turn, keyed by its name
 RECHECK = WorkClass("link check")  # a release link's re-check
@@ -166,38 +168,101 @@ DEEP_REQUEST = WorkClass("deep", "request")
 DEEP_AUTOMATIC = WorkClass("deep", "automatic")
 DEEP_BACKGROUND = WorkClass("deep", "background")
 PUBLICATIONS_OF_ONE = WorkClass(_PREFIX + "publications", "paper")  # `publications --paper`
+# A nightly's record of a text pass it takes on (docs/plans/a3-lanes.md, D2): a lasting child
+# no process serves, which ends as the pass settles (`store.work.oblige`, `store.fulltext`).
+NIGHT_PASS_KIND = "night_pass"
+NIGHT_PASS = WorkClass(NIGHT_PASS_KIND)
 
-# Every class of work, as A3's P7 declares today's routing (docs/plans/a3-lanes.md, P7): each
-# kind in the lane P1 put it in, each admission it had an exclusive hold, today's priorities,
-# and each level by its priority alone (`by_priority`), so the order is today's. A CLI command's
-# item holds nothing unless it waits for scheduled work (one Deep job at a time; a publication
-# lookup never beside the scheduled one); the CLI's nightly is in the owner lane while the run
-# lock keeps one nightly at a time. P3 routes jobs by subtype and Deep passes by purpose, and
-# sets levels by whose work it is; until then they share their kind's lane and hold.
+# The nightly's parents, a scheduled fire and the CLI's, each run in turns (`jobs.nightly`),
+# and its steps, each a child of its parent keyed by it and the step's name.
+NIGHTLY_PARENTS = (NIGHTLY, NIGHTLY_COMMAND)
+NIGHTLIES = tuple(w.kind for w in NIGHTLY_PARENTS)
+STEPS = ("intake", "classify", "analyse", "grade", "passes", "digests")
+
+
+def step(name: str) -> WorkClass:
+    """The class of the nightly's step `name`."""
+    return WorkClass(f"nightly:{name}")
+
+
+def step_of(kind: str) -> str | None:
+    """The nightly's step an item of `kind` is, by its name; None for any other kind."""
+    name = kind.removeprefix("nightly:")
+    return name if name != kind and name in STEPS else None
+
+
+# What a nightly holds from its first claim to its end: one nightly at a time, no intake beside
+# it, and no digest written beside it (docs/plans/a3-lanes.md, "Declared work").
+_NIGHT = (Hold("nightly"), Hold("digests"))
+
+
+# An automatic text pass the night took on waits until the night has routed its records
+# (`store.work.NEEDS`, `store.fulltext.routed`), as the nightly held its passes to its text-pass
+# stage: so it runs in the night's batches and on its run, not as a normal call of its own.
+ROUTED = "routed"
+
+
+def _night(*holds: Hold) -> Declaration:
+    return _at(Lane.NIGHTLY, Level.NIGHTLY, *holds)
+
+
+# Every class of work (docs/plans/a3-lanes.md, "Structure"): its lane, its level by whose work
+# it is, its priority within the level (today's), and what it holds while it runs.
+# - A nightly, a fire or the CLI's, holds `nightly` and `digests` to its end, so the intake
+#   commands (holding `nightly`) and the other digest writers (Write again, `digests write`,
+#   holding `digests`) wait for it; each step holds its own step, and the digests step holds
+#   nothing, running under its parent's `digests`.
+# - Jobs' chunks by subtype: what the owner waits on in the owner lane, re-runs and replays in
+#   the background lane at the lowest level, during a night too, each subtype under a hold of
+#   its own, so one never holds another's share.
+# - Text passes in the passes lane, by who asked; Deep passes in the lane and level of who
+#   asked, all holding `deep`, as the deep service runs one read at a time: a freed read goes
+#   to the highest level waiting.
+# - A CLI command's item holds nothing unless it waits for other work (one Deep job at a time;
+#   a publication lookup never beside the scheduled one).
 DECLARED: dict[WorkClass, Declaration] = {
     SCHEDULE: _owner(Hold("schedule")),
-    NIGHTLY: _in(Lane.NIGHTLY, Hold("nightly")),
+    NIGHTLY: _night(*_NIGHT),
+    NIGHTLY_COMMAND: _night(*_NIGHT),
+    **{step(name): _night(Hold(f"nightly:{name}")) for name in STEPS if name != "digests"},
+    step("digests"): _night(),
+    NIGHT_PASS: _at(Lane.PASSES, Level.NIGHTLY),
     PUBLICATIONS: _owner(Hold("publications")),
-    DELIVERY: _in(Lane.DELIVERIES, Hold("deliver:{key}")),
+    DELIVERY: _at(Lane.DELIVERIES, Level.NIGHTLY, Hold("deliver:{key}")),
     RECHECK: _owner(Hold("link check")),
+    # Owner before automatic finds, within the owner's level.
     FIND_BY_OWNER: _owner(Hold("links")),
     FIND: _owner(Hold("links"), priority=1),
-    # The jobs the owner waits on go first: each is one short chunk.
-    WorkClass("job", "process"): _owner(Hold("job")),
-    WorkClass("job", "digest"): _owner(Hold("job")),
-    WorkClass("job", "rerun"): _owner(Hold("job"), priority=1),
-    WorkClass("job", "replay"): _owner(Hold("job"), priority=1),
-    TEXT_REQUEST: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_REQUEST_PRIORITY),
-    TEXT_AUTOMATIC: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_PRIORITY),
-    TEXT_BACKGROUND: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY),
+    WorkClass("job", "process"): _owner(Hold("job:process")),
+    WorkClass("job", "digest"): _owner(Hold("digests")),
+    WorkClass("job", "rerun"): _at(
+        Lane.BACKGROUND, Level.BACKGROUND, Hold("job:rerun"), priority=1
+    ),
+    WorkClass("job", "replay"): _at(
+        Lane.BACKGROUND, Level.BACKGROUND, Hold("job:replay"), priority=1
+    ),
+    TEXT_REQUEST: _at(
+        Lane.PASSES, Level.OWNER, Hold("fulltext:{key}"), priority=TEXT_REQUEST_PRIORITY
+    ),
+    TEXT_AUTOMATIC: _at(
+        Lane.PASSES,
+        Level.NIGHTLY,
+        Hold("fulltext:{key}"),
+        priority=TEXT_PRIORITY,
+        needs=(ROUTED,),
+    ),
+    TEXT_BACKGROUND: _at(
+        Lane.PASSES, Level.BACKGROUND, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY
+    ),
     DEEP_REQUEST: _owner(Hold("deep"), priority=REQUEST_PRIORITY),
-    DEEP_AUTOMATIC: _owner(Hold("deep"), priority=AUTOMATIC_PRIORITY),
-    DEEP_BACKGROUND: _owner(Hold("deep"), priority=BACKGROUND_PRIORITY),
-    WorkClass(_PREFIX + "nightly"): _owner(),
-    WorkClass(_PREFIX + "digests"): _owner(),
-    WorkClass(_PREFIX + "intake"): _owner(),
-    WorkClass(_PREFIX + "intake-catalog"): _owner(),
-    WorkClass(_PREFIX + "intake-archive"): _owner(),
+    DEEP_AUTOMATIC: _at(Lane.PASSES, Level.NIGHTLY, Hold("deep"), priority=AUTOMATIC_PRIORITY),
+    DEEP_BACKGROUND: _at(
+        Lane.BACKGROUND, Level.BACKGROUND, Hold("deep"), priority=BACKGROUND_PRIORITY
+    ),
+    WorkClass(_PREFIX + "digests"): _owner(Hold("digests")),
+    WorkClass(_PREFIX + "intake"): _night(Hold("nightly")),
+    WorkClass(_PREFIX + "intake-catalog"): _night(Hold("nightly")),
+    WorkClass(_PREFIX + "intake-archive"): _night(Hold("nightly")),
     WorkClass(_PREFIX + "fulltext"): _owner(),
     WorkClass(_PREFIX + "deep"): _owner(Hold("deep")),
     WorkClass(_PREFIX + "publications"): _owner(Hold("publications")),
@@ -245,6 +310,25 @@ def pass_work(deep: bool, priority: int) -> WorkClass:
     return TEXT_AUTOMATIC if priority < BACKGROUND_PRIORITY else TEXT_BACKGROUND
 
 
+def level_of(kind: str, priority: int, work_class: str | None) -> Level:
+    """The level an open item of `kind` stands at, from its kind and its priority as they are
+    now, as `serve` sets it on starting (`store.work.relevel`): the image before declared work,
+    run after a rollback, writes rows with no class or level, and raises a pass's priority (an
+    automatic Deep pass the owner asked for) without its class or level. A pass by its
+    priority (`pass_work`); a job's chunk by its class, or with none by its priority (the owner's
+    first, `store.jobs.FIRST`) and a find likewise (the owner's at 0); any other by its class, or
+    its kind's; one this image does not declare by its priority (`by_priority`)."""
+    if kind in ("deep", "fulltext"):
+        return declared(pass_work(kind == "deep", priority)).level
+    if kind == "job" and work_class is None:
+        return Level.OWNER if priority <= 0 else Level.BACKGROUND
+    if kind == FIND.kind and work_class is None:
+        return declared(find(priority <= 0)).level
+    work = WorkClass(kind) if work_class is None else WorkClass.named(work_class)
+    found = DECLARED.get(work)
+    return by_priority(priority) if found is None else found.level
+
+
 @dataclass(frozen=True)
 class WorkItem:
     """A work item as stored. While it runs, `lease_token` and `lease_until` are its lease: the
@@ -267,6 +351,9 @@ class WorkItem:
     level: int = 0  # its place in line among those due (`Level`): the lowest first
     result: Any = None
     cancel_asked: datetime | None = None
+    parent: int | None = None  # the parent whose child it is
+    turns: bool = False  # a parent, run in turns (`jobs.orchestrator`)
+    run_id: int | None = None  # the run it works (a job's chunk, a parent's across its turns)
 
 
 # The `not_before` of a parent that waits on its children with no deadline: only the unit that

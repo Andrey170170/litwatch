@@ -99,8 +99,7 @@ _SERVES = "(r.work_id IS NULL OR (r.finished_at IS NOT NULL AND r.error IS NULL)
 async def last_served(unit: ReadUnit, kind: str) -> datetime | None:
     """When the newest run of `kind` that serves a fire started (`_SERVES`): a fire since is
     due. A run of this image still open serves none yet: its fire is submitted, and its item
-    finds out under the run lock, or what its kind holds, whether that run served it
-    (`served`)."""
+    finds out under what its kind holds whether that run served it (`served`)."""
     row = await (
         await unit.execute(
             f"SELECT max(r.started_at) AS at FROM runs r WHERE r.kind = %s AND {_SERVES}",
@@ -115,8 +114,7 @@ async def served(unit: ReadUnit, kind: str, fired: datetime) -> bool:
     (`_SERVES`): closed without an error (by hand, or the fire's own earlier attempt, its item's
     end lost after it), or the image before's. One cut off (the database lost, its close failed,
     its process or the service stopping) served nothing. Read where no other run of `kind` can
-    be under way (under the run lock, or what the kind holds), so a run not closed is a dead
-    one."""
+    be under way (under what the kind holds), so a run not closed is a dead one."""
     row = await (
         await unit.execute(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.kind = %s AND r.started_at >= %s "
@@ -161,11 +159,51 @@ async def update(unit: WriteUnit, run_id: int, **fields: Any) -> None:
     await _set(unit, run_id, [], fields)
 
 
+async def harvested(
+    unit: WriteUnit, run_id: int, *, fetched: int, inserted: int, updated: int, intake: Any
+) -> None:
+    """Record a harvest on the run (the nightly's intake step): the papers it inserted and
+    updated added to what an earlier try of the step recorded, which stored its papers, so a
+    try again that finds them stored counts none and zeroes nothing; what it fetched, the larger
+    of the tries' (each fetches the window again); its details, the latest."""
+    await unit.execute(
+        "UPDATE runs SET fetched = greatest(coalesce(fetched, 0), %s), "
+        "inserted = coalesce(inserted, 0) + %s, updated = coalesce(updated, 0) + %s, "
+        "intake = %s WHERE id = %s",
+        (
+            fetched,
+            inserted,
+            updated,
+            None if intake is None else Jsonb(stored_json(intake)),
+            run_id,
+        ),
+    )
+
+
 async def finish(unit: WriteUnit, run_id: int, **fields: Any) -> None:
     """Close the run, setting any of the fields `update` takes. Its end is the clock's as this
     is written, after the locks its unit waited for: a nightly's, compared with when a job was
     put on tonight's run under the same lock (`store.jobs.release`), says which went first."""
     await _set(unit, run_id, [sql.SQL("finished_at = clock_timestamp()")], fields)
+
+
+async def closed(unit: ReadUnit, run_id: int) -> bool:
+    """Whether the run has closed (`finish`)."""
+    row = await (
+        await unit.execute("SELECT finished_at FROM runs WHERE id = %s", (run_id,))
+    ).fetchone()
+    return row is not None and row["finished_at"] is not None
+
+
+async def add_counts(unit: WriteUnit, run_id: int, counts: dict[str, int]) -> None:
+    """Add `counts` to the run's, key by key: work that ended after the run closed, begun on
+    it (a try of a pass a nightly took on, `store.fulltext.tried`)."""
+    await unit.execute(
+        "UPDATE runs r SET counts = coalesce(r.counts, '{}') || coalesce((SELECT "
+        "jsonb_object_agg(a.key, coalesce((r.counts ->> a.key)::bigint, 0) + a.value::bigint) "
+        "FROM jsonb_each_text(%s) a), '{}') WHERE r.id = %s",
+        (Jsonb(counts), run_id),
+    )
 
 
 async def _set(

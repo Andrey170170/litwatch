@@ -50,6 +50,7 @@ from litwatch.core.fulltext import (
     AUTOMATIC_PRIORITY,
     BACKGROUND_PRIORITY,
     TEXT_PRIORITY,
+    TEXT_REQUEST_PRIORITY,
     PassKind,
     PassState,
     deep_to_drop,
@@ -309,7 +310,16 @@ async def _settle(
         await outbox.emit(
             unit, events.PAPER_SAVED if result.saved else events.PAPER_UNSAVED, paper_id
         )
-    await _text_pass(unit, paper_id, topics, tree, after, read.text.get(paper_id), claimed, job)
+    # A paper the owner had processed: its passes go as their requests do, whoever ran its
+    # steps (the job, or a nightly run before it), its failed job put back first. Its text pass
+    # is queued as the owner's from the start, so a night takes it on as theirs, never holding
+    # a charge of its `--limit` for a moment. A paper without a Process job has none to settle.
+    owners = False
+    if paper_id in read.with_process:
+        await jobs_store.settle_process(unit, paper_id, owner=cause == Cause.OWNER and steps)
+        owners = await jobs_store.processing(unit, paper_id)
+    text = read.text.get(paper_id)
+    await _text_pass(unit, paper_id, topics, tree, after, text, claimed, job, owners=owners)
     await _deep_pass(
         unit,
         paper_id,
@@ -321,13 +331,8 @@ async def _settle(
         claimed,
         job,
     )
-    # A paper the owner had processed: its passes go as their requests do, whoever ran its
-    # steps (the job, or a nightly run before it), its failed job put back first. A paper
-    # without a Process job has none to settle.
-    if paper_id in read.with_process:
-        await jobs_store.settle_process(unit, paper_id, owner=cause == Cause.OWNER and steps)
-        if await jobs_store.processing(unit, paper_id):
-            await fulltext_store.owners_first(unit, [paper_id])
+    if owners:
+        await fulltext_store.owners_first(unit, [paper_id])
     return result
 
 
@@ -340,13 +345,25 @@ async def _text_pass(
     found: fulltext_store.Facts | None,
     claimed: int | None,
     job: int | None = None,
+    *,
+    owners: bool = False,
 ) -> None:
     """Queue the paper's Brief or Weight re-check when it qualifies on its effective Fits and
     grades in active topics, an Area's including its descendants' (pipeline.md, sections 4
     and 6), or again for a newer arXiv version
     (section 8); relabel one not started that it now wants for another reason, and drop one it
-    no longer qualifies for."""
-    if found is None or found.dropped:
+    no longer qualifies for. A dropped paper's pass waiting to be tried is left as it is, for the
+    paper may come back (`store.fulltext.submit_restored`), but its item ends, as no claim takes
+    the pass meanwhile (`store.fulltext.withdraw`); a night's record of it ends either way, a
+    running one's too (`store.fulltext.settle_dropped`)."""
+    if found is None:
+        return
+    if found.dropped:
+        last = found.last
+        if last is not None and last.state in (PassState.AWAITING_TEXT, PassState.READY):
+            await fulltext_store.withdraw(unit, [{"id": last.id, "kind": last.kind}])
+        elif last is not None:
+            await fulltext_store.settle_dropped(unit, [last.id])
         return
     last, ours = found.last, found.last is not None and found.last.id == claimed
     if ours and last.state == PassState.RUNNING:
@@ -380,7 +397,10 @@ async def _text_pass(
         await fulltext_store.relabel(unit, last.id, *want, claimed=ours)
     elif want is not None and to_queue(want, last, found.version):
         kind, reason = want
-        priority = TEXT_PRIORITY if job is None else BACKGROUND_PRIORITY
+        if owners:  # its Process job's, as `store.fulltext.owners_first` routes it
+            job, priority = None, TEXT_REQUEST_PRIORITY
+        else:
+            priority = TEXT_PRIORITY if job is None else BACKGROUND_PRIORITY
         await fulltext_store.queue(unit, paper_id, found.revision, kind, reason, priority, job)
 
 

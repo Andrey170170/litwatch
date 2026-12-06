@@ -233,13 +233,13 @@ async def digest(digest_id: int, db: Db) -> s.Digest:
 
 @router.post("/{digest_id}/write", status_code=202, responses=WRITE_AGAIN)
 async def write_again(digest_id: int, request: Request, db: Db) -> s.Digest:
-    """Write a failed digest again, as a job (DESIGN.md, Jobs): queued now, and written by the
-    jobs worker as soon as the run lock is free (a nightly run or another job's chunk may hold
-    it), over the papers due for it then; it may fail again. Asked again while its job is
-    queued or running, it answers with that job; a failed one goes back in the queue. 409 when
-    it is not failed (written meanwhile) or its topic is not active, checked under the digest's
-    row lock, or when the schedule is off (no worker runs jobs). Answers with the digest and its
-    job."""
+    """Write a failed digest again, as a job (DESIGN.md, Jobs): queued now, and written by the jobs
+    worker once nothing else holds `digests` (a started nightly holds it to its end, `litwatch
+    digests write` while it runs), over the papers due for it then; it may fail again. Asked
+    again while its job is queued or running, it answers with that job; a failed one goes back
+    in the queue. 409 when it is not failed (written meanwhile) or its topic is not active,
+    checked under the digest's row lock, or when the schedule is off (no worker runs jobs).
+    Answers with the digest and its job."""
     async with db.read("digest to write again") as c:
         await _digest(c, digest_id)
     if not request.app.state.config.schedule.enabled:

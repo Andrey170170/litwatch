@@ -215,8 +215,8 @@ export function labelled(q: Quality, paper_id: string, topic: string, value: Lab
   return { ...q, night: { ...q.night, splits } };
 }
 
-/** The quality page with what a digest's write-again said while it is still to be written (it failed again, or a
- * job holds the run lock): kept with the row, as a settlement is, for the page shown now or returned to. */
+/** The quality page with what a digest's write-again said while it is still to be written (it failed again, or a nightly run
+ * or another digest being written holds the digests): kept with the row, as a settlement is, for the page shown now or returned to. */
 export function noted(q: Quality, id: number, note: string): Quality {
   return { ...q, night: { ...q.night, digests: q.night.digests.map((d) => (d.id === id ? { ...d, note } : d)) } };
 }
