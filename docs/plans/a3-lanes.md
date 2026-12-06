@@ -482,3 +482,19 @@ section 6's leases).
 - A non-batching night's `[digests] wait_minutes` cutoff runs from the grade step's recorded end (a failed grade step
   included), capped by the night's deadline when there is one, and is carried through replay; not from when the
   parent first records the digest wait.
+
+**P3**, from P7's build (`core.work`, `store.work`):
+- `store.work.submit` and `ensure` take a `WorkClass` and nothing about admission or priority; `Turn.submit` and
+  `Turn.step` take `work=`. Each of P3's classes (the nightly parent, each step, the pass records) is a row of
+  `core.work.DECLARED`, and the CLI nightly and intake commands' rows change there. Tests declare test classes with
+  `tests.working.declared`.
+- P7 keeps today's order, so some levels differ from the Structure table: the scheduler, link checks, the scheduled
+  publication lookup and every job subtype are at the owner's level (re-runs and replays below Process by
+  priority), deliveries at the nightly's. P3 sets them as its table says.
+- A need changes with no notification of its own: the Work gate looks again on any notification or its poll
+  (30 s). What makes one of P3's needs hold (a nightly parent's end, a step's) ends or submits an item, which
+  notifies.
+- A child declaring a resource its parent holds in a conflicting mode is refused at submission (`ValueError`), so
+  the digests step declares no `digests` hold.
+- Rows written by the image before P7 (a rollback) have no class and level 0, the owner's, until they end; their
+  admission is their exclusive hold.
