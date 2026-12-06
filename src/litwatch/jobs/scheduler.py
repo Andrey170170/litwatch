@@ -34,7 +34,8 @@ from datetime import UTC, datetime, timedelta
 from croniter import CroniterBadDateError, croniter
 
 from litwatch.config import Config
-from litwatch.core.work import WorkItem
+from litwatch.core.work import NIGHTLY, PUBLICATIONS, WorkClass, WorkItem
+from litwatch.core.work import SCHEDULE as SCHEDULE_WORK
 from litwatch.gates.database import BusyError, DatabaseGate, LeaseLostError, ReadUnit
 from litwatch.gates.work import Later, retryable
 from litwatch.jobs import nightly, publications
@@ -51,13 +52,17 @@ WAIT = timedelta(seconds=30)
 # The longest a fire whose nightly did not close waits to run again (`close_backoff`).
 CLOSE_WAIT_MOST = timedelta(hours=1)
 # The scheduler's own work item: one, which waits for the next fire.
-SCHEDULE = "schedule"
+SCHEDULE = SCHEDULE_WORK.kind
 
 
 @dataclass(frozen=True)
 class Job:
-    kind: str  # its fires' work kind, and the run kind its runs record
+    work: WorkClass  # its fires' class of work, whose kind is the run kind its runs record
     cron: str
+
+    @property
+    def kind(self) -> str:
+        return self.work.kind
 
 
 def last_fire(cron: str, now: datetime) -> datetime:
@@ -112,8 +117,8 @@ def soonest(crons: list[str], now: datetime) -> datetime | None:
 
 def jobs(config: Config) -> list[Job]:
     return [
-        Job("nightly", config.schedule.nightly),
-        Job("publications", config.schedule.publications),
+        Job(NIGHTLY, config.schedule.nightly),
+        Job(PUBLICATIONS, config.schedule.publications),
     ]
 
 
@@ -135,7 +140,7 @@ class ScheduleWorker:
         job's chunk goes ahead of a nightly due; then the scheduler's item, for the next fire."""
         after = await self.fires()
         async with self.db.write("schedule: the next fire") as unit:
-            await work.submit(unit, SCHEDULE, SCHEDULE, not_before=after.at)
+            await work.submit(unit, SCHEDULE_WORK, SCHEDULE, not_before=after.at)
 
     async def __call__(self, item: WorkItem) -> Later:
         """Submit the fires due, then wait for the next. One that fails waits `WAIT` and looks
@@ -159,7 +164,7 @@ class ScheduleWorker:
                 last = await runs.last_served(unit, job.kind)
                 if (fired := due_fire(job.cron, now, last)) is not None:
                     found = await work.submit(
-                        unit, job.kind, fire_key(fired), not_before=fired, lasting=True
+                        unit, job.work, fire_key(fired), not_before=fired, lasting=True
                     )
                     log.info("scheduler: %s of %s submitted (item %s)", job.kind, fired, found.id)
         after = soonest([job.cron for job in self.todo], now)

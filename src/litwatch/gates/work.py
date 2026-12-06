@@ -5,18 +5,20 @@ and records how each ended.
     gate = WorkGate(db)
     await gate.run({"fulltext": fulltext_worker, "deliver": deliver_worker})   # until cancelled
 
-Work is submitted elsewhere, by `store.work.submit` in the submitter's own unit. `run` takes
-what is due, as many items at once as each one's lane admits (`core.work.Lane`, its capacity in
-Postgres), and within a lane one at a time per admission (a kind, a text pass, or an integration
-for deliveries). The run loop takes each claim through its commit and hands it to a supervisor
-of its own, which owns it to the item's settling: it runs the Worker in a task of its own under
-the work context (`gates.context`), where the item's lease fences the task's write units
-(`gates.database`) and its gate calls are attributed to the item, and it keeps the lease
-beating. A lease starts when its claim wins admission, and a claim whose lease ran out before
-its Worker could start is given back. A renewal is bounded by the lease it renews: one that
-fails, finds the lease lost, or does not confirm it before it lapses, cancels the Worker, and
-whatever the Worker returns after that is ignored. An item whose lease expires (its process
-died, or lost the database) is taken back and run again, by this process or another.
+Work is submitted elsewhere, by `store.work.submit` in the submitter's own unit, of a class of
+work its map declares (`core.work.DECLARED`). `run` takes what is due, the owner's level first,
+as many items at once as each one's lane admits (`core.work.Lane`, its capacity in Postgres),
+and among them only those whose holds conflict with nothing running (a kind's, a text pass's, an
+integration's for deliveries) and whose needs hold. The run loop takes each claim through its
+commit and hands it to a supervisor of its own, which owns it to the item's settling: it runs
+the Worker in a task of its own under the work context (`gates.context`), where the item's lease
+fences the task's write units (`gates.database`) and its gate calls are attributed to the item,
+and it keeps the lease beating. A lease starts when its claim wins admission, and a claim whose
+lease ran out before its Worker could start is given back. A renewal is bounded by the lease it
+renews: one that fails, finds the lease lost, or does not confirm it before it lapses, cancels
+the Worker, and whatever the Worker returns after that is ignored. An item whose lease expires
+(its process died, or lost the database) is taken back and run again, by this process or
+another.
 
 A Worker returns how the item ended: `Done` (or None), `Later` to have it wait and run again,
 or `Settled` when it settled the item itself, in its own unit (an Orchestrator's turn).
@@ -281,8 +283,8 @@ class WorkGate:
                 since = asyncio.get_running_loop().time()
                 return await queue.stamp(unit, claimed, self.lease), since
         except psycopg.errors.UniqueViolation:
-            # Another process took one for the same admission at once, or a parent holding it
-            # between turns since (`work_items_turns`); its settling wakes us.
+            # One of the same admission was claimed past the claim lock (an image before
+            # declared work); its settling wakes us.
             return None
 
     async def _unwound(self) -> None:
@@ -394,7 +396,7 @@ class WorkGate:
         task = asyncio.create_task(self._supervise(item, workers[item.kind], since))
         supervisors.add(task)
         task.add_done_callback(supervisors.discard)
-        task.add_done_callback(lambda _: self._wake.set())  # its admission is free again
+        task.add_done_callback(lambda _: self._wake.set())  # its holds are free again
         return True
 
     async def _cancels(self) -> None:

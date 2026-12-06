@@ -18,6 +18,7 @@ from litwatch.api import jobs as jobs_api
 from litwatch.api import reading as api_reading
 from litwatch.core import Cause, Depth, Status
 from litwatch.core.fulltext import REQUEST_PRIORITY, TEXT_REQUEST_PRIORITY
+from litwatch.core.work import NIGHTLY
 from litwatch.feedback import misses
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Later, WorkGate
@@ -694,7 +695,7 @@ async def test_a_chunk_claimed_as_a_fire_is_published_waits_for_that_nightly(
 
     async def publish() -> None:
         async with sessions.Bridge(conn).write("schedule: nightly", locks=["fire"]) as unit:
-            await queue.submit(unit, "nightly", "a fire", lasting=True)
+            await queue.submit(unit, NIGHTLY, "a fire", lasting=True)
             published.set()
             await commit.wait()
 
@@ -827,7 +828,7 @@ async def test_a_job_put_on_tonights_run_while_the_fires_close_waits_is_released
     monkeypatch.setattr(nightly, "_steps", steps)
     async with db.write("a fire's item") as unit:
         fired = scheduler.fire_key(datetime(2026, 10, 12, tzinfo=UTC))
-        item = await queue.submit(unit, "nightly", fired, lasting=True)
+        item = await queue.submit(unit, NIGHTLY, fired, lasting=True)
     nightly_worker = scheduler.NightlyWorker(db, CONFIG, models.gate(CONFIG))
     async with serving(WorkGate(db, poll=0.1), {"nightly": nightly_worker}):
         holder = None

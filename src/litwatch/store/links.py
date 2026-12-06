@@ -23,16 +23,15 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
+from litwatch.core import work as classes
 from litwatch.core.contracts import deep as contract
 from litwatch.core.links import Find, FoundBy, Identity, ReleaseLink, State, recheck_key
 from litwatch.core.work import WorkItem
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
 
-FIND = "links"
-RECHECK = "link check"
-# The owner's finds go before the automatic ones.
-OWNERS_PRIORITY, AUTOMATIC_PRIORITY = 0, 1
+FIND = classes.FIND.kind
+RECHECK = classes.RECHECK.kind
 
 _COLUMNS = "id, paper_id, version, url, kind, state, license, checked_at, found_by, rechecks"
 
@@ -84,10 +83,8 @@ async def submit_find(unit: WriteUnit, paper_id: str, of: Identity, *, by: Found
     key = of.key(paper_id)
     scope = {"paper_id": paper_id, "version": of.version, "updated": of.updated}
     if by == "owner":
-        key, priority = f"{key}#{uuid4()}", OWNERS_PRIORITY
-    else:
-        key, priority = key, AUTOMATIC_PRIORITY
-    return await work.submit(unit, FIND, key, scope=scope | {"by": by}, priority=priority)
+        key = f"{key}#{uuid4()}"
+    return await work.submit(unit, classes.find(by == "owner"), key, scope=scope | {"by": by})
 
 
 def _answered(answer: Any) -> bool:
@@ -200,7 +197,7 @@ async def submit_recheck(unit: WriteUnit, link: ReleaseLink, check: int, at: dat
     next from the unit of the one before it, which records that one."""
     await work.submit(
         unit,
-        RECHECK,
+        classes.RECHECK,
         recheck_key(link.id, check),
         scope={"link_id": link.id, "paper_id": link.paper_id, "check": check},
         not_before=at,

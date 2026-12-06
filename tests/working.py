@@ -21,11 +21,21 @@ from typer.testing import Result as Ran
 
 from litwatch.api import create_app
 from litwatch.config import Config, Schedule
-from litwatch.core.work import ItemState, WorkItem
+from litwatch.core import work as classes
+from litwatch.core.work import (
+    DECLARED,
+    Declaration,
+    Hold,
+    ItemState,
+    Lane,
+    Level,
+    Mode,
+    WorkClass,
+    WorkItem,
+)
 from litwatch.gates import work as work_gate
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
-from litwatch.jobs import commands
 from litwatch.jobs.worker import JobWorker
 from litwatch.store import jobs as jobs_store
 from litwatch.store import work as queue
@@ -88,6 +98,32 @@ async def serving(
             await task
 
 
+# The lane a test class's kind is in unless it says (as P1 routed kinds before declared work).
+_LANES = {"nightly": Lane.NIGHTLY, "fulltext": Lane.PASSES, "deliver": Lane.DELIVERIES}
+
+
+def declared(
+    kind: str,
+    *,
+    holds: str | Sequence[Hold] | None = None,
+    priority: int = 0,
+    level: Level = Level.OWNER,
+    lane: Lane | None = None,
+    needs: Sequence[str] = (),
+) -> WorkClass:
+    """A test class of work of `kind`, declared as given (`core.work.DECLARED`): `holds` a
+    resource it holds exclusive, or its holds (by default its kind, exclusive), in its kind's
+    lane unless `lane` says. Declared once per declaration, under a purpose that names it."""
+    if holds is None or isinstance(holds, str):
+        holds = (Hold(kind if holds is None else holds, Mode.EXCLUSIVE),)
+    declaration = Declaration(
+        lane or _LANES.get(kind, Lane.OWNER), level, priority, tuple(holds), tuple(needs)
+    )
+    work = WorkClass(kind, f"test {declaration!r}")
+    DECLARED.setdefault(work, declaration)
+    return work
+
+
 class StoppedError(Exception):
     """The item `in_an_item` ran was stopped: its lease was lost."""
 
@@ -95,9 +131,9 @@ class StoppedError(Exception):
 async def in_an_item[T](
     db: DatabaseGate, name: str, work: Callable[[], Awaitable[T]], *, admission: str | None = None
 ) -> T:
-    """`work` run as `serve` runs a work item: the item `test:<name>` (key `name`, admitted by
-    `admission`, by default its key) on a Work gate of its own, which renews its lease; what
-    `work` returns or raises; `StoppedError` when the gate stopped it."""
+    """`work` run as `serve` runs a work item: the item `test:<name>` (key `name`, holding
+    `admission` exclusive, by default its key) on a Work gate of its own, which renews its
+    lease; what `work` returns or raises; `StoppedError` when the gate stopped it."""
     kind = f"test:{name}"
     ended: asyncio.Future[T] = asyncio.get_running_loop().create_future()
 
@@ -115,7 +151,7 @@ async def in_an_item[T](
         ended.set_result(found)
 
     async with db.write("test: the item") as unit:
-        await queue.submit(unit, kind, name, admission=admission or name)
+        await queue.submit(unit, declared(kind, holds=admission or name), name)
     # Its lease the module's as it is now: a test may shorten it.
     gate = WorkGate(db, lease=work_gate.LEASE)
     async with serving(gate, {kind: worker}, keys={kind: [name]}):
@@ -314,7 +350,7 @@ async def night(db: DatabaseGate, conn: Session) -> None:
     name = str(uuid4())
     scope = {"fetch": False, "days": None, "limit": None, "digests": False}
     async with db.write("litwatch nightly") as unit:
-        item = await queue.submit(unit, commands.kind("nightly"), name, scope=scope, admission=name)
+        item = await queue.submit(unit, classes.command("nightly"), name, scope=scope)
 
     async def ended() -> bool:
         return (await state_of(conn, item.id))["state"] == "ended"

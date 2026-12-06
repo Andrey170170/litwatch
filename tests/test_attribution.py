@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from litwatch import cli
 from litwatch.api.monitor import create_monitor
 from litwatch.config import Config
+from litwatch.core import work as classes
 from litwatch.core.work import ItemState
 from litwatch.gates.context import Attribution, attributed, attribution
 from litwatch.gates.database import STRICT_ENV, AttributionError
@@ -198,7 +199,7 @@ async def test_serves_own_entry_attributes_its_startup_requests_and_items_not_it
             db = app_.state.db
             with attributed(Attribution.request("test: submit")):
                 async with db.write("test: submit") as unit:
-                    submitted.append(await queue.submit(unit, "command:ping", "k"))
+                    submitted.append(await queue.submit(unit, classes.command("ping"), "k"))
 
                 async def ended() -> bool:
                     async with db.read("test: ended") as unit:

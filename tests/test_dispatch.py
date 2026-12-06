@@ -14,6 +14,7 @@ from litwatch import events
 from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.config import Models
+from litwatch.core.work import DELIVERY
 from litwatch.events import dispatch
 from litwatch.events import worker as delivery_worker
 from litwatch.events.worker import DeliveryWorker
@@ -698,7 +699,7 @@ async def test_serve_delivers_its_own_turns_and_ends_and_wakes_none_of_the_other
             f"attempts) VALUES (%s, %s, %s, 'running', gen_random_uuid(), now() {lease}, 1)",
             (outbox.DELIVERY, name, f"deliver:{name}"),
         )
-    await in_write(conn, queue.submit, outbox.DELIVERY, deep.name, admission="deliver:deep")
+    await in_write(conn, queue.submit, DELIVERY, deep.name)
     ids = await emit(conn, events.PAPER_SAVED)
     waits: list[float | None] = []
     wait_seconds = queue.wait_seconds

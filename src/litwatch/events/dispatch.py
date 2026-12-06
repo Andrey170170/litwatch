@@ -1,7 +1,8 @@
 """Delivery: hands outbox events to an integration that reacts to them (`events.Reacting`), in
 id order, from that integration's own cursor. Each call is one turn of the integration's
-delivery work item (`events.worker`), whose admission lets one turn per integration run at a
-time, so one that fails or takes long (a WebDAV upload of a large PDF) delays nobody else.
+delivery work item (`events.worker`), which holds its integration exclusive
+(`core.work.DECLARED`): one turn per integration runs at a time, so one that fails or takes
+long (a WebDAV upload of a large PDF) delays nobody else.
 
 The bookkeeping (the cursor, a failure) is in units of its own; an integration's `handle` and
 `setup` are given the gate and open their own. When `wants` or `handle` raises, the cursor stays
