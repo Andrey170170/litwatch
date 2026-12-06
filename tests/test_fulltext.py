@@ -12,7 +12,6 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from psycopg.types.json import Jsonb
 
 from litwatch import fulltext
 from litwatch.api import create_app
@@ -505,25 +504,13 @@ async def test_the_nightly_run_retries_failed_passes_and_works_the_queue(
     await db.execute(
         "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1 WHERE kind <> 'deep'"
     )
-    fake, writer = ready(FakeArchive()), Writer()
+    fake = ready(FakeArchive())
     monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
-    run_id = await nightly_run(gate, CONFIG, fetch=False, models=writer.gate(CONFIG))
+    run_id = await nightly_run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
     counts = (await in_read(db, runs.get, run_id))["counts"]
-    assert counts["fulltext_retried"] == 1
-    (row,) = await passes(db)
-    (parent,) = await (await db.execute("SELECT id FROM work_items WHERE turns")).fetchall()
-    (record,) = await (
-        await db.execute("SELECT parent_id FROM work_items WHERE kind = 'night_pass'")
-    ).fetchall()
-    assert record["parent_id"] == parent["id"]  # taken on by the night
-
-    async def all_ended() -> bool:
-        items = await items_of(db, "fulltext", str(row["id"]))
-        return all(i["state"] == "ended" for i in items)
-
-    async with serving(WorkGate(gate), workers(gate, fake, writer)):  # if it outlived the night
-        await until(all_ended, "the pass's items end")
-    assert (await passes(db))[0]["state"] == "done" and len(writer.asked) == 1
+    assert (counts["fulltext_retried"], counts["briefs_written"]) == (1, 1)
+    assert counts["calls"]["brief"]["calls"] == 1  # on the nightly run
+    assert (await passes(db))[0]["state"] == "done"
 
 
 async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db: Session):
@@ -541,35 +528,9 @@ async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db
         assert await retry == 1
 
 
-async def test_a_nights_retry_leaves_the_passes_its_own_attempts_failed(db: Session):
-    """The passes step makes ready again a pass whose last attempt failed it on no night's
-    standing (a Brief begun before the night, failing as it grades), but, tried again in the
-    night, not one an attempt of this night's failed: that one waits for the next night,
-    however often the step is tried (review round 1, item 15)."""
-    await graded(db, "central")
-    failed = (
-        "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1, failed_at = now() "
-        "WHERE kind <> 'deep'"
-    )
-
-    async def retried() -> int:
-        async with Bridge(db).write("retry failed", taxonomy="shared") as unit:
-            return await fulltext_store.retry_failed(unit, FAILED_RUNS, night=7)
-
-    await db.execute(failed)
-    assert await retried() == 1
-    await db.execute(failed)
-    await db.execute(
-        "UPDATE work_items SET scope = %s WHERE id = "
-        "(SELECT max(id) FROM work_items WHERE kind = 'fulltext')",
-        (Jsonb({"night": {"record": 1, "night": 7, "run_id": 1, "batch_until": None}}),),
-    )
-    assert await retried() == 0
-
-
 async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):
-    """Each pass's item works a wave of one, many at once in the uncapped sub-lane: their reads
-    on one archive share its bound (`CONCURRENCY`), not one bound each."""
+    """Each pass's item works a wave of one, a night's many at once while it batches: their
+    reads on one archive share its bound (`CONCURRENCY`), not one bound each."""
     reading, most = 0, 0
 
     async def read(archive, c):

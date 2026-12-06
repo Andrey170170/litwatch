@@ -90,7 +90,8 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     have the archive fetch, so, like the schedule, they wait for cutover), Deep passes and finds
     of release links when a card provider is loaded as well; whatever the schedule, the
     nightly's parents and steps (a fire the schedule off does not run, but one started goes
-    on), and with an archive the text passes a nightly took on (docs/plans/a3-lanes.md, P3);
+    on), and with an archive the text passes, the automatic ones on a nightly's account alone
+    (docs/plans/a3-lanes.md, P3);
     and deliveries when any integration that reacts to events is loaded. Each kind is swept for
     what waits before the gate starts; the gate serves no other integration's deliveries, and
     ends their turns as it takes back (`store.work.UNSERVED`). And the MCP server (its session
@@ -140,9 +141,9 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
         if maker := integrations_api.card_maker(app.state.integrations):
             deep = workers[fulltext_store.DEEP_WORK] = DeepPassWorker(db, config, archive, maker)
             swept.append(deep.sweep)
-    elif app.state.archive is not None:  # the passes the CLI's nightly took on, no other
+    elif app.state.archive is not None:  # the owner's tries, and the automatic a nightly's
         workers[fulltext_store.TEXT_WORK] = TextPassWorker(
-            db, config, app.state.archive, models, adopted_only=True
+            db, config, app.state.archive, models, nights_only=True
         )
     if finder := integrations_api.link_finder(app.state):
         workers[links_store.FIND] = FindWorker(db, app.state.archive, finder)

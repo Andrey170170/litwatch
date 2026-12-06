@@ -203,12 +203,11 @@ async def test_a_freed_hold_shared_across_lanes_goes_to_the_highest_level_waitin
 
 def test_every_declared_level_is_the_structure_tables():
     """P3 sets levels by whose work it is (docs/plans/a3-lanes.md, Structure): the owner's
-    first, then the night's (its parents, steps and records, the intake commands, automatic
+    first, then the night's (its parents and steps, the intake commands, automatic
     passes, deliveries), then background work (re-runs, replays and their passes)."""
     levels = {
         classes.NIGHTLY: Level.NIGHTLY,
         classes.NIGHTLY_COMMAND: Level.NIGHTLY,
-        classes.NIGHT_PASS: Level.NIGHTLY,
         classes.DELIVERY: Level.NIGHTLY,
         classes.command("intake"): Level.NIGHTLY,
         classes.TEXT_AUTOMATIC: Level.NIGHTLY,

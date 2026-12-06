@@ -1316,7 +1316,7 @@ async def tonight(db: Session, gate) -> tuple[datetime, datetime]:
     return now - timedelta(hours=1), now + timedelta(hours=1)
 
 
-WAITS = "SELECT released, children, left_open, in_flight FROM work_waits WHERE name = %s"
+WAITS = "SELECT released, live FROM work_waits WHERE name = %s"
 RELEASED = "SELECT 1 FROM work_waits WHERE name = 'texts' AND released IS NOT NULL"
 
 
@@ -1327,10 +1327,10 @@ async def counted(db: Session, run_id: int) -> dict:
 
 
 async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate, monkeypatch):
-    """The digests wait for the night's passes as a fan-in: the Brief P's Focus queued is
-    taken on by the night and awaits its text at its first try; its text arrives once the
-    digests wait, its own item writes it, and its record's end releases the wait before the
-    digests."""
+    """The digests wait for the night's passes live (D2): the Brief P's Focus queued is
+    claimed by the night's dispatch and awaits its text at its first try; its text arrives once
+    the digests wait, its own item writes it, and its end wakes the nightly, which finds the
+    wait's predicate empty and releases it before the digests."""
     from litwatch.fulltext import worker as worker_module  # noqa: PLC0415
     from tests import briefs  # noqa: PLC0415
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
@@ -1363,14 +1363,7 @@ async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate,
     counts = await counted(db, run_id)
     assert counts["briefs_written"] == 1 and "digest_wait_ended" not in counts
     (wait,) = await (await db.execute(WAITS, ("texts",))).fetchall()
-    (record,) = await (
-        await db.execute("SELECT id FROM work_items WHERE kind = 'night_pass'")
-    ).fetchall()
-    assert (wait["released"], wait["children"], wait["left_open"]) == (
-        "children",
-        [record["id"]],
-        [],
-    )
+    assert (wait["released"], wait["live"]) == ("children", True)
 
 
 async def test_the_wait_is_bounded_and_the_digests_go_on(db: Session, gate, monkeypatch):
@@ -1390,28 +1383,26 @@ async def test_the_wait_is_bounded_and_the_digests_go_on(db: Session, gate, monk
     run_id = await nightly_run(gate, config, fetch=False, models=Writer().gate(config), night=night)
     assert (await counted(db, run_id))["digest_wait_ended"] == 1
     (wait,) = await (await db.execute(WAITS, ("texts",))).fetchall()
-    assert wait["released"] == "deadline" and wait["left_open"] == wait["children"] != []
-    assert wait["in_flight"] == []  # waiting for its text, not running: no second wait
+    assert wait["released"] == "deadline"
+    # Its pass waits for its text, no try under way: nothing to drain.
     assert await (await db.execute(WAITS, ("drain",))).fetchall() == []
     steps = await (
         await db.execute("SELECT outcome FROM work_items WHERE kind = 'nightly:digests'")
     ).fetchall()
     assert [s["outcome"] for s in steps] == ["done"]
     # A pass that failed in this run is not waited for: it is tried on the next one.
-    (parent,) = await (await db.execute("SELECT id FROM work_items WHERE turns")).fetchall()
     since = night[0]
-    assert await in_read(db, fulltext_store.waited, parent["id"], since) != []
+    assert await in_read(db, store_.waiting_passes, since) == 1
     await db.execute("UPDATE fulltext_passes SET state = 'failed', failed_runs = 1")
-    assert await in_read(db, fulltext_store.waited, parent["id"], since) == []
+    assert await in_read(db, store_.waiting_passes, since) == 0
 
 
 async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     db: Session, gate, monkeypatch
 ):
     """The Brief P's Focus queued is being written at the cutoff (its call answers only once
-    the first wait was released): that wait leaves its record open, and as its attempt was
-    under way then, a second, bounded wait holds the digests until it ends, so they go on with
-    it written. A record never runs: the wait's own `in_flight` stays empty."""
+    the digests' wait was released): the cutoff releases that wait, and as the night's try was
+    under way then, the drain holds the digests until it ends, so they go on with it written."""
     from litwatch.jobs import steps  # noqa: PLC0415
     from tests import briefs  # noqa: PLC0415
     from tests.fakes import ScriptedProvider  # noqa: PLC0415
@@ -1442,10 +1433,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     ((first,), (second,)) = [
         await (await db.execute(WAITS, (name,))).fetchall() for name in ("texts", "drain")
     ]
-    assert (first["released"], first["left_open"], first["in_flight"]) == (
-        "deadline", first["children"], []
-    )  # fmt: skip
-    assert (second["released"], second["children"]) == ("children", first["children"])
+    assert (first["released"], second["released"]) == ("deadline", "children")
 
 
 async def test_a_nightly_run_past_midnight_writes_the_digests_of_the_day_it_started(

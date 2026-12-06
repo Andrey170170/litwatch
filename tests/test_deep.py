@@ -82,7 +82,7 @@ from tests.scripted import ANALYSIS, CONFIG, Scripted, decision
 from tests.seed import analyse, classify
 from tests.seed import grade as verdict
 from tests.sessions import Bridge, Session, in_read, in_write, sibling, staged
-from tests.working import QUIET, items_of, job_of, night, served, serving, until
+from tests.working import QUIET, a_night, items_of, job_of, night, served, serving, until
 
 P = paper("2610.00001", title="Traces that hide steps", abstract="Hidden computation.", version=2)
 BODY = "\\section{Method} We read hidden steps off the residual stream. " * 40
@@ -1558,7 +1558,7 @@ async def test_a_pick_whose_settle_was_missed_is_swept_up_by_the_passes_step(db:
     await db.execute("DELETE FROM fulltext_passes WHERE kind = 'deep'")  # its settle missed
     assert P.id in await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK)
     async with model_run(gate, "nightly", models=Writer().gate(Config())) as run:
-        night = steps.Night(0, archived=False)
+        night = await a_night(gate, run.run_id)
         await steps.text_passes(gate, Config(), run, night=night)
     assert [r["reason"] for r in await deep_rows(db)] == ["pick"]
 

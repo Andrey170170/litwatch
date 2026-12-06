@@ -85,8 +85,7 @@ class Turn:
         return cls(unit, item, await queue.children(unit, item.id), run_id)
 
     async def children(self) -> list[Child]:
-        """The parent's children as they stand, read now under the parent's lock: its steps and
-        its obligations (`store.work.oblige`)."""
+        """The parent's children as they stand, read now under the parent's lock."""
         return await queue.children(self.unit, self.item.id)
 
     async def fixed(self, name: str, compute: Callable[[], Awaitable[Any]]) -> Any:
@@ -118,30 +117,20 @@ class Turn:
         return child
 
     async def wait(
-        self,
-        name: str,
-        children: Sequence[Child] | Callable[[], Awaitable[Sequence[Child]]],
-        *,
-        deadline: datetime | None = None,
-        started: bool = False,
+        self, name: str, children: Sequence[Child], *, deadline: datetime | None = None
     ) -> list[Child]:
-        """The parent's wait `name` on `children` (its own; or those a callable finds, called
-        only to record it), until `deadline`, as recorded the first time it is reached
-        (`store.work.record_wait`): once it is released, its children as the record says,
-        whatever they did since and whatever this call names, those its deadline left open
-        without an outcome and marked `in_flight` if they were running then; while it holds,
-        `Wait`. Released by its children once they have all ended (with `started`, or
-        started), deadline or not; by its deadline, in this turn, once that has passed with
-        some still open (`store.work.release_wait`). A wait over already when first reached is
-        recorded released at once. The wait and its children are read now, under the parent's
-        lock."""
+        """The parent's wait `name` on `children` (its own), until `deadline`, as recorded the
+        first time it is reached (`store.work.record_wait`): once it is released, its children
+        as the record says, whatever they did since and whatever this call names, those its
+        deadline left open without an outcome and marked `in_flight` if they were running then;
+        while it holds, `Wait`. Released by its children once they have all ended, deadline or
+        not; by its deadline, in this turn, once that has passed with some still open
+        (`store.work.release_wait`). A wait over already when first reached is recorded
+        released at once. The wait and its children are read now, under the parent's lock."""
         waited = await queue.read_wait(self.unit, self.item.id, name)
         if waited is None:
-            found = children if isinstance(children, Sequence) else await children()
-            ids = [c.id for c in found]
-            await queue.record_wait(
-                self.unit, self.item.id, name, ids, deadline=deadline, started=started
-            )
+            ids = [c.id for c in children]
+            await queue.record_wait(self.unit, self.item.id, name, ids, deadline=deadline)
         if waited is None or waited.released is None:
             released = await queue.release_wait(self.unit, self.item.id, by_deadline=True)
             if released is None:
@@ -152,6 +141,34 @@ class Turn:
         found = await queue.children(self.unit, self.item.id, ids=waited.children)
         by_id = {c.id: c for c in found}
         return [_as_released(by_id[child_id], waited) for child_id in waited.children]
+
+    async def until(
+        self,
+        name: str,
+        over: Callable[[], Awaitable[bool]],
+        *,
+        deadline: datetime,
+        released: Callable[[Waited], Awaitable[None]] | None = None,
+    ) -> Waited:
+        """The parent's live wait `name` (`store.work.record_wait`), until `deadline`: over when
+        `over`, read in this turn under the parent's row lock, says so; released then by
+        `children`, or by `deadline` once that has passed first (`store.work.release_live`), and
+        `released` writes what goes with the release, in this turn's unit; while it holds,
+        `Wait`. What can make `over` true must make the parent due in its own transaction, which
+        takes the parent's row after this turn commits (the night wake, migration 0060); the
+        clock alone makes it due at `deadline`. Once released, the record, whatever `over` says
+        since."""
+        waited = await queue.read_wait(self.unit, self.item.id, name)
+        if waited is None:
+            await queue.record_wait(self.unit, self.item.id, name, [], deadline=deadline, live=True)
+        elif waited.released is not None:
+            return waited
+        done = await queue.release_live(self.unit, self.item.id, name, over=await over())
+        if done is None:
+            raise Wait(deadline)
+        if released is not None:
+            await released(done)
+        return done
 
     async def step(
         self,

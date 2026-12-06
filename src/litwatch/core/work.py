@@ -168,10 +168,6 @@ DEEP_REQUEST = WorkClass("deep", "request")
 DEEP_AUTOMATIC = WorkClass("deep", "automatic")
 DEEP_BACKGROUND = WorkClass("deep", "background")
 PUBLICATIONS_OF_ONE = WorkClass(_PREFIX + "publications", "paper")  # `publications --paper`
-# A nightly's record of a text pass it takes on (docs/plans/a3-lanes.md, D2): a lasting child
-# no process serves, which ends as the pass settles (`store.work.oblige`, `store.fulltext`).
-NIGHT_PASS_KIND = "night_pass"
-NIGHT_PASS = WorkClass(NIGHT_PASS_KIND)
 
 # The nightly's parents, a scheduled fire and the CLI's, each run in turns (`jobs.nightly`),
 # and its steps, each a child of its parent keyed by it and the step's name.
@@ -196,9 +192,9 @@ def step_of(kind: str) -> str | None:
 _NIGHT = (Hold("nightly"), Hold("digests"))
 
 
-# An automatic text pass the night took on waits until the night has routed its records
-# (`store.work.NEEDS`, `store.fulltext.routed`), as the nightly held its passes to its text-pass
-# stage: so it runs in the night's batches and on its run, not as a normal call of its own.
+# An automatic text pass is claimed while no night has started, or by the started night's open
+# dispatch (docs/plans/a3-lanes.md, D2; `store.work.NEEDS`): so one queued during a night runs
+# in the night's batches and on its run, not as a normal call of its own.
 ROUTED = "routed"
 
 
@@ -226,7 +222,6 @@ DECLARED: dict[WorkClass, Declaration] = {
     NIGHTLY_COMMAND: _night(*_NIGHT),
     **{step(name): _night(Hold(f"nightly:{name}")) for name in STEPS if name != "digests"},
     step("digests"): _night(),
-    NIGHT_PASS: _at(Lane.PASSES, Level.NIGHTLY),
     PUBLICATIONS: _owner(Hold("publications")),
     DELIVERY: _at(Lane.DELIVERIES, Level.NIGHTLY, Hold("deliver:{key}")),
     RECHECK: _owner(Hold("link check")),
@@ -364,7 +359,7 @@ NEVER = datetime(9999, 12, 31, tzinfo=UTC)
 class Release(StrEnum):
     """How a parent's wait was released."""
 
-    CHILDREN = "children"  # every child it waits on ended
+    CHILDREN = "children"  # every child it waits on ended; a live wait's turn found it over
     DEADLINE = "deadline"  # its deadline passed first; the children still open run on
 
 

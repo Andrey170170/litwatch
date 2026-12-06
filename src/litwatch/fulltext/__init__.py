@@ -1,7 +1,7 @@
 """The full-text queue (docs/specs/v1/pipeline.md, section 6). A settle (`feedback.word`) queues
 a paper's Brief or Weight re-check; here passes are worked, by a re-run and `litwatch fulltext`
-inline, and otherwise each by its work item (`fulltext.worker`), those a nightly took on
-included. A pass reads the paper's text from the
+inline, and otherwise each by its work item (`fulltext.worker`), the tries a nightly's dispatch
+claims included. A pass reads the paper's text from the
 archive, asked for at urgent priority. While the archive is still fetching it, the pass is
 awaiting text and is tried again after `TEXT_WAIT`, so it runs once the text is there.
 With the text, the `brief` role writes the Brief, a Gist and the Weight from the full text, which
@@ -157,8 +157,8 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
     for, with `brief.written` and, when that revision is still the paper's, `gist.written`.
     Without: the pass fails or waits for its text, as one for a dropped paper does whatever it
     got. A pass a re-run's ceiling stopped goes back unworked. Returns False when the worker no
-    longer held the pass. A nightly's record of the pass notes the try, counts it, and ends with
-    the pass (`store.fulltext.tried`), in this unit."""
+    longer held the pass. A night's try counts on the night's run, in this unit
+    (`store.fulltext.counted`)."""
     c = a.claimed
     if not await store_.held(unit, c):
         return False
@@ -183,7 +183,7 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
         )
     else:
         await _add(unit, c, a, read)
-    await store_.tried(unit, c, _outcome(a))  # a nightly's record of the pass, if it has one
+    await store_.counted(unit, c, _outcome(a))
     return True
 
 
@@ -242,25 +242,25 @@ async def judged(done: word.Change, c: Claimed, rules: word.Rules) -> str | None
     paper itself, with the pass as claimed, since it reads what that settle decided, and the
     change leaves it settled: what the block writes after it (a pass given back, or submitted)
     is no input a settle reads anew. A pass lost or dismissed is left to the change's settle. A
-    try that ends here is a try for a nightly's record of the pass (`store.fulltext.tried`)."""
+    night's try that ends here counts on the night's run (`store.fulltext.counted`)."""
     unit = done.unit
     if not await store_.held(unit, c):
         return "lost"
     if await papers_store.dropped(unit, c.paper.id):  # a settle leaves its pass alone
         await store_.release(unit, c)
-        await store_.tried(unit, c, "fulltext_dismissed")
+        await store_.counted(unit, c, "fulltext_dismissed")
         return "fulltext_dismissed"
     done.settled |= await word.settle_many(
         unit, [c.paper.id], cause=Cause.VERDICT, rules=rules, claimed=c.id, job=c.job
     )
     label = await store_.label_of(unit, c.id)
     if label is None:
-        await store_.tried(unit, c, "fulltext_dropped")
+        await store_.counted(unit, c, "fulltext_dropped")
         return "fulltext_dropped"
     # A Deep pass the owner asked for meanwhile runs all the same, now as their request.
     if label != (c.kind, c.reason) and c.kind != PassKind.DEEP:
         await store_.release(unit, c)
-        await store_.tried(unit, c, "fulltext_relabelled")
+        await store_.counted(unit, c, "fulltext_relabelled")
         return "fulltext_relabelled"
     return None
 
@@ -355,24 +355,10 @@ async def wave(
     run: ModelRun | None = None,
     models: ModelGate | None = None,
 ) -> Counter[str]:
-    """Try the claimed passes once: settle each paper and read the texts (`read_wave`), and
-    write from them (`write_wave`). Returns how the tries ended."""
-    counts, texts = await read_wave(db, config, archive, claimed, run=run)
-    counts.update(await write_wave(db, config, texts, run=run, models=models))
-    return counts
-
-
-async def read_wave(
-    db: DatabaseGate,
-    config: Config,
-    archive: ArchiveClient,
-    claimed: list[Claimed],
-    *,
-    run: ModelRun | None = None,
-) -> tuple[Counter[str], list[Attempt]]:
-    """A wave's reads: settle each paper (`still_wanted`) and read the texts, at most
-    `CONCURRENCY` reads on `archive` at a time across waves (`_reads`). Returns how the tries
-    without a text ended, noted on `run` too, and the attempts with one, for `write_wave`."""
+    """Try the claimed passes once: settle each paper (`still_wanted`), read the texts, and
+    write from them, `CONCURRENCY` at a time, the reads on `archive` across waves too
+    (`_reads`). The calls go on `run`, or on a run of kind `fulltext` opened through `models`
+    only when some text arrived. Returns how the tries ended."""
     counts: Counter[str] = Counter()
     rules = word.rules(config)
     reads = _reads(archive)
@@ -395,24 +381,9 @@ async def read_wave(
             counts[_outcome(a)] += 1
             if run:
                 run.add(_outcome(a))
-    return counts, [a for a in attempts if a.text is not None]
-
-
-async def write_wave(
-    db: DatabaseGate,
-    config: Config,
-    texts: list[Attempt],
-    *,
-    run: ModelRun | None = None,
-    models: ModelGate | None = None,
-) -> Counter[str]:
-    """A wave's writes from the texts `read_wave` read, `CONCURRENCY` at a time. The calls go on
-    `run`, or on a run of kind `fulltext` opened through `models` only when there is a text.
-    Returns how the tries ended."""
-    counts: Counter[str] = Counter()
+    texts = [a for a in attempts if a.text is not None]
     if not texts:
         return counts
-    rules = word.rules(config)
     if run is not None:
         opened = contextlib.nullcontext(run)
     else:

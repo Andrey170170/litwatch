@@ -712,6 +712,23 @@ async def get(unit: ReadUnit, digest_id: int, *, lock: bool = False) -> dict[str
     ).fetchone()
 
 
+async def waiting_passes(unit: ReadUnit, since: datetime) -> int:
+    """The Briefs and Weight re-checks queued since `since` (by a Focus or an Area topic) that a
+    digest waits for: still to run on their paper's current text, the paper not dismissed. One
+    that failed in this run, or is terminal, waits no longer; nor does a re-run's, which only
+    its job works."""
+    row = await (
+        await unit.execute(
+            "SELECT count(*) AS n FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
+            "WHERE f.kind <> 'deep' AND f.reason IN ('focus', 'area') AND f.queued_at >= %s "
+            "AND f.paper_revision = p.revision AND NOT p.dropped AND f.job_id IS NULL "
+            "AND f.state IN ('awaiting_text', 'ready', 'running')",
+            (since,),
+        )
+    ).fetchone()
+    return row["n"]
+
+
 # -- the Digest tab ------------------------------------------------------------------------------
 
 # Up to this many of a digest's papers show on its card: its picks, else its central papers.

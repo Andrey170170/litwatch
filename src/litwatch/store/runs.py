@@ -197,7 +197,7 @@ async def closed(unit: ReadUnit, run_id: int) -> bool:
 
 async def add_counts(unit: WriteUnit, run_id: int, counts: dict[str, int]) -> None:
     """Add `counts` to the run's, key by key: work that ended after the run closed, begun on
-    it (a try of a pass a nightly took on, `store.fulltext.tried`)."""
+    it (a try a nightly's dispatch claimed, `store.fulltext.counted`)."""
     await unit.execute(
         "UPDATE runs r SET counts = coalesce(r.counts, '{}') || coalesce((SELECT "
         "jsonb_object_agg(a.key, coalesce((r.counts ->> a.key)::bigint, 0) + a.value::bigint) "

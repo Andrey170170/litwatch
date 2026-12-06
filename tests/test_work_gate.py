@@ -17,7 +17,7 @@ import psycopg
 import pytest
 from psycopg.abc import Params
 
-from litwatch.core.work import NIGHT_PASS, NIGHTLY, Hold, ItemState, Mode, Outcome, WorkItem
+from litwatch.core.work import Hold, ItemState, Mode, Outcome, WorkItem
 from litwatch.gates.context import (
     Attribution,
     Work,
@@ -471,35 +471,6 @@ async def test_a_lane_admits_up_to_its_capacity_and_its_admissions_hold_inside_i
     assert await take(gate, kinds) is None
 
 
-async def test_a_recorded_pass_runs_uncapped_only_while_its_lent_deadline_holds(conn: Session, db):
-    """Four passes fill the passes lane. A pass whose open night record lends a batch deadline
-    ahead starts all the same, in the uncapped sub-lane; one whose record's deadline has passed
-    waits for the lane's room as any pass, as does one whose night has not yet reconciled its
-    passes (`routed`): the take compares the deadline with Postgres's clock as it claims
-    (`store.work._uncapped`)."""
-    gate = WorkGate(db)
-    for n in range(1, 5):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
-    for _ in range(4):
-        assert await take(gate, ["fulltext"]) is not None
-    now = datetime.now(UTC)
-    past, ahead = (now - timedelta(minutes=1)).isoformat(), (now + timedelta(hours=1)).isoformat()
-    async with db.write("test: the nights and their records, which never run") as unit:
-        routed = await queue.submit(
-            unit, NIGHTLY, "routed", scope={"routed": True}, turns=True, lasting=True
-        )
-        unrouted = await queue.submit(unit, NIGHTLY, "unrouted", turns=True, lasting=True)
-        for night, key, lent in ((routed, "5", past), (routed, "6", ahead), (unrouted, "7", ahead)):
-            record = {"pass": int(key), "charged": True, "batch_until": lent}
-            await queue.oblige(unit, night.id, NIGHT_PASS, f"{night.id}:pass:{key}", record)
-    await submit(db, "fulltext", "5", admission="fulltext:5", priority=-1)
-    await submit(db, "fulltext", "7", admission="fulltext:7", priority=-1)
-    await submit(db, "fulltext", "6", admission="fulltext:6")
-    taken = await take(gate, ["fulltext"])
-    assert taken is not None and taken.key == "6"
-    assert await take(gate, ["fulltext"]) is None  # the late one and the unrouted one wait
-
-
 async def test_two_processes_claiming_in_one_lane_never_exceed_its_capacity(
     conn: Session, db, other
 ):
@@ -567,7 +538,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         async with db.write("submit") as unit:
             await queue.submit(unit, repeated, str(n))
     async with db.write("submit") as unit:
-        await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
+        await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "3011")
     await submit(db, "job", "1")
     await submit(db, "test:holder", "1", admission="deliver:archive")
     gate = WorkGate(db)
@@ -588,7 +559,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         patched.setattr(WriteUnit, "execute", recording)
         async with db.write("take") as unit:
             taken = await queue.take(unit, ["fulltext"], LONG)
-    assert taken is not None and taken.key == "needy"
+    assert taken is not None and taken.key == "3011"
     (decided, decided_with), (again, again_with) = asked  # under the claim lock, then locked
     assert "test:busy" in decided and "test:busy" in again  # the need is read
     await conn.execute(  # pending again, as both statements found it

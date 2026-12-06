@@ -40,7 +40,7 @@ from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates import work as work_gate
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
-from litwatch.jobs import nightly, scheduler
+from litwatch.jobs import nightly, scheduler, steps
 from litwatch.jobs.worker import JobWorker
 from litwatch.llm import ModelGate
 from litwatch.store import fulltext as fulltext_store
@@ -420,6 +420,17 @@ async def nightly_run(
         found = await queue.get(unit, item.id)
     assert found is not None and found.run_id is not None, found
     return found.run_id
+
+
+async def a_night(db: DatabaseGate, run_id: int, *, archived: bool = False) -> steps.Night:
+    """A nightly's scope for a test that runs its steps itself: a parent item as `litwatch
+    nightly` submits it, not taken, on the test's run `run_id`."""
+    async with db.write("test: a nightly's parent") as unit:
+        item = await queue.submit(
+            unit, classes.NIGHTLY_COMMAND, str(uuid4()), scope=nightly.scope(), turns=True
+        )
+        await unit.execute("UPDATE work_items SET run_id = %s WHERE id = %s", (run_id, item.id))
+    return steps.Night(item.id, archived=archived)
 
 
 def ended(db: DatabaseGate, item_id: int) -> Callable[[], Awaitable[bool]]:

@@ -1125,6 +1125,12 @@
         "lineCount": 1
       },
       {
+        "rule": "not-subscriptable",
+        "startColumn": 11,
+        "endColumn": 19,
+        "lineCount": 1
+      },
+      {
         "rule": "invalid-argument-type",
         "startColumn": 12,
         "endColumn": 15,

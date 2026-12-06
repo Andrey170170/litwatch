@@ -23,7 +23,7 @@ from litwatch import analysis, classification, digests, fulltext, grading, intak
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config
 from litwatch.core import FAILED_RUNS, Cause, Paper, Taxonomy, Topic
-from litwatch.core.fulltext import RECONCILE_LOOKBACK
+from litwatch.core.fulltext import LEASE, RECONCILE_LOOKBACK
 from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.integrations import archive as archive_integration
@@ -250,8 +250,8 @@ def _due(paper: Paper, topic: Topic, name: str, ladder: dict[str, Any] | None) -
 
 @dataclass(frozen=True)
 class Night:
-    """The nightly whose text passes the step takes on: its parent, and whether an archive
-    reads their texts (without one, none is worked)."""
+    """The nightly whose passes step this is: its parent, and whether an archive reads the
+    passes' texts (without one, none is worked, and its dispatch stays closed)."""
 
     parent: int
     archived: bool
@@ -272,39 +272,39 @@ async def text_passes(
     A re-run's (`job`): its passes, tried once each, up to `limit`, on `run` under its ceiling,
     reading their texts from `archive` (`fulltext.work`); returns how the tries ended.
 
-    The nightly's (`night`): reconcile the full-text queue with the database: settle every
-    candidate paper (`store.fulltext.candidates`: those with a pass open, those the rule may
-    give one, those read for an older version or revision), so a trigger missed costs at most a
-    night (pipeline.md, sections 6 and 8). Then make the failed passes ready again, those with
-    fewer than `FAILED_RUNS` failed runs but those this night's own attempts failed (one that
-    failed in this night waits for the next, as the queue's wave was tried once). Every pass
-    these writes submit is taken on by the night as it goes (`store.fulltext.submit`), and so
-    is every one open from before, as the nightly worked each due pass before. From then the
-    night's records lend their passes' attempts the night's run and batch deadline
-    (`store.fulltext.routed`). Their items work them; the nightly waits for their first tries
-    (`jobs.nightly`). Its counts are on `run`."""
+    The nightly's (`night`; docs/plans/a3-lanes.md, D2): the leases a dead run left longer than
+    a worker's taken back (`store.fulltext.take_back`: an image before batched them inline);
+    the full-text queue reconciled with the database: every candidate paper settled
+    (`store.fulltext.candidates`: those with a pass open, those the rule may give one, those
+    read for an older version or revision), so a trigger missed costs at most a night
+    (pipeline.md, sections 6 and 8), and every open pass given an item; then, once for the
+    night, the failed passes with fewer than `FAILED_RUNS` failed runs made ready, counted on
+    the night's run as that commits, and the night's dispatch opened
+    (`store.fulltext.open_dispatch`): the passes' items claim the due automatic ones on the
+    night's account, and the nightly waits for the tries of this first sweep (`jobs.nightly`).
+    Its other counts are on `run`."""
     if job is not None:
         if archive is None:
             return Counter()
         return await fulltext.work(db, config, archive, run=run, job=job, limit=limit)
     assert night is not None  # a step's scope is a night or a re-run
+    async with db.write("take back text passes", taxonomy="shared") as unit:
+        run.add("fulltext_taken_back", await fulltext_store.take_back(unit, LEASE, night.parent))
     async with db.read("reconcile text passes") as unit:
         reconciled = await fulltext_store.candidates(unit, RECONCILE_LOOKBACK)
     await word.settle_all(db, reconciled, cause=Cause.VERDICT, rules=word.rules(config))
     run.add("fulltext_reconciled", len(reconciled))
-    async with db.write("retry failed text passes", taxonomy="shared") as unit:
-        retried = await fulltext_store.retry_failed(unit, FAILED_RUNS, night=night.parent)
-    run.add("fulltext_retried", retried)  # once it committed
-    if not night.archived:
-        log.warning("no archive configured: full-text passes wait")
-        return Counter()
     async with db.read("text passes: open") as unit:
         found = await fulltext_store.open_ids(unit)
     for pass_id in found:  # each in a unit of its own, as a sweep does
-        async with db.write("text passes: take on") as unit:
+        async with db.write("text passes: items") as unit:
             await fulltext_store.submit_open(unit, pass_id)
-    async with db.write("text passes: routed") as unit:
-        await fulltext_store.routed(unit, night.parent)
+    async with db.write("text passes: retry, then dispatch", taxonomy="shared") as unit:
+        await fulltext_store.open_dispatch(
+            unit, night.parent, runs=FAILED_RUNS, dispatch=night.archived
+        )
+    if not night.archived:
+        log.warning("no archive configured: full-text passes wait")
     return Counter()
 
 

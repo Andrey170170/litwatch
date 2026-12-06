@@ -809,17 +809,13 @@ async def test_a_pass_the_rerun_queues_for_a_paper_being_processed_is_the_owners
 
 
 async def test_a_nightly_digest_does_not_wait_for_a_reruns_passes(conn: Session, db, models):
-    """A re-run's Brief, queued for a Focus topic, is its job's alone: not one a night's
-    digests wait for (`store.fulltext.WAITING`)."""
+    from litwatch.store import digests  # noqa: PLC0415
+
     since = datetime.now(UTC)
     await focus_rerun(conn, models, ceiling=1.0)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await text_pass(conn))["reason"] == "focus"
-    waiting = (
-        "SELECT f.id FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
-        f"WHERE {fulltext_store.WAITING}"
-    )
-    assert await (await conn.execute(waiting, {"since": since})).fetchall() == []
+    assert await in_read(conn, digests.waiting_passes, since) == 0
 
 
 async def test_a_rerun_with_no_archive_stops_keeping_its_passes_and_a_discarded_one_lets_go(
