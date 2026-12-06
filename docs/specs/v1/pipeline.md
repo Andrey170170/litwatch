@@ -367,9 +367,10 @@ edit help), the topic's existing members, papers matching the topic's keywords, 
 by itself (first v1, decision 7).
 
 A re-run is background work. Its full-text and Deep passes queue after the automatic ones, and during a nightly it
-runs behind the night, within background work's own capacity and at the lowest priority, so the night's papers come
-first however large the re-run, and the re-run uses the hours the night spends waiting on its batches (amended
-2026-12-05, A3).
+runs behind the night, within background work's own capacity and at the lowest priority: the night's work is taken
+first, the re-run leaves alone the papers the night still has to grade, and it uses the hours the night spends
+waiting on its batches (amended 2026-12-05, A3). Its model calls are normal calls that share the provider's limit
+with the night's, first come first served.
 
 Moving a class in the tree, splitting or merging classes, or following a different class changes at once how existing
 memberships resolve (below), but runs no classification or grading: papers are graded under the new shape only when

@@ -136,13 +136,15 @@ Found in a survey of the code at 3a68a63e:
 - **Fires are submitted ahead of time.** The scheduler submits each enabled fire ahead of time, with `not_before`
   its fire time, so a due fire is always a row, which the night's rules read with no unpublished gap. With
   background work no longer held back (amended, below), this replaces `nightly_waits`, `scheduler.unpublished`, the
-  `fire` lock's role for chunks, and `jobs.wake`.
+  `fire` lock's role for chunks, and `jobs.wake`. A fire not started within today's catch-up window (six hours past
+  its time) ends unrun, as the scheduler drops one now; a started night runs to its end across restarts.
 - **Lanes route by what work is for, not only its kind.** Job chunks by subtype: Process and Write again in the
   owner lane, re-runs and replays in background, each with its own admission so one never holds the other's share.
   Deep passes by purpose: the owner's requests in the owner lane, automatic ones in passes, a re-run's in
   background.
 - **Declared work** (amended 2026-12-05):
-  - **One map in `core.work`,** keyed by work class: a kind, or a kind with its job subtype or Deep purpose. Each
+  - **One map in `core.work`,** keyed by work class: a kind, or a kind with its job subtype, Deep purpose or who
+    asked (an owner's or an automatic link find). Each
     class declares its lane, its priority level, its holds (each resource it holds while it runs, shared or
     exclusive) and its needs. Submitters read them from it, not from the eight places that choose admissions today
     (the CLI, `commands.ADMISSIONS`, the Orchestrator, the nightly, the scheduler, full-text, jobs, the outbox), and a
@@ -151,7 +153,8 @@ Found in a survey of the code at 3a68a63e:
     column, set from the declaration (owner 0, nightly 1, background 2), orders every candidate first, across
     lanes, as `take` orders them today. So a freed hold that classes in different lanes share goes to the highest
     level waiting: `deep`, since the deep service runs one read at a time, whatever its purpose; a read already
-    running finishes. Within a level, P7 keeps today's order (owner before automatic link finds).
+    running finishes. Within a level, a secondary order from the declaration keeps today's (owner before automatic
+    link finds).
   - **Background work is not held back by the night.** It runs in its lane, 2 chunks at once (a row of `lanes`), at
     the lowest level, during the night too: the night spends hours waiting on its batches. pipeline.md section 10
     and the spec's background row are amended to match.
@@ -373,7 +376,7 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 | **V4** | The owner's work runs beside a nightly. Background work makes progress during it without pushing it past its deadline, and every other digest writer waits for it to end (amended). A job subtype or Deep purpose never takes another lane's share, and a freed Deep read goes to the highest level waiting. | pytest at P3 for the routing by subtype and purpose, and for each digest writer and intake command waiting on the parent's holds. During V3's P3 night, with the job Workers on: <ul><li>a few one-paper Process jobs submitted through the API finish while the nightly runs;</li><li>a Write again of a digest made to fail beforehand, sent during grading, waits for the night to end, then writes the whole digest;</li><li>a re-run of about 200 papers under a $0.50 ceiling, queued at the night's start, runs during the night: its chunks' timings overlap the night's steps, and the night's step timings match the base night's within variance.</li></ul> Their timings read back. An interval where the night's normal calls and two background chunks on the same provider overlap is recorded with queue and completion timings; if the batching night gives none, a controlled normal-call case covers it. Under $1.50 beyond V3. |
 | **V5** | A Field-sized edit returns in under a second, and its papers then settle exactly as the inline settle did; a second edit and a failing chunk behave as the spec says. | Two copies of production given the same edit to the largest Field, one through the base image's inline path and one through P4: <ul><li>Save's time recorded;</li><li>the queue drained;</li><li>every paper's standing, library place and queued passes diffed, with zero differences.</li></ul> pytest for merged classes, retries, the failure after 5, and the chip state. |
 | **V6** | The taxonomy write API works as DESIGN.md says. | API tests; the regenerated client, `pnpm typecheck` and `pnpm test`. On a production copy, walked in the preview at 390 and 1440 px, dark and light: <ul><li>a class edit with Save and the class re-run offer, run under a $0.50 ceiling;</li><li>an import;</li><li>a topic moved;</li><li>the chip appearing and clearing;</li><li>"re-run not run ›" linking to the offer.</li></ul> |
-| **V7** | Production holds. | The first weekday night after P6: <ul><li>its run and per-step records against the week's;</li><li>logs clean of pool, fence, lease and attribution errors;</li><li>no stuck items.</li></ul> During it, live: a Process job and a Write again finish, and the edit V5 used, to the largest Field, returns in under a second with its chip clearing. |
+| **V7** | Production holds. | The first weekday night after P6: <ul><li>its run and per-step records against the week's;</li><li>logs clean of pool, fence, lease and attribution errors;</li><li>no stuck items.</li></ul> During it, live: a Process job finishes, a Write again sent during it waits and finishes once the night ends, and the edit V5 used, to the largest Field, returns in under a second with its chip clearing. |
 | **V8** | P1's pool and lanes hold a night's widest fan-out. | Before P1 deploys: one batching nightly on an archive-built sandbox of a weekday, no `--limit`, under a strict `serve`; its run record read back and the logs searched for pool timeouts. About $3 to $8. |
 | **V9** | Every work class's lane, level, holds and needs come from one declared map, and a class without a declaration can't be submitted. `take` admits by level within a lane; it keeps back an item whose needs don't hold or whose holds conflict, which holds nothing while it waits, and once admitted it has all its holds (amendment, P7). | pytest on real Postgres with test classes: level order in a shared lane; exclusive against shared and exclusive, shared beside shared; two takers in different lanes racing for one resource under a timeout, one winning; a burst of 100 claims by 8 takers, its time recorded; a need that holds back and then releases; its holds left free for others while an item waits on a need. A test that every submit path names a declared class. `take`'s plan with a need, sequential scans off, naming its index, and its `EXPLAIN (ANALYZE)` on a migrated production copy. |
 

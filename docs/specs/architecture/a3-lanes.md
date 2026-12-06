@@ -146,8 +146,9 @@ right after A3 (Q1): neither touches lanes.
 - the folded items are merged;
 - `serve` restarted mid-night resumes without redoing the steps that ended, shown on a batching sandbox nightly
   (plan, D4);
-- one weekday night checks it (Q5): a Process job and a Write again finish while that night's nightly runs, and a
-  Field-sized taxonomy edit returns in under a second and its re-sorting chip clears.
+- one weekday night checks it (Q5): a Process job finishes while that night's nightly runs, a Write again sent
+  during it waits for the night and then finishes, and a Field-sized taxonomy edit returns in under a second and its
+  re-sorting chip clears.
 
 ## Not in A3
 
