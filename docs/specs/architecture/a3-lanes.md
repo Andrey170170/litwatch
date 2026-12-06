@@ -65,7 +65,7 @@ pattern, built on the Work gate's own rows.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
   nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
   intake, classify, analyse and grade each ended done, none failing more than 10% of its papers (amended
-  2026-12-06); otherwise none is written and each is recorded failed, so the next night whose judging holds writes it, since a digest from
+  2026-12-06); otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by the next night whose judging holds, since a digest from
   incomplete judging can mislead.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a

@@ -330,9 +330,10 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 - **D8. Digests are written unless the night's judging failed** (amended 2026-12-06). A failed step does not stop
   the night, but the digests step runs only when intake, classify, analyse and grade each ended done and none failed
   for more than 10% of the papers it took on (a provider outage that fails every call is a failed step). Otherwise
-  the night writes no digests, ends done with failures naming the step and the share, and records each digest it
-  withheld as failed, so the next night whose judging holds writes it first, as it already writes failed digests
-  again (a withheld Monday weekly included). Failures under the bar show in the run's counts and on the status
+  the night writes no digests and records none, and ends done with failures naming the step and the share. Its
+  papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
+  whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
+  judging holds. Nothing is recorded failed, so `digests write` and the failed-digest retry are unchanged. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
 

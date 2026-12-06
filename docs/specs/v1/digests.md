@@ -131,8 +131,9 @@ The wait ends when each of them has finished, has failed in this run (it is retr
 gains nothing), or is terminal (three failed runs; refused by every model of `brief`'s list; text awaited for more than seven days), or at the nightly run's deadline (`[schedule] deadline`, default 07:30; [models.md](models.md), batches), whichever
 comes first. Passes already running at the deadline finish first, for at most 30 minutes (their cancelled batch's requests go as normal
 calls), so digests carry them and are written by about 08:00; a pass that finishes later updates its paper, not
-the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120). A night whose judging failed (a judging
-step failed, or failed more than 10% of its papers) writes no digests and records them failed, so the next night whose judging holds writes them, as any failed digest.
+the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120). A night whose intake, classify, analyse
+or grade step failed, or failed more than 10% of its papers, writes no digests: its papers stay due for the next
+night's dailies, and the last full week's weekly is written by the first night after its Monday whose steps held.
 
 - A Focus paper without its Brief at that point is listed anyway; the writer reads its abstract instead.
 - An Area paper whose re-check has not finished, or failed in this run, is not due yet: it becomes due when the re-check finishes, and is a
