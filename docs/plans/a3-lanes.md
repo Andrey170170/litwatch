@@ -269,20 +269,24 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   - **Which passes get a try tonight.** The text-passes step reconciles, and runs the base's retry sweep once (Deep
     included), its count committed so replay keeps it. Then the night's dispatch opens: due automatic Briefs and
     Weight re-checks of the regular queue, revision Briefs included, are claimed on the night's account, in the
-    base's order and within `--limit` as the base spends it (written and failed tries count; a try that finds no
-    text does not). The step waits for the tries of this first sweep to end. With `--no-digests` dispatch closes
-    there; otherwise it stays open while the digests' wait is, a pass being claimed as it comes due (its next try
-    time, its text arriving), and closes when the wait releases or at the cutoff. While a night is started, an
-    automatic Brief or Weight re-check not yet claimed, one queued before the night included, is claimed only by
-    the night's open dispatch (the `routed` need), in the Worker and in `litwatch fulltext` alike; a standalone try
-    already started keeps its account. The owner's passes are claimed at once wherever their Worker runs, as today.
-    Deep keeps its own Worker.
+    base's order and within `--limit` as the base spends it: the first sweep claims at most `--limit` distinct
+    passes; after it, the night's tries in flight and those written or failed (a permanent archive failure
+    included) stay within it, so a try that found no text frees its place; the counts are kept across replay. The
+    step waits for the tries of this first sweep to end. With `--no-digests` dispatch closes there; otherwise it
+    stays open while the digests' wait is, a pass being claimed as it comes due (its next try time, its text
+    arriving). When the wait releases, before or at the cutoff, dispatch closes and the night's tries already
+    started finish before the digests are written, as the base's running wave did. While a night is started, a
+    fresh claim of an automatic Brief or Weight re-check, one queued before the night included, is made only by the
+    night's open dispatch (the `routed` need), in the Worker and in `litwatch fulltext` alike; a try already
+    claimed (a standalone one started before the night, or the night's own reclaimed after a restart) keeps its
+    account and admission. The owner's passes are claimed at once wherever their Worker runs, as today. Deep keeps
+    its own Worker.
   - **Who pays for a try.** A queued pass is only eligible; its try is stamped with the claimer's account when it is
     claimed, and nothing re-decides it. A try reclaimed after a lost claim keeps its stamp; a try given back (its
     text not there yet) ends, and the pass's next claim is stamped afresh. The night's tries put their outcome and
-    cost on the night's run, run as wide as the batch while its deadline holds and at the base's wave width
-    otherwise, archive reads bounded as today; a try admitted wide keeps that admission through its drain, taking
-    none of the ordinary Worker's room. Every other try is billed as today: a standalone Brief or Weight re-check
+    cost on the night's run, and run as wide as the batch while its deadline holds and at the base's wave width
+    otherwise, archive reads bounded as today. Like the base's inline waves, they take none of the ordinary
+    Worker's room, a wide try keeping its admission through its drain. Every other try is billed as today: a standalone Brief or Weight re-check
     on a `fulltext` run once it reaches a model call, a re-run's on its job's run and ceiling, a Deep read on its
     Deep attempt. Each try's outcome is recorded once with its pass write, under the base's rules for
     `failed_runs`, `unusable_runs` and refusals.
@@ -294,8 +298,9 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
     the parent's check on its row; the parent reads the predicate again under its row lock before it records the
     release, so replay reads the same answer.
   - **At the cutoff** no night try starts; those under way finish through the batch drain and normal-call fallback
-    as today, with `--no-digests` too. `digest_wait_ended` is counted once if the predicate still matches after
-    that drain.
+    as today, before the digests are written, and before the night ends with `--no-digests`. `digest_wait_ended`
+    is counted once, only on a night that ran the digests' wait, if the cutoff passed and the predicate still
+    matches after that drain.
   - The inline wave and the 30-second loop go, as the spec says.
   - Chosen over one durable record per pass the night takes on (2026-12-05; two builds, nine review rounds): one
     record answered all three questions and had to agree with every route that changes a pass, and adoption, the
@@ -422,7 +427,8 @@ and P3 reworked onto them.
 D2 as amended on 2026-12-06 wins over every P3 note below that speaks of adopting, enrolling or following a
 night's passes: the night dispatches tries and stamps them, and the digests read the queue. Superseded so: the
 first digest wait naming the night's passes, adopting a pass already pending, a resubmission as a continuation,
-and a pass withdrawn while adopted (the live read stops counting it at once). The notes on the drain, the batch
+and a pass withdrawn while adopted (the live read stops counting it at once); and, in the note on releasing a
+wait, the nightly writing on without the tries in flight at the cutoff (they finish first). The notes on the drain, the batch
 deadline, `--limit` and the run's counts stand, read as of the tries the night dispatched.
 P3 also brings the v1 specs' run-lock passages up to date (models.md, "A run started again"; pipeline.md,
 section 6's leases).

@@ -58,8 +58,8 @@ pattern, built on the Work gate's own rows.
   once the parent ends.
 - **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline. Its text-passes step
   reconciles the queue and makes failed passes ready again, as today, and the digests then wait as digests.md's
-  "Timing" sets out: for the Focus Briefs and Area Weight re-checks queued since the night began, whoever queued
-  them (today's `store.digests.waiting_passes`), until each has finished, failed
+  "Timing" sets out: for the Focus Briefs and Area Weight re-checks queued since the night's first run began,
+  whoever queued them (today's `store.digests.waiting_passes`, an owner's Run now included), until each has finished, failed
   or gone terminal, or until the deadline, passes already under way at it finishing first. The 30-second polling
   goes.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, the digests are still written, and the
