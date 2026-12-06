@@ -75,7 +75,7 @@ today's per-kind limits hold:
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
 | **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly; its calls are normal calls, not in the night's batches |
 | **background** | re-runs, replays | runs behind the nightly (pipeline.md, section 10): during a night too, within its own capacity and at the lowest priority, so it uses the hours the night waits on its batches |
-| **passes** | full-text and Deep passes | four text passes at once, the nightly's first; background Deep work no longer takes the share a due nightly needs |
+| **passes** | full-text and Deep passes | four text passes at once, the nightly's first; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
 | **deliveries** | integration deliveries | one per integration |
 
 - Concurrent writes stay safe through the per-paper locks; spend is governed as today (the monthly budgets alert, a
@@ -87,8 +87,9 @@ today's per-kind limits hold:
 - **The pool has lanes too.** Lease heartbeats and the Work gate's bookkeeping, and API requests, each keep a share
   of connections, so a wide step cannot make a heartbeat or a page wait toward the pool's timeout.
 - **Each class of work declares how it shares the machine:** its lane, its priority (the owner's, the nightly's or
-  background), what it holds while it runs (each resource, shared or exclusive) and the conditions it needs (a
-  digest writer needs the night graded). The Work gate admits an item only when nothing running holds a conflicting
+  background), what it holds while it runs (each resource, shared or exclusive: a started nightly holds `digests`
+  to its end, so other digest writers wait for it) and the conditions it needs. The Work gate admits an item only
+  when nothing running holds a conflicting
   resource and its needs hold, and the item takes all it holds at once (amended 2026-12-05, after P3's review
   rounds; [`plans/a3-lanes.md`](../../plans/a3-lanes.md), "Declared work").
 - **Admission is decided in Postgres** (Q12): capacity, priority, holds and needs under row locks, never in one
