@@ -778,6 +778,7 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
 
     monkeypatch.setattr(WorkGate, "run", run)
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(app_module, "_relevel", sweep)  # no database here either
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])
@@ -806,7 +807,11 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
     async def sweep(worker):
         raise psycopg.OperationalError("the connection dropped")
 
+    async def relevel(db):
+        pass  # no database here
+
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(app_module, "_relevel", relevel)
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])

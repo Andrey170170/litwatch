@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from litwatch.config import Config
 from litwatch.core import work as classes
 from litwatch.core.fulltext import (
     AUTOMATIC_PRIORITY,
@@ -34,13 +35,16 @@ from litwatch.core.work import (
     UndeclaredWorkError,
     WorkClass,
     WorkItem,
+    by_priority,
 )
-from litwatch.gates.database import DatabaseGate
+from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.gates.work import WorkGate
 from litwatch.jobs import commands
 from litwatch.store import work as queue
+from tests.fakes import scripted_gate
+from tests.scripted import CONFIG
 from tests.sessions import Session, sibling, staged
-from tests.working import declared, take, until, waiting_on_a_lock
+from tests.working import declared, served, take, until, waiting_on_a_lock
 
 LONG = timedelta(minutes=5)
 CLAIM_LOCK = "SELECT 1 FROM work_claims"  # a claim waiting for another (`queue.take`)
@@ -197,6 +201,65 @@ async def test_a_freed_hold_shared_across_lanes_goes_to_the_highest_level_waitin
     assert await keys(gate, ["test:deep"]) == ["request", None]
 
 
+def test_every_declared_level_is_its_prioritys_so_the_order_is_todays():
+    """Until P3, a class's level is a function of its priority alone, the same for every kind,
+    and nondecreasing in it: ordering by level and then priority orders every pair of declared
+    classes as today's priority alone does (the tests' own classes aside)."""
+    production = {
+        work: d for work, d in DECLARED.items() if not (work.purpose or "").startswith("test ")
+    }
+    for work, declaration in production.items():
+        assert declaration.level == by_priority(declaration.priority), work
+    for a in production.values():
+        for b in production.values():
+            assert (a.order < b.order) == (a.priority < b.priority), (a, b)
+    levels = [by_priority(p) for p in range(-5, 8)]
+    assert levels == sorted(levels)
+
+
+async def test_a_due_nightly_goes_before_an_automatic_link_find(conn: Session, db):
+    """In different lanes, both admitted: the nightly, at today's priority 0, goes before an
+    automatic find of release links at 1, however long the find has waited."""
+    gate = WorkGate(db)
+    await submit(db, classes.FIND, "2601.00001", not_before=datetime.now(UTC) - LONG)
+    await submit(db, classes.NIGHTLY, "fire")
+    assert await keys(gate, ["nightly", "links"]) == ["fire", "2601.00001", None]
+
+
+async def test_serve_start_gives_each_open_item_its_prioritys_level(conn: Session, db):
+    """After a rollback, the image before declared work writes items with no class, at level 0
+    whatever their priority, and changes a priority without the level (an automatic Deep item
+    it makes the owner's). `serve`, starting again, gives every open item its priority's level,
+    lower or higher, running ones included, before it submits or takes anything; an ended item
+    keeps its own."""
+    automatic = await submit(db, classes.DEEP_AUTOMATIC, "7")
+    await conn.execute("UPDATE work_items SET priority = 0 WHERE id = %s", (automatic.id,))
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, priority) "
+        "SELECT 'test:old', p::text, 'old:' || p, p FROM generate_series(-2, 4) p"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, priority, state, lease_token, lease_until, "
+        "attempts) VALUES ('test:old', 'running', 'old:running', 2, 'running', "
+        "gen_random_uuid(), now() - interval '1 minute', 1)"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, priority, state, outcome, level) "
+        "VALUES ('test:old', 'ended', 'old:ended', 2, 'ended', 'done', 0)"
+    )
+    async with served(db, Config(), models=scripted_gate(lambda *_: "{}", CONFIG)):
+        rows = await (
+            await conn.execute("SELECT key, state, priority, level FROM work_items")
+        ).fetchall()
+    found = {r["key"]: r for r in rows}
+    assert found["7"]["level"] == Level.OWNER  # lowered
+    assert found["running"]["level"] == Level.BACKGROUND  # raised
+    assert found["ended"]["level"] == 0
+    for r in rows:
+        if r["state"] != "ended":
+            assert r["level"] == by_priority(r["priority"]), r
+
+
 # -- holds -----------------------------------------------------------------------------------------
 
 
@@ -260,6 +323,35 @@ async def test_two_takers_in_different_lanes_racing_for_one_resource_get_one(
         await conn.execute("SELECT key FROM work_items WHERE state = 'running'")
     ).fetchall()
     assert [r["key"] for r in running] == ["owner"]
+
+
+async def test_a_claim_decides_again_on_a_candidate_redeclared_before_it_locked_it(
+    conn: Session, db, other, monkeypatch
+):
+    """A claim's decision reads its candidate and what it holds as they stood when it began.
+    A resubmission commits meanwhile, giving the candidate a shared hold of what something
+    running holds exclusive (its admission its own); once the claim locks the candidate it
+    decides again, sees that, and passes it over. The decision is paused by a need of the
+    candidate's that waits on a row another session holds."""
+    await conn.execute("CREATE TABLE pause (id int PRIMARY KEY)")
+    await conn.execute("INSERT INTO pause VALUES (1)")
+    monkeypatch.setitem(queue.NEEDS, "test-pause", "EXISTS (SELECT 1 FROM pause FOR SHARE)")
+    gate = WorkGate(db)
+    await submit(db, declared("test:blocker", holds="y"), "b")
+    blocker = await take(gate, ["test:blocker"])
+    assert blocker is not None
+    slow = declared("test:race", holds="x", needs=["test-pause"], level=Level.BACKGROUND)
+    fast = declared("test:race", holds=[Hold("z"), Hold("y", Mode.SHARED)])
+    candidate = await submit(db, slow, "c")
+    async with other.transaction():
+        await other.execute("SELECT 1 FROM pause FOR UPDATE")
+        claim = asyncio.create_task(take(gate, ["test:race"]))
+        await until(lambda: waiting_on_a_lock(conn, "WITH active"), "the claim decides")
+        moved = await submit(db, fast, "c")
+        assert moved.id == candidate.id and moved.admission == "z"
+    async with asyncio.timeout(10):
+        assert await claim is None
+    assert await holds(conn, candidate.id) == {"z": True, "y": False}
 
 
 async def claim_timed(session: Session, kinds: list[str]) -> tuple[WorkItem | None, float]:
@@ -354,6 +446,36 @@ async def test_a_need_holds_an_item_back_until_it_holds(conn: Session, db, opene
         "UPDATE work_items SET needs = '{test-elsewhere}' WHERE id = %s", (stranger.id,)
     )
     assert await take(gate, ["test:need"]) is None
+
+
+async def test_a_need_gates_a_parents_first_claim_not_its_turns(conn: Session, db, opened):
+    """A parent claimed while its need held holds `r`, and parks on a child. The need stops
+    holding, and an item needing `r` arrives, which waits on the parent's hold. Once the child
+    ends, the parent resumes under the hold it has, needing room in its lane alone, rather than
+    wait on the need while the other waits on it."""
+    gate = WorkGate(db)
+    kinds = ["test:parent", "test:child", "test:contender"]
+    await conn.execute("INSERT INTO probe VALUES (1)")
+    await submit(db, declared("test:parent", holds="r", needs=[opened]), "p", turns=True)
+    turn = await take(gate, kinds)
+    assert turn is not None and turn.key == "p"
+    child = await submit(db, declared("test:child", holds="s"), "c", parent=turn.id)
+    await park(db, turn, [child.id])
+    await conn.execute("DELETE FROM probe")
+    await submit(db, declared("test:contender", holds="r"), "x")
+    ran = await take(gate, kinds)
+    assert ran is not None and ran.key == "c"  # the contender waits on the parent's `r`
+    await end(db, ran)
+    resumed = await take(gate, kinds)
+    assert resumed is not None and resumed.id == turn.id
+
+
+async def park(db: DatabaseGate, turn: WorkItem, children: list[int]) -> None:
+    """End the parent's turn waiting on `children`, as its Orchestrator does."""
+    async with db.write("a turn parks") as unit:
+        await queue.lock_parent(unit, turn)
+        await queue.record_wait(unit, turn.id, "children", children)
+        assert await queue.again(unit, turn, NEVER, in_turn=True)
 
 
 async def test_an_item_waiting_on_a_need_leaves_its_holds_to_others(conn: Session, db, opened):
@@ -475,11 +597,110 @@ async def test_a_resubmission_that_changes_an_items_class_redeclares_it(conn: Se
 
 async def test_a_child_cannot_hold_what_its_parent_holds(conn: Session, db):
     """A parent holds what it holds to its end, so a child holding the same would wait for it
-    forever: such a child is refused."""
+    forever: such a child is refused, and so is a resubmission that would make a child, pending
+    or running, of a class that holds it. A parent without hold rows holds its admission."""
     parent = await submit(db, declared("test:parent", holds="r"), "p", turns=True)
+    grabby = declared("test:child", holds=[Hold("r", Mode.SHARED)])
     with pytest.raises(ValueError, match="which it holds"):
-        await submit(
-            db, declared("test:child", holds=[Hold("r", Mode.SHARED)]), "c", parent=parent.id
-        )
-    child = await submit(db, declared("test:child", holds="s"), "c", parent=parent.id)
+        await submit(db, grabby, "c", parent=parent.id)
+    low = declared("test:child", holds="s", level=Level.BACKGROUND)
+    child = await submit(db, low, "c", parent=parent.id)
     assert child.state == "pending"
+    with pytest.raises(ValueError, match="which it holds"):
+        await submit(db, grabby, "c")
+    taken = await take(WorkGate(db), ["test:child"])
+    assert taken is not None and taken.id == child.id
+    with pytest.raises(ValueError, match="which it holds"):
+        await submit(db, grabby, "c")
+    row = await (
+        await conn.execute(
+            "SELECT work_class, wanted_class FROM work_items WHERE id = %s", (child.id,)
+        )
+    ).fetchone()
+    assert (row["work_class"], row["wanted_class"]) == (str(low), None)
+
+    await conn.execute("DELETE FROM work_holds WHERE item_id = %s", (parent.id,))
+    other = await submit(db, low, "d", parent=parent.id)
+    with pytest.raises(ValueError, match="which it holds"):
+        await submit(db, grabby, "d")
+    assert await holds(conn, other.id) == {"s": True}
+
+
+async def test_a_started_parent_keeps_its_holds_to_its_end(conn: Session, db):
+    """A parent holds what it held at its first claim to its end. Made more urgent between
+    turns (`ensure` as a process starts), as a class holding its own child's resource, it keeps
+    its holds, so the child runs; that class is wanted of its successor. Resubmitted, it asks
+    for that successor, and keeps the ask through its turns, a retry and a take-back."""
+    gate = WorkGate(db)
+    kinds = ["test:parent", "test:child"]
+    slow = declared("test:parent", holds="r", level=Level.BACKGROUND)
+    fast = declared("test:parent", holds="s")
+    await submit(db, slow, "p", turns=True)
+    turn = await take(gate, kinds)
+    assert turn is not None
+    child = await submit(db, declared("test:child", holds="s"), "c", parent=turn.id)
+    await park(db, turn, [child.id])
+    async with db.write("a process starts") as unit:
+        await queue.ensure(unit, fast, "p")
+    assert await holds(conn, turn.id) == {"r": True}
+    ran = await take(gate, kinds)
+    assert ran is not None and ran.id == child.id  # not held back by its parent
+    await end(db, ran)
+
+    await submit(db, fast, "p")  # between turns: asks for a successor
+    resumed = await take(gate, kinds)
+    assert resumed is not None and resumed.id == turn.id
+    async with db.write("a turn ends") as unit:
+        assert await queue.again(unit, resumed)
+    resumed = await take(gate, kinds)
+    assert resumed is not None and resumed.id == turn.id
+    await conn.execute(
+        "UPDATE work_items SET lease_until = now() - interval '1 second' WHERE id = %s", (turn.id,)
+    )
+    async with db.write("take back") as unit:
+        await queue.take_back(unit, kinds)
+    assert await holds(conn, turn.id) == {"r": True}
+    last = await take(gate, kinds)
+    assert last is not None and last.id == turn.id
+    await end(db, last)
+    successor = await (
+        await conn.execute(
+            "SELECT id, work_class FROM work_items WHERE key = 'p' AND state = 'pending'"
+        )
+    ).fetchone()
+    assert successor is not None and successor["work_class"] == str(fast)
+    assert await holds(conn, successor["id"]) == {"s": True}
+
+
+async def test_a_fresh_item_writes_only_its_holds(conn: Session, db, monkeypatch):
+    """A new item's holds are inserted, with nothing deleted first; one holding nothing writes
+    none."""
+    asked: list[str] = []
+    execute = WriteUnit.execute
+
+    async def recording(self: WriteUnit, query, params=None, **kwargs):
+        if isinstance(query, str) and "work_holds" in query:
+            asked.append(query.split()[0])
+        return await execute(self, query, params, **kwargs)
+
+    monkeypatch.setattr(WriteUnit, "execute", recording)
+    await submit(db, declared("test:bare", holds=[]), "1")
+    assert asked == []
+    await submit(db, declared("test:holding", holds="r"), "1")
+    assert asked == ["INSERT"]
+
+
+async def test_a_take_back_returns_the_item_as_its_wanted_class_made_it(conn: Session, db):
+    gate = WorkGate(db)
+    slow = declared("test:back", holds="x", level=Level.BACKGROUND)
+    await submit(db, slow, "1")
+    taken = await take(gate, ["test:back"])
+    assert taken is not None
+    await submit(db, declared("test:back", holds="y"), "1")
+    await conn.execute(
+        "UPDATE work_items SET lease_until = now() - interval '1 second' WHERE id = %s",
+        (taken.id,),
+    )
+    async with db.write("take back") as unit:
+        (back,) = await queue.take_back(unit, ["test:back"])
+    assert (back.id, back.admission, back.level) == (taken.id, "y", Level.OWNER)

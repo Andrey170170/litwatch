@@ -89,9 +89,15 @@ _TAKEN = "(lasting OR state <> 'ended')"
 # When an item put back to pending is wanted again: at `at` (now when not given), or sooner if a
 # resubmission asked for that.
 _WANTED = (
-    "CASE WHEN resubmitted THEN LEAST(not_before, COALESCE(%(at)s::timestamptz, now())) "
+    "CASE WHEN resubmitted AND NOT turns "
+    "THEN LEAST(not_before, COALESCE(%(at)s::timestamptz, now())) "
     "ELSE COALESCE(%(at)s::timestamptz, now()) END"
 )
+# Whether an item keeps a resubmission's ask for a successor as it goes on: only a parent run in
+# turns, whose next turn is no fresh run (`submit`). Every other item's next run is that run.
+_KEPT: LiteralString = "resubmitted = turns AND resubmitted"
+# An item's level by its priority (`core.work.by_priority`), in SQL.
+_LEVEL: LiteralString = "LEAST(GREATEST(priority, 0), 2)"
 
 
 # The conditions an item may need before it is admitted (docs/plans/a3-lanes.md, "Declared
@@ -102,30 +108,28 @@ _WANTED = (
 # notifies the Work gates (an item's end does); the fallback poll covers the rest.
 NEEDS: dict[LiteralString, LiteralString] = {}
 
-# An item `r` holds what it holds while it runs, and a parent run in turns (`turns`) from its
-# first claim to its end, between its turns too.
-_RUNNING: LiteralString = "r.state = 'running'"
-_BETWEEN_TURNS: LiteralString = "r.turns AND r.state <> 'ended' AND r.attempts > 0"
-# What the pending item `w` holds once admitted, as rows `c` (resource, exclusive): its
-# `work_holds` rows, or its admission exclusive when it has none (written before declared work).
-_HOLDS = (
-    "(SELECT h.resource, h.exclusive FROM work_holds h WHERE h.item_id = w.id "
-    "UNION ALL SELECT w.admission, true "
-    "WHERE NOT EXISTS (SELECT 1 FROM work_holds h WHERE h.item_id = w.id)) c"
-)
 
-
-def _conflicts(holding: LiteralString) -> LiteralString:
-    """Whether an item `r` other than `w` that holds what it holds (`holding`) holds the
-    resource of `w`'s hold `c` in a mode that conflicts with it: by its `work_holds` rows, or,
-    with none, by its admission, exclusive. `w`'s own rows never block it (a parent resumed)."""
+def _holds_of(item: LiteralString) -> LiteralString:
+    """What the item of id `item` (an SQL expression) holds while it runs, as rows (resource,
+    exclusive): its `work_holds` rows, or, with none, its admission, exclusive (an item written
+    before declared work, or by the image before it after a rollback)."""
     return (
-        "EXISTS (SELECT 1 FROM work_holds o JOIN work_items r ON r.id = o.item_id "
-        "WHERE o.resource = c.resource AND (c.exclusive OR o.exclusive) AND r.id <> w.id "
-        f"AND {holding}) "
-        "OR EXISTS (SELECT 1 FROM work_items r WHERE r.admission = c.resource AND r.id <> w.id "
-        f"AND {holding} AND NOT EXISTS (SELECT 1 FROM work_holds o WHERE o.item_id = r.id))"
+        f"SELECT h.resource, h.exclusive FROM work_holds h WHERE h.item_id = {item} "
+        f"UNION ALL SELECT i.admission, true FROM work_items i WHERE i.id = {item} "
+        f"AND NOT EXISTS (SELECT 1 FROM work_holds h WHERE h.item_id = {item})"
     )
+
+
+# The holds in force, as rows `active` (id, resource, exclusive), for a query that admits (`WITH
+# {_ACTIVE} ...`): those of each running item, and of each parent run in turns from its first
+# claim to its end, between its turns too. The items are found by partial indexes over running
+# items and started parents, their holds by item, once per query: a claim costs what is held
+# now, never the history of what was.
+_ACTIVE: LiteralString = (
+    "active AS MATERIALIZED (SELECT r.id, o.resource, o.exclusive FROM work_items r, "
+    f"LATERAL ({_holds_of('r.id')}) o "
+    "WHERE r.state = 'running' OR (r.turns AND r.state <> 'ended' AND r.attempts > 0))"
+)
 
 
 def _needs() -> LiteralString:
@@ -141,15 +145,18 @@ def _needs() -> LiteralString:
 
 def _admitted() -> LiteralString:
     """Whether pending item `w` may be admitted as things stand: nothing that holds what it
-    holds holds a resource it would in a conflicting mode, its lane runs fewer items than its
-    capacity, and its needs hold. Exact only under the claim lock (`take`). A parent between
-    turns runs nothing, so it takes no room in its lane: its children run in theirs."""
+    holds (`active`, `_ACTIVE`) holds a resource it would in a conflicting mode, its needs hold,
+    and its lane runs fewer items than its capacity. Exact only under the claim lock (`take`). A
+    parent between turns runs nothing, so it takes no room in its lane: its children run in
+    theirs. A parent resumed for a turn needs room alone: it holds what it holds since its
+    first claim, and a need that stopped holding since does not hold it back, as what waits on
+    its holds would wait for it forever."""
     return (
-        f"NOT EXISTS (SELECT 1 FROM {_HOLDS} WHERE {_conflicts(_RUNNING)} "
-        f"OR {_conflicts(_BETWEEN_TURNS)}) "
+        "(w.turns AND w.attempts > 0 OR NOT EXISTS "
+        f"(SELECT 1 FROM ({_holds_of('w.id')}) c JOIN active a ON a.resource = c.resource "
+        f"WHERE c.exclusive OR a.exclusive) AND {_needs()}) "
         "AND w.lane IN (SELECT l.name FROM lanes l WHERE l.capacity > "
-        "(SELECT count(*) FROM work_items r WHERE r.lane = l.name AND r.state = 'running')) "
-        f"AND {_needs()}"
+        "(SELECT count(*) FROM work_items r WHERE r.lane = l.name AND r.state = 'running'))"
     )
 
 
@@ -201,15 +208,20 @@ async def _notify(unit: WriteUnit, kind: str) -> None:
     await unit.execute("SELECT pg_notify(%s, %s)", (CHANNEL, kind))
 
 
-async def _hold(unit: WriteUnit, item_id: int, declaration: Declaration, key: str) -> None:
-    """Write what the item of `key` holds, as `declaration` says, in place of what it held."""
+async def _hold(
+    unit: WriteUnit, item_id: int, declaration: Declaration, key: str, *, fresh: bool = False
+) -> None:
+    """Write what the item of `key` holds, as `declaration` says, in place of what it held
+    (nothing, when it is `fresh`)."""
     held = declaration.held(key)
-    await unit.execute("DELETE FROM work_holds WHERE item_id = %s", (item_id,))
-    await unit.execute(
-        "INSERT INTO work_holds (item_id, resource, exclusive) "
-        "SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)",
-        (item_id, list(held), [mode == Mode.EXCLUSIVE for mode in held.values()]),
-    )
+    if not fresh:
+        await unit.execute("DELETE FROM work_holds WHERE item_id = %s", (item_id,))
+    if held:
+        await unit.execute(
+            "INSERT INTO work_holds (item_id, resource, exclusive) "
+            "SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)",
+            (item_id, list(held), [mode == Mode.EXCLUSIVE for mode in held.values()]),
+        )
 
 
 def _declaration(work: WorkClass, key: str) -> tuple[Declaration, dict[str, Any]]:
@@ -244,31 +256,33 @@ async def _declare(unit: WriteUnit, item_id: int, work: WorkClass, key: str) -> 
     return _item(row)
 
 
-async def _wanted(unit: WriteUnit, item_id: int, kind: str, key: str, wanted: str | None) -> None:
+async def _wanted(
+    unit: WriteUnit, item_id: int, kind: str, key: str, wanted: str | None
+) -> WorkItem | None:
     """The item, pending again (or a successor), takes the class a resubmission asked for while
-    it ran, if any, and if this image declares it."""
+    it ran, if any, and if this image declares it: the item as redeclared, else None."""
     if wanted is None:
-        return
+        return None
     work = WorkClass.named(wanted)
     try:
         if work.kind != kind:
             raise UndeclaredWorkError(f"{work} is not of kind {kind}")
-        await _declare(unit, item_id, work, key)
+        return await _declare(unit, item_id, work, key)
     except UndeclaredWorkError:
         await unit.execute("UPDATE work_items SET wanted_class = NULL WHERE id = %s", (item_id,))
+        return None
 
 
 async def _check_parent(unit: WriteUnit, parent: int, declaration: Declaration, key: str) -> None:
-    """A child holds nothing its parent holds in a conflicting mode: the parent holds what it
-    holds from its first claim to its end, so the child would wait for it forever."""
+    """A child of `key` holds nothing its parent holds in a conflicting mode, by what the parent
+    holds as admission reads it (`_holds_of`): the parent holds it from its first claim to its
+    end, so the child would wait for it forever (`ValueError`)."""
     held = declaration.held(key)
     row = await (
         await unit.execute(
-            "SELECT h.resource FROM work_holds h WHERE h.item_id = %(parent)s "
-            "AND h.resource = ANY(%(resources)s) AND (h.exclusive OR h.resource = ANY(%(only)s)) "
-            "UNION ALL SELECT p.admission FROM work_items p WHERE p.id = %(parent)s "
-            "AND p.admission = ANY(%(resources)s) "
-            "AND NOT EXISTS (SELECT 1 FROM work_holds h WHERE h.item_id = p.id) LIMIT 1",
+            f"SELECT c.resource FROM ({_holds_of('%(parent)s')}) c "
+            "WHERE c.resource = ANY(%(resources)s) "
+            "AND (c.exclusive OR c.resource = ANY(%(only)s)) LIMIT 1",
             {
                 "parent": parent,
                 "resources": list(held),
@@ -308,7 +322,11 @@ async def submit(
     automatic pass); a running one keeps what it holds and is marked as resubmitted, wanted
     again at `not_before` (the sooner of two such submissions) and as the more urgent class,
     so work asked for while it ran is not lost: when that run ends, a fresh item takes the key
-    (`end`), or the item itself runs again (`again`, `take_back`), as that class. A `lasting`
+    (`end`), or the item itself runs again (`again`, `take_back`), as that class. A parent
+    started, running or between turns, is a running one, but for its `not_before`, its next
+    turn's: what it asks for is a fresh item once the parent ends, which it keeps through its
+    turns, so the parent holds what it held from its first claim to its end. A child's new
+    class holds nothing its parent holds (`ValueError`), as a new child does. A `lasting`
     key, a scheduled occurrence's (the fire time), holds for good: once submitted, it returns
     its item, pending, running or ended, unchanged, and never runs it again.
 
@@ -333,7 +351,7 @@ async def submit(
     while True:
         row = await (
             await unit.execute(
-                f"SELECT {_COLUMNS}, lasting FROM work_items "
+                f"SELECT {_COLUMNS}, lasting, turns, parent_id FROM work_items "
                 f"WHERE kind = %(kind)s AND key = %(key)s AND {_TAKEN} FOR NO KEY UPDATE",
                 params,
             )
@@ -355,13 +373,16 @@ async def submit(
             ).fetchone()
             if inserted is None:
                 continue
-            await _hold(unit, inserted["id"], declaration, key)
+            await _hold(unit, inserted["id"], declaration, key, fresh=True)
             await _notify(unit, work.kind)
             return _item(inserted)
         if row["state"] == "ended" or row["lasting"]:
             return _item(row)
         urgent = declaration.order < (row["level"], row["priority"])
-        if row["state"] == "pending":
+        if urgent and row["parent_id"] is not None:
+            await _check_parent(unit, row["parent_id"], declaration, key)
+        started = row["turns"] and row["attempts"] > 0
+        if row["state"] == "pending" and not started:
             found = _item(row)
             if urgent:
                 found = await _declare(unit, row["id"], work, key)
@@ -380,14 +401,17 @@ async def submit(
             if found != _item(row):
                 await _notify(unit, work.kind)
             return found
-        # Running: it keeps what it holds until it ends. A more urgent class is wanted of its
-        # successor, or of itself once it is pending again (`_wanted`); its level and priority
-        # say so already, as the image before declared work reads them.
+        # Running, or a parent started: it keeps what it holds until it ends. A more urgent
+        # class is wanted of its successor, or of an item not run in turns once it is pending
+        # again (`_wanted`); its level and priority say so already, as the image before
+        # declared work reads them. A parent's `not_before` stays its next turn's.
         sets: list[LiteralString] = []
         if urgent:
             sets.append("wanted_class = %(class)s, level = %(level)s, priority = %(priority)s")
         if not _ensure:
-            sets.append(f"not_before = {_WANTED}, resubmitted = true")
+            sets.append(
+                "resubmitted = true" if started else f"not_before = {_WANTED}, resubmitted = true"
+            )
         if not sets:
             return _item(row)
         marked = await (
@@ -492,9 +516,10 @@ async def take_back(
 ) -> list[WorkItem]:
     """Put the running items of `kinds` (and of a kind in `keys`, only those keys) whose lease
     expired back to pending, to be taken again at once in the place in line they had (a
-    resubmission's later wish included): their worker died or lost the database. One whose row
-    a unit holds (one fenced on it, or a settling) is left for a later call. Returns those taken
-    back.
+    resubmission's later wish included, and its class, but a parent's, which keeps both for
+    its successor): their worker died or lost the database. One whose row a unit holds (one
+    fenced on it, or a settling) is left for a later call. Returns those taken back, as they
+    stand.
 
     A command's item whose lease expired ends failed instead, whatever it holds
     (`_retire_commands`): it is not tried again. So does a delivery turn, pending or with its
@@ -505,17 +530,19 @@ async def take_back(
     rows = await (
         await unit.execute(
             "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
-            "not_before = LEAST(not_before, now()), resubmitted = false "
+            f"not_before = LEAST(not_before, now()), {_KEPT} "
             f"WHERE id IN (SELECT id FROM work_items w WHERE {_served('w')} "
             "AND w.kind NOT LIKE %(commands)s "
             "AND state = 'running' AND lease_until < now() FOR UPDATE SKIP LOCKED) "
-            f"RETURNING {_COLUMNS}, wanted_class",
+            f"RETURNING {_COLUMNS}, wanted_class, turns",
             params | {"commands": COMMANDS},
         )
     ).fetchall()
+    taken = []
     for r in rows:
-        await _wanted(unit, r["id"], r["kind"], r["key"], r["wanted_class"])
-    return [_item(r) for r in rows]
+        wanted = None if r["turns"] else r["wanted_class"]
+        taken.append(await _wanted(unit, r["id"], r["kind"], r["key"], wanted) or _item(r))
+    return taken
 
 
 async def _retire_unserved(unit: WriteUnit, keys: Mapping[str, Collection[str]]) -> None:
@@ -570,24 +597,40 @@ async def take(
     Claims run one at a time: each first takes the claim lock (`work_claims`' one row, to this
     unit's commit), then decides in a statement of its own, which sees every claim committed
     while it waited for the lock: nothing claims between that decision and the commit, so a
-    lane is never overfilled and a hold never won twice. The lease it is given is stamped by
-    `stamp`, in the same unit: this claim may have waited for the lock."""
+    lane is never overfilled and a hold never won twice. The decision reads its candidate's
+    row, and what it holds, as they stood when it began; a resubmission that committed before
+    the row was locked may have redeclared it since, so once locked it is decided again, in a
+    statement of its own, and passed over when it may no longer be admitted. The lease it is
+    given is stamped by `stamp`, in the same unit: this claim may have waited for the lock."""
     params = {**_serving(kinds, keys), "lease": lease}
     await unit.execute("SELECT 1 FROM work_claims FOR UPDATE")
-    found = await (
-        await unit.execute(
-            f"SELECT id FROM work_items w WHERE {_served('w')} AND state = 'pending' "
-            f"AND not_before <= now() AND {_admitted()} "
-            "ORDER BY level, priority, not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED",
-            params,
-        )
-    ).fetchone()
-    if found is None:
-        return None
+    passed: list[int] = []
+    while True:
+        found = await (
+            await unit.execute(
+                f"WITH {_ACTIVE} SELECT id FROM work_items w WHERE {_served('w')} "
+                "AND state = 'pending' AND not_before <= now() AND id <> ALL(%(passed)s) "
+                f"AND {_admitted()} "
+                "ORDER BY level, priority, not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+                params | {"passed": passed},
+            )
+        ).fetchone()
+        if found is None:
+            return None
+        still = await (
+            await unit.execute(
+                f"WITH {_ACTIVE} SELECT 1 FROM work_items w "
+                f"WHERE id = %(id)s AND state = 'pending' AND {_admitted()}",
+                {"id": found["id"]},
+            )
+        ).fetchone()
+        if still is not None:
+            break
+        passed.append(found["id"])
     row = await (
         await unit.execute(
             "UPDATE work_items SET state = 'running', lease_token = gen_random_uuid(), "
-            "lease_until = now() + %(lease)s, attempts = attempts + 1, resubmitted = false "
+            f"lease_until = now() + %(lease)s, attempts = attempts + 1, {_KEPT} "
             f"WHERE id = %(id)s RETURNING {_COLUMNS}",
             params | {"id": found["id"]},
         )
@@ -615,11 +658,12 @@ async def _held(
 ) -> dict[str, Any] | None:
     """Lock the item's row (`lock`) and say whether `token` holds it, its lease unexpired with
     `live`: when it does, the clock's reading (`at`), whether the item was resubmitted and as
-    which class (`wanted_class`), and its parent; None when it does not."""
+    which class (`wanted_class`), its parent and whether it runs in turns; None when it does
+    not."""
     await unit.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
     row = await (
         await unit.execute(
-            "SELECT c.at, w.resubmitted, w.wanted_class, w.cancel_asked, w.parent_id, "
+            "SELECT c.at, w.resubmitted, w.wanted_class, w.cancel_asked, w.parent_id, w.turns, "
             "COALESCE(w.lease_token = %s AND (NOT %s OR w.lease_until > c.at), false) AS held "
             "FROM work_items w, (SELECT clock_timestamp() AS at) c WHERE w.id = %s",
             (token, live, item_id),
@@ -733,8 +777,9 @@ async def again(
 ) -> bool:
     """Put the item, held under its lease, back to pending, to run again no earlier than
     `not_before`, or `after` this unit found it held, by the database's clock (sooner if it
-    was resubmitted meanwhile, and as the class it asked for); when neither is given, at once,
-    in the place in line it had (its `not_before`, as `take_back` keeps it). The lease must be
+    was resubmitted meanwhile, and as the class it asked for, but for a parent run in turns,
+    which keeps both for its successor); when neither is given, at once, in the place in line
+    it had (its `not_before`, as `take_back` keeps it). The lease must be
     unexpired but without `live`, which is for an item whose Worker has stopped (the gate
     giving it back as it stops). A command's item whose owner asked to cancel it ends
     `CANCELLED` instead, as it would have at its next claim. `in_turn` is for a parent its own
@@ -757,10 +802,11 @@ async def again(
     wanted = "LEAST(not_before, now())" if not_before is None else _WANTED
     await unit.execute(
         f"UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
-        f"not_before = {wanted}, resubmitted = false WHERE id = %(id)s",
+        f"not_before = {wanted}, {_KEPT} WHERE id = %(id)s",
         {"at": not_before, "id": item.id},
     )
-    await _wanted(unit, item.id, item.kind, item.key, held["wanted_class"])
+    if not held["turns"]:
+        await _wanted(unit, item.id, item.kind, item.key, held["wanted_class"])
     await _notify(unit, item.kind)
     return True
 
@@ -774,7 +820,7 @@ async def wait_seconds(
     less when it is due already."""
     row = await (
         await unit.execute(
-            "SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
+            f"WITH {_ACTIVE} SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
             "SELECT w.not_before AS at FROM work_items w "
             f"WHERE {_served('w')} AND w.state = 'pending' AND {_admitted()} "
             "UNION ALL SELECT l.lease_until FROM work_items l "
@@ -784,6 +830,17 @@ async def wait_seconds(
     ).fetchone()
     assert row is not None  # an aggregate has its row
     return row["seconds"]
+
+
+async def relevel(unit: WriteUnit) -> None:
+    """Give every open item the level of its priority (`_LEVEL`), as `serve` starts, before it
+    submits or takes anything: the image before declared work, run after a rollback, writes
+    items with no level (0) and changes the priorities of items without their levels (an
+    automatic Deep pass it makes the owner's), so its rows would stand out of today's order.
+    Until P3, every class's level is its priority's (`core.work.by_priority`)."""
+    await unit.execute(
+        f"UPDATE work_items SET level = {_LEVEL} WHERE state <> 'ended' AND level <> {_LEVEL}"
+    )
 
 
 async def link_run(unit: WriteUnit, item: WorkItem, run_id: int) -> None:

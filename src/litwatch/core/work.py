@@ -53,6 +53,13 @@ class Level(IntEnum):
     BACKGROUND = 2
 
 
+def by_priority(priority: int) -> Level:
+    """The level of a class of work at `priority` until P3 declares levels by whose work it is
+    (docs/plans/a3-lanes.md): nondecreasing in priority alone, so ordering by level and then
+    priority is today's order by priority. `store.work` writes it in SQL too (`_LEVEL`)."""
+    return Level(min(max(priority, Level.OWNER), Level.BACKGROUND))
+
+
 class Mode(StrEnum):
     """How an item holds a resource while it runs: an exclusive hold conflicts with any other
     hold on the resource, a shared one only with an exclusive one."""
@@ -133,8 +140,12 @@ class UndeclaredWorkError(LookupError):
     """A class of work with no declaration: it cannot be submitted."""
 
 
-def _owner(*holds: Hold, priority: int = 0, level: Level = Level.OWNER) -> Declaration:
-    return Declaration(Lane.OWNER, level, priority, holds)
+def _in(lane: Lane, *holds: Hold, priority: int = 0) -> Declaration:
+    return Declaration(lane, by_priority(priority), priority, holds)
+
+
+def _owner(*holds: Hold, priority: int = 0) -> Declaration:
+    return _in(Lane.OWNER, *holds, priority=priority)
 
 
 _PREFIX = "command:"  # a CLI command's kind (`jobs.commands.kind`)
@@ -157,16 +168,17 @@ DEEP_BACKGROUND = WorkClass("deep", "background")
 PUBLICATIONS_OF_ONE = WorkClass(_PREFIX + "publications", "paper")  # `publications --paper`
 
 # Every class of work, as A3's P7 declares today's routing (docs/plans/a3-lanes.md, P7): each
-# kind in the lane P1 put it in, each admission it had an exclusive hold, today's priorities
-# within each level. A CLI command's item holds nothing unless it waits for scheduled work (one
-# Deep job at a time; a publication lookup never beside the scheduled one); the CLI's nightly is
-# in the owner lane while the run lock keeps one nightly at a time. P3 routes jobs by subtype
-# and Deep passes by purpose; until then they share their kind's lane and hold.
+# kind in the lane P1 put it in, each admission it had an exclusive hold, today's priorities,
+# and each level by its priority alone (`by_priority`), so the order is today's. A CLI command's
+# item holds nothing unless it waits for scheduled work (one Deep job at a time; a publication
+# lookup never beside the scheduled one); the CLI's nightly is in the owner lane while the run
+# lock keeps one nightly at a time. P3 routes jobs by subtype and Deep passes by purpose, and
+# sets levels by whose work it is; until then they share their kind's lane and hold.
 DECLARED: dict[WorkClass, Declaration] = {
     SCHEDULE: _owner(Hold("schedule")),
-    NIGHTLY: Declaration(Lane.NIGHTLY, Level.NIGHTLY, 0, (Hold("nightly"),)),
+    NIGHTLY: _in(Lane.NIGHTLY, Hold("nightly")),
     PUBLICATIONS: _owner(Hold("publications")),
-    DELIVERY: Declaration(Lane.DELIVERIES, Level.NIGHTLY, 0, (Hold("deliver:{key}"),)),
+    DELIVERY: _in(Lane.DELIVERIES, Hold("deliver:{key}")),
     RECHECK: _owner(Hold("link check")),
     FIND_BY_OWNER: _owner(Hold("links")),
     FIND: _owner(Hold("links"), priority=1),
@@ -175,19 +187,13 @@ DECLARED: dict[WorkClass, Declaration] = {
     WorkClass("job", "digest"): _owner(Hold("job")),
     WorkClass("job", "rerun"): _owner(Hold("job"), priority=1),
     WorkClass("job", "replay"): _owner(Hold("job"), priority=1),
-    TEXT_REQUEST: Declaration(
-        Lane.PASSES, Level.OWNER, TEXT_REQUEST_PRIORITY, (Hold("fulltext:{key}"),)
-    ),
-    TEXT_AUTOMATIC: Declaration(
-        Lane.PASSES, Level.NIGHTLY, TEXT_PRIORITY, (Hold("fulltext:{key}"),)
-    ),
-    TEXT_BACKGROUND: Declaration(
-        Lane.PASSES, Level.BACKGROUND, BACKGROUND_PRIORITY, (Hold("fulltext:{key}"),)
-    ),
+    TEXT_REQUEST: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_REQUEST_PRIORITY),
+    TEXT_AUTOMATIC: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_PRIORITY),
+    TEXT_BACKGROUND: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY),
     DEEP_REQUEST: _owner(Hold("deep"), priority=REQUEST_PRIORITY),
-    DEEP_AUTOMATIC: _owner(Hold("deep"), priority=AUTOMATIC_PRIORITY, level=Level.NIGHTLY),
-    DEEP_BACKGROUND: _owner(Hold("deep"), priority=BACKGROUND_PRIORITY, level=Level.BACKGROUND),
-    WorkClass(_PREFIX + "nightly"): _owner(level=Level.NIGHTLY),
+    DEEP_AUTOMATIC: _owner(Hold("deep"), priority=AUTOMATIC_PRIORITY),
+    DEEP_BACKGROUND: _owner(Hold("deep"), priority=BACKGROUND_PRIORITY),
+    WorkClass(_PREFIX + "nightly"): _owner(),
     WorkClass(_PREFIX + "digests"): _owner(),
     WorkClass(_PREFIX + "intake"): _owner(),
     WorkClass(_PREFIX + "intake-catalog"): _owner(),

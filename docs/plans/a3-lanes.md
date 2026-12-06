@@ -488,13 +488,23 @@ section 6's leases).
   `Turn.step` take `work=`. Each of P3's classes (the nightly parent, each step, the pass records) is a row of
   `core.work.DECLARED`, and the CLI nightly and intake commands' rows change there. Tests declare test classes with
   `tests.working.declared`.
-- P7 keeps today's order, so some levels differ from the Structure table: the scheduler, link checks, the scheduled
-  publication lookup and every job subtype are at the owner's level (re-runs and replays below Process by
-  priority), deliveries at the nightly's. P3 sets them as its table says.
+- P7 keeps today's order: every class's level is its priority's alone (`core.work.by_priority`: -1 and 0 the
+  owner's, 1 the nightly's, 2 background), so the levels differ from the Structure table (the nightly and deliveries
+  at the owner's level, automatic finds, re-runs and replays and automatic Deep reads at the nightly's). P3 sets
+  them as its table says.
 - A need changes with no notification of its own: the Work gate looks again on any notification or its poll
   (30 s). What makes one of P3's needs hold (a nightly parent's end, a step's) ends or submits an item, which
   notifies.
 - A child declaring a resource its parent holds in a conflicting mode is refused at submission (`ValueError`), so
   the digests step declares no `digests` hold.
-- Rows written by the image before P7 (a rollback) have no class and level 0, the owner's, until they end; their
-  admission is their exclusive hold.
+- Rows written by the image before P7 (a rollback) have no class and level 0, and that image changes priorities
+  without levels; their admission is their exclusive hold. `serve` gives every open item its priority's level as it
+  starts (`store.work.relevel`, before its sweeps). Once P3's levels are no longer a function of priority, that
+  step derives a classed row's level from its class, and a classless row's from its kind and priority.
+- Admission reads what is held from the items holding now (`_ACTIVE`: running items and started parents, by their
+  partial indexes, their holds by item), never the history of `work_holds`; a claim decides again on its candidate
+  once it has locked it.
+- A started parent keeps its holds to its end: a resubmission, running or between turns, asks for a fresh item once
+  it ends, as the class asked for, and keeps that through its turns, retries and take-backs; it never moves the
+  parent's next turn. A resumed turn needs room in its lane alone: needs gate its first claim only, as its holds
+  keep out whatever a need would.

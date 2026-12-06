@@ -10,14 +10,9 @@ ALTER TABLE work_items ADD COLUMN work_class text;
 ALTER TABLE work_items ADD COLUMN wanted_class text;
 ALTER TABLE work_items ADD COLUMN level smallint NOT NULL DEFAULT 0;
 ALTER TABLE work_items ADD COLUMN needs text[] NOT NULL DEFAULT '{}';
--- The open items' levels, as their classes declare them: the nightly's work at the nightly's,
--- a re-run's passes at background's, and the automatic passes at the nightly's.
-UPDATE work_items SET level = CASE
-        WHEN kind IN ('nightly', 'command:nightly', 'deliver') THEN 1
-        WHEN kind = 'deep' THEN LEAST(GREATEST(priority, 0), 2)
-        WHEN kind = 'fulltext' THEN CASE WHEN priority < 0 THEN 0 WHEN priority < 2 THEN 1 ELSE 2 END
-        ELSE 0 END
-    WHERE state <> 'ended';
+-- The open items' levels: each its priority's (`core.work.by_priority`, `store.work._LEVEL`),
+-- as every class declares it until P3, so the order stays today's.
+UPDATE work_items SET level = LEAST(GREATEST(priority, 0), 2) WHERE state <> 'ended';
 
 -- What each item holds while it runs, written with the item: one row per resource, exclusive
 -- or shared. An exclusive hold conflicts with any other hold on its resource, a shared one only
@@ -31,8 +26,6 @@ CREATE TABLE work_holds (
     exclusive  boolean NOT NULL,
     PRIMARY KEY (item_id, resource)
 );
--- Every claim looks up who holds each resource its item would.
-CREATE INDEX work_holds_resource ON work_holds (resource);
 
 -- The claim lock: each claim takes this one row's lock to its commit, so claims run one at a
 -- time and a hold is never won twice (`store.work.take`). It replaces the lane row's lock.

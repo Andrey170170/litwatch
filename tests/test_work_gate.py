@@ -17,7 +17,7 @@ import psycopg
 import pytest
 from psycopg.abc import Params
 
-from litwatch.core.work import ItemState, Outcome, WorkItem
+from litwatch.core.work import Hold, ItemState, Mode, Outcome, WorkItem
 from litwatch.gates.context import (
     Attribution,
     Work,
@@ -510,7 +510,10 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     wide a step fans out: its statement must read by an index, not walk the table of every item
     ever run or every hold ever written (P26, R7). Planned with sequential scans off, so the
     plan says which index its predicates allow, on tables as production's stand: mostly ended
-    items and their holds, some pending and running in several lanes, one declaring a need."""
+    items and their holds, every one of them holding one resource too (an integration's turns
+    hold `deliver:archive`, night after night), some pending and running in several lanes, one
+    declaring a need. And run: what it reads of the holds is what is held now, not their
+    history."""
     await conn.execute(
         "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
         "SELECT 'fulltext', n::text, 'fulltext:' || n, 'passes', 'ended', 'done', now() "
@@ -518,15 +521,20 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     )
     await conn.execute(
         "INSERT INTO work_holds (item_id, resource, exclusive) "
-        "SELECT id, admission, true FROM work_items"
+        "SELECT id, admission, true FROM work_items UNION ALL "
+        "SELECT id, 'deliver:archive', false FROM work_items"
     )
     monkeypatch.setitem(
         queue.NEEDS,
         "test-quiet",
         "NOT EXISTS (SELECT 1 FROM work_items n WHERE n.kind = 'test:busy' AND n.state <> 'ended')",
     )
+    repeated = declared(
+        "fulltext", holds=[Hold("fulltext:{key}"), Hold("deliver:archive", Mode.SHARED)]
+    )
     for n in range(3001, 3011):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+        async with db.write("submit") as unit:
+            await queue.submit(unit, repeated, str(n))
     async with db.write("submit") as unit:
         await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
     await submit(db, "job", "1")
@@ -539,7 +547,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     execute = WriteUnit.execute
 
     async def recording(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
-        if isinstance(query, str) and query.startswith("SELECT") and "work_items" in query:
+        if isinstance(query, str) and "ORDER BY level" in query:
             asked.append((cast(LiteralString, query), params))
         return await execute(self, query, params, **kwargs)
 
@@ -547,7 +555,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         patched.setattr(WriteUnit, "execute", recording)
         async with db.write("take") as unit:
             assert await queue.take(unit, ["fulltext"], LONG) is not None
-    ((query, params),) = asked  # the item, decided in one statement under the claim lock
+    ((query, params),) = asked  # the item, decided under the claim lock
     assert "test:busy" in query  # the need is read
     async with db.write("plan") as unit:
         await unit.execute("SET LOCAL enable_seqscan = off")
@@ -555,7 +563,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         plan = "\n".join(r["QUERY PLAN"] for r in rows)
     for index in (
         "work_items_pending",  # the due items
-        "work_holds_resource",  # who holds each resource they would
+        "work_holds_pkey",  # what each holds, by item
         "work_items_lane_running",  # the running items, and how many of a lane's run
         "work_items_turns",  # the parents between turns
         "work_items_key",  # the need's open items of a kind
@@ -563,6 +571,24 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         assert index in plan, plan
     assert "Seq Scan on work_items" not in plan, plan
     assert "Seq Scan on work_holds" not in plan, plan
+    async with db.write("run") as unit:
+        rows = await (
+            await unit.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", params)
+        ).fetchall()
+    assert _read_of(rows[0]["QUERY PLAN"][0]["Plan"], "work_holds") < 100
+
+
+def _read_of(node: dict, table: str) -> float:
+    """The rows a plan's nodes read of `table`, those its filters dropped included (each given
+    per loop)."""
+    read = 0.0
+    if node.get("Relation Name") == table:
+        per_loop = sum(
+            node.get(count, 0)
+            for count in ("Actual Rows", "Rows Removed by Filter", "Rows Removed by Index Recheck")
+        )
+        read += node.get("Actual Loops", 0) * per_loop
+    return read + sum(_read_of(child, table) for child in node.get("Plans", []))
 
 
 # -- the pool's shares (docs/plans/a3-lanes.md, V1) ------------------------------------------------
