@@ -512,8 +512,10 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     plan says which index its predicates allow, on tables as production's stand: mostly ended
     items and their holds, every one of them holding one resource too (an integration's turns
     hold `deliver:archive`, night after night), some pending and running in several lanes, one
-    declaring a need. And run: what it reads of the holds is what is held now, not their
-    history."""
+    running holding `deliver:archive` exclusive, which keeps the pending ones holding it back,
+    and one declaring a need, admitted. Both of the claim's statements, its decision and its
+    decision again once the candidate is locked, are planned and run as they stood: what they
+    read of the holds is what is held now, not their history."""
     await conn.execute(
         "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
         "SELECT 'fulltext', n::text, 'fulltext:' || n, 'passes', 'ended', 'done', now() "
@@ -538,8 +540,10 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     async with db.write("submit") as unit:
         await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
     await submit(db, "job", "1")
+    await submit(db, "test:holder", "1", admission="deliver:archive")
     gate = WorkGate(db)
     assert await take(gate, ["job"]) is not None
+    assert await take(gate, ["test:holder"]) is not None
     await conn.execute("ANALYZE work_items")
     await conn.execute("ANALYZE work_holds")
 
@@ -547,35 +551,60 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     execute = WriteUnit.execute
 
     async def recording(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
-        if isinstance(query, str) and "ORDER BY level" in query:
+        if isinstance(query, str) and query.startswith("WITH"):
             asked.append((cast(LiteralString, query), params))
         return await execute(self, query, params, **kwargs)
 
     with monkeypatch.context() as patched:
         patched.setattr(WriteUnit, "execute", recording)
         async with db.write("take") as unit:
-            assert await queue.take(unit, ["fulltext"], LONG) is not None
-    ((query, params),) = asked  # the item, decided under the claim lock
-    assert "test:busy" in query  # the need is read
-    async with db.write("plan") as unit:
-        await unit.execute("SET LOCAL enable_seqscan = off")
-        rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
-        plan = "\n".join(r["QUERY PLAN"] for r in rows)
-    for index in (
-        "work_items_pending",  # the due items
-        "work_holds_pkey",  # what each holds, by item
-        "work_items_lane_running",  # the running items, and how many of a lane's run
-        "work_items_turns",  # the parents between turns
-        "work_items_key",  # the need's open items of a kind
+            taken = await queue.take(unit, ["fulltext"], LONG)
+    assert taken is not None and taken.key == "needy"
+    (decided, decided_with), (again, again_with) = asked  # under the claim lock, then locked
+    assert "test:busy" in decided and "test:busy" in again  # the need is read
+    await conn.execute(  # pending again, as both statements found it
+        "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL "
+        "WHERE id = %s",
+        (taken.id,),
+    )
+    for query, params, indexes in (
+        (
+            decided,
+            decided_with,
+            (
+                "work_items_pending",  # the due items
+                "work_holds_pkey",  # what each holds, by item
+                "work_items_lane_running",  # the running items, and how many of a lane's run
+                "work_items_turns",  # the parents between turns
+                "work_items_key",  # the need's open items of a kind
+            ),
+        ),
+        (
+            again,
+            again_with,
+            (
+                "work_items_pkey",  # the candidate, by its id
+                "work_holds_pkey",
+                "work_items_lane_running",
+                "work_items_turns",
+                "work_items_key",
+            ),
+        ),
     ):
-        assert index in plan, plan
-    assert "Seq Scan on work_items" not in plan, plan
-    assert "Seq Scan on work_holds" not in plan, plan
-    async with db.write("run") as unit:
-        rows = await (
-            await unit.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", params)
-        ).fetchall()
-    assert _read_of(rows[0]["QUERY PLAN"][0]["Plan"], "work_holds") < 100
+        async with db.write("plan") as unit:
+            await unit.execute("SET LOCAL enable_seqscan = off")
+            rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+            plan = "\n".join(r["QUERY PLAN"] for r in rows)
+        for index in indexes:
+            assert index in plan, plan
+        assert "Seq Scan on work_items" not in plan, plan
+        assert "Seq Scan on work_holds" not in plan, plan
+        async with db.write("run") as unit:
+            rows = await (
+                await unit.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", params)
+            ).fetchall()
+        run = rows[0]["QUERY PLAN"][0]["Plan"]
+        assert 0 < _read_of(run, "work_holds") < 100  # the holders' holds, looked up
 
 
 def _read_of(node: dict, table: str) -> float:

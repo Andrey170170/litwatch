@@ -500,7 +500,9 @@ section 6's leases).
 - Rows written by the image before P7 (a rollback) have no class and level 0, and that image changes priorities
   without levels; their admission is their exclusive hold. `serve` gives every open item its priority's level as it
   starts (`store.work.relevel`, before its sweeps). Once P3's levels are no longer a function of priority, that
-  step derives a classed row's level from its class, and a classless row's from its kind and priority.
+  step derives a row's level from its kind and its effective priority, not from `work_class` alone: that image
+  raises a P7 row's priority and leaves its class (a `deep/automatic` row it made the owner's keeps that class),
+  so a P7 Deep row is converted by its priority, and a classless row by its kind and priority.
 - Admission reads what is held from the items holding now (`_ACTIVE`: running items and started parents, by their
   partial indexes, their holds by item), never the history of `work_holds`; a claim decides again on its candidate
   once it has locked it.
@@ -508,3 +510,8 @@ section 6's leases).
   it ends, as the class asked for, and keeps that through its turns, retries and take-backs; it never moves the
   parent's next turn. A resumed turn needs room in its lane alone: needs gate its first claim only, as its holds
   keep out whatever a need would.
+- P2 turns, when turns gain production callers (no P7 submitter reaches these):
+  - a pending parent made more urgent before its first claim takes its new holds unchecked against children
+    already attached to it; validate them as a new child's are checked against its parent;
+  - a parent's successor is due once the parent ends: a resubmission's later `not_before` is not kept, since the
+    parent's `not_before` is its next turn's; store it apart from turn timing.
