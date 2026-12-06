@@ -73,7 +73,7 @@ today's per-kind limits hold:
 | Lane | What runs in it | Rule |
 |---|---|---|
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
-| **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly; its calls are normal calls, not in the night's batches |
+| **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly, but for Write again, which waits for a started nightly to end (it holds `digests`, as the nightly does); its calls are normal calls, not in the night's batches |
 | **background** | re-runs, replays | runs behind the nightly (pipeline.md, section 10): during a night too, within its own capacity and at the lowest priority, so it uses the hours the night waits on its batches |
 | **passes** | full-text and Deep passes | four text passes at once, the nightly's first; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
 | **deliveries** | integration deliveries | one per integration |
