@@ -1,6 +1,7 @@
 # A3: Lanes and the Orchestrator
 
-Approved by the owner on 2026-12-04. The build plan for milestone A3 of
+Approved by the owner on 2026-12-04, and amended on 2026-12-05 after P3's review rounds kept finding work that
+raced the night (declared work and three priority levels: P7, D5–D7, R6–R8, V9). The build plan for milestone A3 of
 [`docs/specs/architecture.md`](../specs/architecture.md), shaped in
 [`docs/specs/architecture/a3-lanes.md`](../specs/architecture/a3-lanes.md); its folded items were listed under "A3"
 in [`docs/backlog.md`](../backlog.md). Where this plan and the spec differ, the spec wins and this plan is corrected.
@@ -12,9 +13,20 @@ Orchestrator runs in short turns replayed from its children's records, woken by 
 child. The nightly becomes six steps. A taxonomy edit commits at once and leaves its papers to a settle queue. The
 taxonomy write API comes last.
 
-Six stages:
+Work shares the machine by two rules (amended):
+- **Scheduling.** Three priority levels: the owner's work, then the nightly's, then background work. Each lane's
+  capacity is its class's floor, and the level orders a lane's items, so background work runs during the night,
+  behind it, instead of waiting for it.
+- **Synchronization.** Each class of work declares, in one map, what it holds while it runs (each resource, shared
+  or exclusive) and the conditions it needs. The Work gate admits an item only when no running item holds anything
+  that conflicts and its needs hold, and the item takes all its holds at once. Locks inside a unit (taxonomy, papers)
+  stay the Database gate's.
+
+Seven stages:
 - **P1** gives the gate lanes and the pool its reserves.
 - **P2** builds turns, without using them yet.
+- **P7** declares each class of work's lane, level, holds and needs in one map, and the Work gate admits by it
+  (added by the amendment; IDs stay stable, so it runs between P2 and P3).
 - **P3** makes the nightly an Orchestrator of steps and removes the run lock.
 - **P4** makes taxonomy edits commit, then settle.
 - **P5** builds the taxonomy write API.
@@ -109,8 +121,9 @@ Found in a survey of the code at 3a68a63e:
   them: at the cutoff, passes not yet started stop being waited for, and passes already under way finish within the
   existing drain; a night that does not batch keeps `[digests] wait_minutes` as its bound.
 - **Write again, `litwatch digests write` and the night's digests step share one admission** (`digests`), so they
-  never run at once. A Write again during the digests step waits minutes. The intake commands get the nightly lane's
-  admission.
+  never run at once. A Write again during the digests step waits minutes. Each also needs the night graded
+  (amended, below), so a Write again or `digests write` sent while a started night is still grading or waiting on
+  its passes waits until the night's digest wait is released. The intake commands get the nightly lane's admission.
 - **Record once, as a P3 requirement.** Each step's write rechecks, under the paper's lock, that the paper is still
   due for that step (a re-run's version eligibility kept) before recording a result; otherwise the result is dropped.
   A failure leaves the paper due, as today.
@@ -120,15 +133,46 @@ Found in a survey of the code at 3a68a63e:
 - **One nightly at a time, across its turns.** A scheduled or CLI nightly, once started, holds nightly admission
   until its parent ends: pending turns and restart recovery included, not only while a turn or step runs. A second
   nightly waits for it.
-- **The background rule is one SQL predicate,** read in `take`: a nightly is due, or one has not yet reached its
-  digests step (its digest wait released, or an earlier step failed) or ended. The scheduler submits each enabled
-  fire ahead of time, with `not_before` its fire time, so a due fire is always a row and the predicate has no
-  unpublished gap. It replaces `nightly_waits`, `scheduler.unpublished`, the `fire` lock's role for chunks, and
-  `jobs.wake`.
+- **Fires are submitted ahead of time.** The scheduler submits each enabled fire ahead of time, with `not_before`
+  its fire time, so a due fire is always a row, which the night's rules read with no unpublished gap. With
+  background work no longer held back (amended, below), this replaces `nightly_waits`, `scheduler.unpublished`, the
+  `fire` lock's role for chunks, and `jobs.wake`.
 - **Lanes route by what work is for, not only its kind.** Job chunks by subtype: Process and Write again in the
   owner lane, re-runs and replays in background, each with its own admission so one never holds the other's share.
   Deep passes by purpose: the owner's requests in the owner lane, automatic ones in passes, a re-run's in
   background.
+- **Declared work** (amended 2026-12-05):
+  - **One map in `core.work`,** keyed by work class: a kind, or a kind with its job subtype or Deep purpose. Each
+    class declares its lane, its priority level, its holds (each resource it holds while it runs, shared or
+    exclusive) and its needs. Submitters read them from it, not from the eight places that choose admissions today
+    (the CLI, `commands.ADMISSIONS`, the Orchestrator, the nightly, the scheduler, full-text, jobs, the outbox), and a
+    test fails on a class submitted without a declaration.
+  - **Three levels on what exists.** Each lane keeps its capacity, which is its class's floor; the `priority` column
+    orders a lane's items, set from the declaration: owner 0, nightly 1, background 2. Only the passes lane mixes
+    levels (the owner's Briefs, the night's passes, a re-run's).
+  - **Background work is not held back by the night.** It runs in its lane, 2 chunks at once (a row of `lanes`), at
+    the lowest level, during the night too: the night spends hours waiting on its batches. pipeline.md section 10
+    and the spec's background row are amended to match.
+  - **Holds live in a `work_holds` table** (D6): one row per item and resource, with its mode. An exclusive hold
+    conflicts with any hold on its resource, a shared one only with an exclusive one. A running item holds its rows,
+    and so does a parent from its first turn to its end, between turns too.
+  - **Claims run one at a time.** Each claim takes one global claim lock (a row lock on a one-row table, held to its
+    commit), then checks lanes, holds and needs in a statement of its own, and claims. Nothing claims between that
+    check and the commit, so a conflicting hold is never won twice. The lock replaces P1's lane-row lock; a claim
+    takes a few milliseconds, far below what one `serve` and its 8 Workers ask for. Submitting and ending take no
+    claim lock: an end only frees holds, and a claim that missed it takes the item on its next try.
+  - **Needs are named SQL predicates** that `take` reads for the classes declaring them, so admission stays decided
+    in Postgres. An item is admitted only once its needs hold, then takes all its holds at once, and holds nothing
+    while it waits (no hold-and-wait, so holds cannot deadlock).
+  - **The first need is "night graded":** no started nightly that writes digests is still before its digest wait's
+    release. Every digest writer declares it: the night's digests step, Write again, `digests write`. A Write again
+    of an older digest waits for the night too, a wait the envelope accepts.
+  - **`admission` stays, still written, until P6:** the item's first exclusive hold, so the image before P7 runs on a
+    rollback as it does now. P6 drops it with the other columns kept for rollback.
+  - **Owner Deep requests need nothing at the Model gate:** their model calls are made by the deep service, and they
+    already run in the owner lane.
+  - **No job run is evicted while one of its chunks is active** (`OPEN_MOST`), so a failing chunk's run stays open
+    to record its failure.
 - **The pool grows from 10 to 14, with three reserves:**
   - a pool of 2 of the Work gate's own (heartbeats, takes, ends, fan-in);
   - Worker units capped at 8, the Model gate's journal within that;
@@ -162,14 +206,30 @@ A night, in turns:
 
 ```text
 fire → nightly turn ─submits→ intake ─ends→ fan-in → turn → classify → … → grade
-     → turn → text passes (reconcile, retry, adopt the night's Focus Briefs and Area re-checks as children)
+     → turn → text passes (reconcile, retry; each pass the night takes on has its record, D2)
      → wait: all children ended, or the deadline (released and recorded)
      → turn → digests → last turn: run closed, tonight jobs released
 ```
 
-The background lane is closed from the moment a nightly is due until its digest wait is released, or it ends. The
-owner lane is open throughout. Background work is also released when an earlier step failed, and the barrier reads
-the first (digest) wait's release, so the drain after a deadline release never extends it.
+The owner and background lanes are open throughout the night (amended): background work runs in its own lane,
+behind the night at the lowest level. Digest writers other than the night's own need the night graded: they wait
+for its first (digest) wait to be released, or for a step before it to fail, so the drain after a deadline release
+never extends that wait.
+
+The declared map, sketched (P7 writes the full one):
+
+| Work class | Lane | Level | Holds | Needs |
+|---|---|---|---|---|
+| nightly (a fire or the CLI's) | nightly | nightly | `nightly` exclusive, to its end | – |
+| a nightly step | nightly | nightly | its step, exclusive | – |
+| digests step · Write again · `digests write` | nightly · owner · owner | nightly · owner · owner | `digests` exclusive | night graded |
+| Process chunk | owner | owner | as today | – |
+| re-run · replay chunk | background | background | as today | – |
+| text pass | passes | by who asked | its pass, exclusive | – |
+| Deep pass | by purpose | by purpose | `deep` exclusive | – |
+| delivery | deliveries | nightly | its integration, exclusive | – |
+
+Today's holds are all exclusive, as admissions are; shared holds are there for the first class that needs one.
 
 ## Decisions
 
@@ -177,20 +237,28 @@ the first (digest) wait's release, so the drain after a deadline release never e
   locks the lane's row, counts the lane's running items and admits under it; per-kind limits inside a lane stay as
   admissions. So four passes means any four. Chosen over more
   admission slots per lane (as text passes have now), which collide and spread capacity through key arithmetic.
-- **D2. The night's text passes are adopted as children.**
-  - A pass queued during the night's steps is submitted as the nightly's child at once, from the work context,
-    carrying the night's batch deadline, so it never starts as a normal call before adoption. The text-passes step
-    reconciles and retries as today, and adopts any of the night's Focus Briefs and Area re-checks still pending
-    outside it. Adopted items keep their pass's claim and retry behaviour.
-  - While a batch deadline holds them they run in a passes sub-lane with no cap, so their calls share the night's
+  (Amended: from P7 one global claim lock replaces the lane's row lock; see "Declared work".)
+- **D2. The night's text passes are its obligations, one record each** (amended during P3's build, the owner's
+  choice after its second review round).
+  - Each text pass the night takes on has one record: a lasting child of the nightly that never runs (`night_pass`,
+    keyed `<parent>:pass:<pass id>`). It is made in the transaction that submits the pass while the night is open,
+    before its cutoff (a step's settle, the owner's label, anyone's), and by the text-passes step for the passes open
+    from before, within `--limit`. The step reconciles and retries as today.
+  - The pass's attempts are ordinary items of the passes lane, with no parent, keeping their claim and retry
+    behaviour. The record lends them the night's run and, for an automatic pass, its batch deadline while it is
+    open: while that deadline holds they run in a passes sub-lane with no cap, so their calls share the night's
     batches.
-  - The digest wait is the ordinary fan-in, released at the digest cutoff (above). The wait follows the pass, not its
-    item: an item resubmitted for an adopted pass (a Brief turned Area re-check, released to await its text) is
-    adopted too, and the wait releases only when the pass finishes, fails or goes terminal, however its last item
-    ends, through its Worker or `done_elsewhere`. The inline wave and the 30-second loop go, as the spec
-    says.
-  - Chosen over working them inside the step, which keeps the inline path and its polling against the spec. Its
-    cost is 60 to 100 items open at once for hours (R1).
+  - The record ends in the unit that settles its pass (written, failed, withdrawn, its paper dismissed), and its end
+    is the digests' fan-in, released at the digest cutoff (above). It holds what the night's other readers need:
+    whether it was charged against `--limit`, when the pass was first tried, what its tries counted. The inline
+    wave and the 30-second loop go, as the spec says.
+  - The digests' wait is derived from the records, not kept as a list (amended 2026-12-05): it holds while any open
+    record of the night stands for it, read from the record and its pass whenever one ends or changes and at the
+    cutoff, so no route that changes a pass (a relabel, a Run now) has to keep a list in step.
+  - Chosen over adopting the attempt items as children (P3's first build), which threaded each successor into the
+    wait and reconciled the night's snapshots with the items' scopes, and kept reopening the first-try, cancel and
+    count findings. Chosen over working them inside the step, which keeps the inline path and its polling against
+    the spec. Its cost is 60 to 100 records and items open at once for hours (R1).
 - **D3. Jobs run steps as the same step Services, inline.**
   - Each step is one Service with one result shape (counts and timings). The nightly runs it as a child item; a job
     chunk calls the same Service on its ids.
@@ -202,13 +270,28 @@ the first (digest) wait's release, so the drain after a deadline release never e
   mid-turn and once while a step runs (V3). The production night is only observed, with the owner-lane and taxonomy
   checks done live (V7). Chosen over restarting production's `serve` during a night, which risks the night the owner
   reads in the morning. The spec's "done when" is amended to say so.
+- **D5. The declared map gets its own stage, P7, before P3** (amendment). P7 builds the map, the three levels, holds
+  and needs as mechanisms, tested with test classes, and moves every submitter onto it while the run lock still
+  stands, so behaviour does not change, as in P2. P3 then rebases onto it and swaps its barriers for declarations.
+  Chosen over building it inside P3's rework, which keeps P3 at its size (72 files, +5.6k/−2.3k) with the map
+  reviewed tangled up with the steps. Its cost is a stage and a rebase of P3's branch over `store/work.py`.
+- **D6. Holds are a `work_holds` table now** (amendment): several holds per item, each shared or exclusive, taken all
+  at once. The owner's choice, so the Work gate is built general for what comes later. Chosen over one exclusive
+  hold per item (today's admission, from the declaration), which covered every kind the survey found but would need
+  the table the first time a class holds two resources.
+- **D7. Model calls get no priority now; V4 measures** (amendment). The Model gate allows 16 normal calls per
+  provider, first come first served; a batching night's calls go into batches, which don't count against that
+  limit, and background's normal calls are bounded by its 2 chunks. If V4 shows the night's normal calls stalling,
+  the fix is the Model gate's own (such as R4's per-lane share), designed then and kept separate from the Work gate's
+  levels. Chosen over a priority-ordered call limit now, which may be unneeded and would put priority in one
+  process's memory, which the envelope rules out.
 
 ## Risks
 
-- **R1. Wide fan-out exhausts the pool again** (V9's first night). Steps and adopted passes widen what is open at
+- **R1. Wide fan-out exhausts the pool again** (V9's first night). Steps and the night's passes widen what is open at
   once. Handled by:
   - the pool's reserves;
-  - adopted passes holding no connection while they wait on a batch;
+  - pass attempts holding no connection while they wait on a batch;
   - verification.md's hot-path evidence: a batching sandbox nightly with no `--limit` over a weekday, its logs
     searched for pool timeouts (V3).
 - **R2. A replay submits a step twice, or skips one.** Children are keyed by parent and step under the unique index
@@ -221,6 +304,7 @@ the first (digest) wait's release, so the drain after a deadline release never e
     - P3: an unfinished night's parent and steps are ended and its fire handed back to the old scheduler, whose
       lasting key would otherwise make it skip that occurrence; an unfinished CLI nightly is ended and run again on
       the old image with the same flags, its steps picking only what is still due;
+    - P7: nothing to hand over; `admission` is still written, so the previous image admits as before;
     - P4: the settle queue is drained before switching;
     - P5: pending class re-runs are kept from the old topic-only Worker.
 - **R4. Owner work beside the night slows the night.** Owner calls are normal calls that share provider limits with
@@ -229,6 +313,17 @@ the first (digest) wait's release, so the drain after a deadline release never e
   built.
 - **R5. The settle queue's results differ from today's inline settle.** V5 runs the same edit both ways on two copies
   of production and diffs every paper's standing, library place and queued passes.
+- **R6. Background work beside the night pushes it past its deadline,** through pool units, normal calls and archive
+  reads (amendment). Background is capped at its lane's 2 chunks, and a batching night's calls are batched. V4
+  compares the night's step timings with a re-run beside it against the base night's. If they slip, the fixes are
+  the Model gate's own (D7) or a smaller background capacity, a row of `lanes`.
+- **R7. Holds and needs slow `take`, which is on the hot path** (amendment). Every item has at least one hold, so the
+  conflict check runs on every claim, against held rows only, indexed by resource. Claims also queue on one lock, a
+  few milliseconds each. A need is checked only for the classes that declare it, which are few and rarely
+  submitted. V9 times a burst of claims and plans the query with sequential scans off, naming its index, as V1 does.
+- **R8. Rebasing P3 loses a fix or brings back an old finding** (amendment). The rework keeps P3's tests; the fresh
+  review cap's reviewers get P3's ledger of findings in the reveal phase, as before; V3 runs again on the reworked
+  head.
 
 ## Stages
 
@@ -236,10 +331,11 @@ the first (digest) wait's release, so the drain after a deadline release never e
 |---|---|---|
 | **P1** | **Lanes and pool reserves.** The `lanes` table and the kind→lane map (D1). `take` admits by lane, with per-kind admissions inside. Text passes go from slots to a capacity of 4. The pool goes to 14, with its reserves. The run lock stays: behaviour is unchanged except that passes no longer collide. | V1, V8; CI; merge and deploy. |
 | **P2** | **Turns.** The `parent_id` index, `OrchestratorWorker`, `step` and `Wait`, fan-in in the end unit, recorded deadline releases, a parent-owned run with liveness from the parent. Built and tested with a test Orchestrator; nothing uses it yet. | V2; CI; merge (no behaviour change). |
-| **P3** | **The nightly as steps; the run lock goes.** <ul><li>The six step Services and the nightly Orchestrator.</li><li>Passes adopted as children (D2).</li><li>The background rule in `take`, the nightly lane over fires and CLI nightlies, Write again sharing the `digests` admission.</li><li>Job chunks on the step Services, the re-run's grading merged into grade (D3).</li><li>Lanes routed by job subtype and Deep purpose; fires submitted ahead of time; record once; the CLI nightly with scheduling off; `digests write` and intake under their admissions.</li><li>Removed: the run lock, `nightly_waits`, `unpublished`, `wake`, the full-text owner-only rule; the held-across-calls list is empty.</li><li>The rollback step is written.</li></ul> | V3, V4; the rollback rehearsal; merge and deploy. |
+| **P7** | **Declared work** (amendment). <ul><li>The map in `core.work`: lane, level, holds and needs per work class; every submitter reads them from it, and a class without a declaration can't be submitted.</li><li>A `work_holds` table, shared and exclusive; holds taken all at once under one global claim lock, which replaces P1's lane-row lock; `admission` still written for the previous image.</li><li>`take` reads needs as named SQL predicates and orders a lane by the levels set from the map.</li><li>Built and tested with test classes and a test need. The run lock stays, so behaviour is unchanged.</li></ul> | V9; CI; merge (no behaviour change). |
+| **P3** | **The nightly as steps; the run lock goes.** <ul><li>The six step Services and the nightly Orchestrator.</li><li>The night's passes as records, its obligations, with the digests' wait derived from them (D2).</li><li>Background work during the night in its lane, with no barrier; every digest writer declares "night graded"; the nightly lane over fires and CLI nightlies; Write again sharing the `digests` hold.</li><li>Job chunks on the step Services, the re-run's grading merged into grade (D3); no job run evicted while a chunk is active.</li><li>Lanes routed by job subtype and Deep purpose; fires submitted ahead of time; record once; the CLI nightly with scheduling off; `digests write` and intake under their holds; every class declared.</li><li>Removed: the run lock, `nightly_waits`, `unpublished`, `wake`, the full-text owner-only rule; the held-across-calls list is empty.</li><li>The rollback step is written.</li></ul> | V3, V4; the rollback rehearsal; merge and deploy. |
 | **P4** | **Taxonomy edits commit, then settle.** The settle queue and its `settle` kind. `save_taxonomy`, reorder and the CLI import queue papers instead of settling inline. Save returns `Saved` and the count, and the API reports which classes are re-sorting; the client is regenerated and today's topic editor still works. The CLI import drains the queue itself. | V5; the rollback rehearsal; merge and deploy. |
 | **P5** | **The taxonomy write API.** <ul><li>Backend: class edit, YAML import, moving a topic, the class re-run.</li><li>Web: the class editor in place, Import YAML, the topic's Class field, the "Re-sorting N papers" line, the `.st` chip on the Taxonomy row and topic page, and the topic editor's "re-run not run ›".</li><li>The OpenAPI client regenerated.</li></ul> | V6; the rollback rehearsal; merge and deploy. |
-| **P6** | **Cleanup.** Columns and code kept for rollback dropped, with a rollback step that adds back what the previous image reads; the spec's status, the backlog, and pitfalls if any recurred. | CI; merge and deploy; then the night (V7). |
+| **P6** | **Cleanup.** Columns and code kept for rollback dropped (`admission` among them, once holds replace it), with a rollback step that adds back what the previous image reads; the spec's status, the backlog, and pitfalls if any recurred. | CI; merge and deploy; then the night (V7). |
 
 ## Verification
 
@@ -247,17 +343,20 @@ the first (digest) wait's release, so the drain after a deadline release never e
 |---|---|---|
 | **V1** | A lane admits up to its capacity and no more, per-kind limits hold inside it, four passes run whenever four are due, With the Worker units saturated, the Work gate's bookkeeping and a request still get connections. | pytest on real Postgres (`tests/test_work_gate.py`), two takers racing under a timeout; a test that saturates Worker units and acquires the reserves. The take query's `EXPLAIN (ANALYZE)` on a production copy in the PR, and a test that plans it with sequential scans off and names its index. |
 | **V2** | A turn submits each child once. Fan-in wakes the parent in the unit that ends the last child of its current wait, with two children ending at once included, and a child a released wait left open holds up no later wait. Each release is recorded and replayed. A failed child lets the parent go on. A kill at any turn boundary loses or repeats nothing. A parent's run reads alive between turns. | pytest with a test Orchestrator, one test per sentence, kills simulated between submit and end, concurrent ends on two connections. |
-| **V3** | The nightly produces what it did before, as six steps, within the pool. A restart mid-night resumes without redoing ended steps (D4). A second nightly queued while the first waits between turns does not start. A pass queued during grading is adopted before it runs, and one ended outside its Worker satisfies the wait. Process and the nightly on the same due paper record one result and one event. | pytest for the second nightly, adoption, `done_elsewhere` and record once. On two sandboxes from one snapshot of a weekday built from the archive, under a strict `serve` with a batch deadline and no `--limit`: <ul><li>the base's run and P3's run compared, the base's aggregate counts and outputs against P3's outputs and six step records;</li><li>the logs searched for pool timeouts and gate errors;</li><li>`serve` killed once mid-turn and once mid-step, and the resumed night's work records read back.</li></ul> About $3 to $8 a night, twice. |
-| **V4** | The owner's work runs beside a nightly, and background work waits for it; a job subtype or Deep purpose never takes another lane's share. | pytest at P3 for the routing by subtype and purpose. During V3's P3 night, with the job Workers on: a few one-paper Process jobs submitted through the API, and a Write again of a digest made to fail beforehand, finish while the nightly runs; a re-run queued at its start begins only after the barrier releases; their timings read back. Under $1 beyond V3. |
+| **V3** | The nightly produces what it did before, as six steps, within the pool. A restart mid-night resumes without redoing ended steps (D4). A second nightly queued while the first waits between turns does not start. A pass queued during grading gets its record before it runs, and one ended outside its Worker ends its record. Process and the nightly on the same due paper record one result and one event. | pytest for the second nightly, adoption, `done_elsewhere` and record once. On two sandboxes from one snapshot of a weekday built from the archive, under a strict `serve` with a batch deadline and no `--limit`: <ul><li>the base's run and P3's run compared, the base's aggregate counts and outputs against P3's outputs and six step records;</li><li>the logs searched for pool timeouts and gate errors;</li><li>`serve` killed once mid-turn and once mid-step, and the resumed night's work records read back.</li></ul> About $3 to $8 a night, twice. |
+| **V4** | The owner's work runs beside a nightly. Background work makes progress during it without pushing it past its deadline, and every digest writer waits until the night is graded (amended). A job subtype or Deep purpose never takes another lane's share. | pytest at P3 for the routing by subtype and purpose, and for "night graded" on each digest writer. During V3's P3 night, with the job Workers on: <ul><li>a few one-paper Process jobs submitted through the API finish while the nightly runs;</li><li>a Write again of a digest made to fail beforehand, sent during grading, waits for the release, then writes the whole digest;</li><li>a re-run of about 200 papers under a $0.50 ceiling, queued at the night's start, runs during the night: its chunks' timings overlap the night's steps, and the night's step timings match the base night's within variance.</li></ul> Their timings read back. Under $1.50 beyond V3. |
 | **V5** | A Field-sized edit returns in under a second, and its papers then settle exactly as the inline settle did; a second edit and a failing chunk behave as the spec says. | Two copies of production given the same edit to the largest Field, one through the base image's inline path and one through P4: <ul><li>Save's time recorded;</li><li>the queue drained;</li><li>every paper's standing, library place and queued passes diffed, with zero differences.</li></ul> pytest for merged classes, retries, the failure after 5, and the chip state. |
 | **V6** | The taxonomy write API works as DESIGN.md says. | API tests; the regenerated client, `pnpm typecheck` and `pnpm test`. On a production copy, walked in the preview at 390 and 1440 px, dark and light: <ul><li>a class edit with Save and the class re-run offer, run under a $0.50 ceiling;</li><li>an import;</li><li>a topic moved;</li><li>the chip appearing and clearing;</li><li>"re-run not run ›" linking to the offer.</li></ul> |
 | **V7** | Production holds. | The first weekday night after P6: <ul><li>its run and per-step records against the week's;</li><li>logs clean of pool, fence, lease and attribution errors;</li><li>no stuck items.</li></ul> During it, live: a Process job and a Write again finish, and the edit V5 used, to the largest Field, returns in under a second with its chip clearing. |
 | **V8** | P1's pool and lanes hold a night's widest fan-out. | Before P1 deploys: one batching nightly on an archive-built sandbox of a weekday, no `--limit`, under a strict `serve`; its run record read back and the logs searched for pool timeouts. About $3 to $8. |
+| **V9** | Every work class's lane, level, holds and needs come from one declared map, and a class without a declaration can't be submitted. `take` admits by level within a lane; it keeps back an item whose needs don't hold or whose holds conflict, which holds nothing while it waits, and once admitted it has all its holds (amendment, P7). | pytest on real Postgres with test classes: level order in a shared lane; exclusive against shared and exclusive, shared beside shared; two takers in different lanes racing for one resource under a timeout, one winning; a burst of 100 claims by 8 takers, its time recorded; a need that holds back and then releases; its holds left free for others while an item waits on a need. A test that every submit path names a declared class. `take`'s plan with a need, sequential scans off, naming its index. |
 
 ## Scope
 
 **In:** the spec, and everything under A3 in the backlog: lanes in the pool, background Deep work beside a due
-nightly, the taxonomy write API, the topic editor's note.
+nightly, the taxonomy write API, the topic editor's note. From the amendment: the declared map, the `work_holds`
+table and the three levels (P7), background work during the night, the "night graded" need, and P3 reworked onto
+them.
 
 **Out,** each to where it belongs:
 - a per-lane share of provider concurrency: R4, recorded in the backlog if V4 shows the need;
@@ -265,6 +364,8 @@ nightly, the taxonomy write API, the topic editor's note.
 - a second `serve`: the envelope, and the backlog's "Work with more than one writer";
 - correcting a classified paper, and ratings on the generated text: outside the rework;
 - the Model gate's hardening items: their own backlog section.
+- priority among model calls: D7, kept apart from the Work gate's levels; measured in V4, and R4's fix recorded in the
+  backlog if it shows the need.
 
 ## Notes for later stages
 
@@ -324,8 +425,8 @@ nightly, the taxonomy write API, the topic editor's note.
 - A resubmission is a continuation only while the pass is still the night's obligation (a pass relabelled to await its
   text); once the pass has finished, failed for the night or gone terminal, later work on it (an owner's Run now)
   takes no place in the digest wait.
-- The background barrier counts started nightly parents and due enabled fires, not an unstarted fire left due after
-  scheduling was turned off. A nightly with no archive (no text Worker) records its digest wait released with no
+- (Superseded by the amendment: there is no background barrier. "Night graded" counts started nightly parents
+  only.) A nightly with no archive (no text Worker) records its digest wait released with no
   members before it submits digests, as today's nightly skips the text wait.
 
 **P3**, from P2's PR review (#205):
