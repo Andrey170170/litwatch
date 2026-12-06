@@ -132,7 +132,7 @@ gains nothing), or is terminal (three failed runs; refused by every model of `br
 comes first. Passes already running at the deadline finish first, for at most 30 minutes (their cancelled batch's requests go as normal
 calls), so digests carry them and are written by about 08:00; a pass that finishes later updates its paper, not
 the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120). A night whose judging failed (a judging
-step failed, or failed more than 10% of its papers) writes no digests; the next night's carry its papers.
+step failed, or failed more than 10% of its papers) writes no digests and records them failed, so the next night whose judging holds writes them, as any failed digest.
 
 - A Focus paper without its Brief at that point is listed anyway; the writer reads its abstract instead.
 - An Area paper whose re-check has not finished, or failed in this run, is not due yet: it becomes due when the re-check finishes, and is a

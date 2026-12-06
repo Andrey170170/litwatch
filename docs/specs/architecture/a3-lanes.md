@@ -65,7 +65,7 @@ pattern, built on the Work gate's own rows.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
   nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
   intake, classify, analyse and grade each ended done, none failing more than 10% of its papers (amended
-  2026-12-06); otherwise none is written and the papers go to the next night's digests, since a digest from
+  2026-12-06); otherwise none is written and each is recorded failed, so the next night whose judging holds writes it, since a digest from
   incomplete judging can mislead.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
@@ -82,7 +82,7 @@ today's per-kind limits hold:
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
 | **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly, but for Write again, which waits for a started nightly to end (it holds `digests`, as the nightly does); its calls are normal calls, not in the night's batches |
 | **background** | re-runs, replays | runs behind the nightly (pipeline.md, section 10): during a night too, within its own capacity and at the lowest priority, so it uses the hours the night waits on its batches |
-| **passes** | full-text and Deep passes | four text passes at once; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
+| **passes** | full-text and Deep passes | four text passes at once, but for an automatic pass taken while a batching night is open, which waits on the night's batch and takes no slot; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
 | **deliveries** | integration deliveries | one per integration |
 
 - Concurrent writes stay safe through the per-paper locks; spend is governed as today (the monthly budgets alert, a
