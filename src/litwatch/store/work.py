@@ -39,7 +39,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from litwatch.core import work as classes
-from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_PRIORITY, TEXT_WAVE
+from litwatch.core.fulltext import TEXT_PRIORITY, TEXT_WAVE
 from litwatch.core.work import (
     NIGHTLIES,
     Child,
@@ -120,10 +120,11 @@ _KEPT: LiteralString = "resubmitted = turns AND resubmitted"
 
 # The conditions an item may need before it is admitted (docs/plans/a3-lanes.md, "Declared
 # work"), by the names classes declare them under (`core.work.Declaration.needs`): each a SQL
-# predicate over the pending item `w` (with no parameters), read by `take` only for items that
-# declare it; a name is a plain word, quoted into the query. A need changes without a
-# notification of its own, so whatever makes one hold should end or submit an item, which
-# notifies the Work gates (an item's end does); the fallback poll covers the rest.
+# predicate over the pending item `w` (with no parameters; it may read the CTEs of `_WITH`), read
+# by `take` only for items that declare it; a name is a plain word, quoted into the query. A
+# need changes without a notification of its own, so whatever makes one hold should end or
+# submit an item, which notifies the Work gates (an item's end does); the fallback poll covers
+# the rest.
 # The started nightly `{n}` (an alias of `work_items`): a parent run in turns, claimed once and not
 # ended; at most one, as each holds `nightly` from its first claim to its end. Found by the
 # started parents' index (`work_items_turns`).
@@ -138,59 +139,57 @@ def started(n: LiteralString) -> LiteralString:
     )
 
 
-def dispatching(n: LiteralString, f: LiteralString) -> LiteralString:
-    """Whether the started nightly `n`'s dispatch claims the text pass `f` (aliases) now, on
-    the night's account (docs/plans/a3-lanes.md, D2): open (`store.fulltext.open_dispatch`, until
-    its digests' wait is released, or with no digests its first sweep's), its owner's cancel not
-    asked and its cutoff ahead; `f` of the regular queue, to try afresh; and within the night's
-    `--limit` as the base nightly spent it: in the first sweep, distinct passes claimed
-    (`claimed`), none twice, and those first in the base's order (`_ahead`); after it, the
-    night's tries in flight and those written or failed (`worked`). Whether `f` is automatic is
-    the caller's (its item's `routed` need). What `take` (`NEEDS`, `_admitted`), the claim
-    (`store.fulltext.decide`) and the night's waits (`store.fulltext.night_idle`) read alike."""
-    d: LiteralString = f"{n}.scope -> 'dispatch'"
-    most: LiteralString = f"({n}.scope -> 'inputs' ->> 'limit')::int"
+def dispatch_ctes(night: LiteralString) -> LiteralString:
+    """The night's dispatch decision (docs/plans/a3-lanes.md, D2), as two CTEs for a query that
+    admits (`_WITH`) or waits (`store.fulltext.night_idle`), each read once per statement:
+    `night`, the nightly `n` that `night` (a predicate) picks, at most one, with whether its
+    dispatch claims now (`open`: opened by `store.fulltext.open_dispatch`, until its digests'
+    wait is released, or with no digests its first sweep's; its owner's cancel not asked; its
+    cutoff ahead), whether it is in its first sweep (`first`) and the room its `--limit` leaves
+    (`room`, NULL with none); and `dispatch`, the passes it claims now (`key`, its item's, and
+    `night_id`): the regular queue's text passes not the owner's, to try afresh, their items
+    pending and due (in the first sweep, one awaiting its text at once, as the base's sweep
+    tried it whatever its retry timer), the first `room` of them in the base nightly's claim
+    order (priority, least recently tried first, id). In the first sweep a pass once, its room
+    what the sweep has not reserved (`claimed`); after it, what the night's tries written or
+    failed (`worked`) and those reserved or running leave. A pass reserved for the night (by
+    `take`) is no longer in it; its slot is spent until its try ends."""
+    d: LiteralString = "n.scope -> 'dispatch'"
+    most: LiteralString = "(n.scope -> 'inputs' ->> 'limit')::int"
     return (
-        f"coalesce(({d} ->> 'open')::boolean, false) AND {n}.cancel_asked IS NULL "
-        f"AND ({n}.scope ->> 'cutoff')::timestamptz > statement_timestamp() "
-        f"AND {f}.job_id IS NULL AND {f}.state IN ('ready', 'awaiting_text') "
-        f"AND CASE WHEN ({d} ->> 'first')::boolean "
-        f"THEN {f}.night_id IS DISTINCT FROM {n}.id "
-        f"AND CASE WHEN {most} IS NULL THEN true "
-        f"ELSE ({d} ->> 'claimed')::int + {_ahead(n, f)} < {most} END "
-        f"ELSE CASE WHEN {most} IS NULL THEN true "
-        f"ELSE ({d} ->> 'worked')::int + (SELECT count(*) FROM fulltext_passes r "
-        f"WHERE r.state = 'running' AND r.night_id = {n}.id) < {most} END END"
-    )
-
-
-def _ahead(n: LiteralString, f: LiteralString) -> LiteralString:
-    """How many automatic passes of the regular queue the night `n`'s first sweep has still to
-    claim before the pass `f` (aliases): due, not yet claimed by it, ahead of `f` in the base
-    nightly's claim order (priority, least recently tried first, id), so a `--limit` takes the
-    passes the base's first wave took."""
-    return (
-        "(SELECT count(*) FROM fulltext_passes g JOIN papers gp ON gp.id = g.paper_id "
-        "JOIN work_items gw ON gw.kind = 'fulltext' AND gw.key = g.id::text "
-        "AND gw.state = 'pending' AND gw.not_before <= now() "
-        f"WHERE g.kind <> 'deep' AND g.priority >= {TEXT_PRIORITY} "
-        f"AND g.priority < {BACKGROUND_PRIORITY} AND g.job_id IS NULL "
-        f"AND g.state IN ('ready', 'awaiting_text') AND g.night_id IS DISTINCT FROM {n}.id "
-        "AND g.paper_revision = gp.revision AND NOT gp.dropped "
-        "AND (g.priority, coalesce(g.tried_at, '-infinity'), g.id) "
-        f"< ({f}.priority, coalesce({f}.tried_at, '-infinity'), {f}.id))"
+        "night AS MATERIALIZED (SELECT n.id, "
+        f"coalesce(({d} ->> 'open')::boolean AND n.cancel_asked IS NULL "
+        "AND (n.scope ->> 'cutoff')::timestamptz > statement_timestamp(), false) AS open, "
+        f"coalesce(({d} ->> 'first')::boolean, false) AS first, "
+        f"CASE WHEN {most} IS NULL THEN NULL WHEN ({d} ->> 'first')::boolean "
+        f"THEN greatest(0, {most} - ({d} ->> 'claimed')::int) "
+        f"ELSE greatest(0, {most} - ({d} ->> 'worked')::int - (SELECT count(*) "
+        "FROM fulltext_passes r WHERE r.night_id = n.id "
+        "AND (r.state = 'running' OR r.reserved))) END AS room "
+        f"FROM work_items n WHERE {night}), "
+        "dispatch AS MATERIALIZED (SELECT f.id::text AS key, night.id AS night_id "
+        "FROM night, LATERAL (SELECT f.id FROM fulltext_passes f "
+        "JOIN papers p ON p.id = f.paper_id "
+        "JOIN work_items g ON g.kind = 'fulltext' AND g.key = f.id::text AND g.state = 'pending' "
+        f"WHERE f.kind <> 'deep' AND f.priority >= {TEXT_PRIORITY} AND f.job_id IS NULL "
+        "AND f.state IN ('ready', 'awaiting_text') AND NOT (f.reserved AND f.night_id = night.id) "
+        "AND f.paper_revision = p.revision AND NOT p.dropped "
+        "AND (g.not_before <= now() OR night.first AND f.state = 'awaiting_text') "
+        "AND (NOT night.first OR f.night_id IS DISTINCT FROM night.id) "
+        "ORDER BY f.priority, f.tried_at NULLS FIRST, f.id LIMIT night.room) f "
+        "WHERE night.open)"
     )
 
 
 NEEDS: dict[LiteralString, LiteralString] = {
-    # An automatic text pass's attempt (`classes.ROUTED`): taken with no nightly started, or by
-    # the started night's open dispatch; one whose pass is running (a claim lost, to take over)
-    # keeps the admission its claim was given.
+    # A text pass's attempt not the owner's (`classes.ROUTED`): taken with no nightly started,
+    # or by the started night's dispatch (`dispatch`); one whose pass is running (a claim lost,
+    # to take over) or reserved for the started night (a Worker gone before it claimed) keeps
+    # the decision its take made.
     "routed": (
-        f"NOT EXISTS (SELECT 1 FROM work_items n WHERE {started('n')}) "
+        "NOT EXISTS (SELECT 1 FROM night) OR w.key IN (SELECT key FROM dispatch) "
         "OR EXISTS (SELECT 1 FROM fulltext_passes f WHERE f.id = w.key::bigint "
-        "AND (f.state = 'running' OR EXISTS (SELECT 1 FROM work_items n "
-        f"WHERE {started('n')} AND {dispatching('n', 'f')})))"
+        "AND (f.state = 'running' OR f.reserved AND f.night_id IN (SELECT id FROM night)))"
     ),
 }
 
@@ -216,6 +215,18 @@ _ACTIVE: LiteralString = (
     f"LATERAL ({_holds_of('r.id')}) o "
     "WHERE r.state = 'running' OR (r.turns AND r.state <> 'ended' AND r.attempts > 0))"
 )
+# What a query that admits reads (`WITH {_WITH} ...`): the holds in force, and the started
+# nightly's dispatch (`dispatch_ctes`), which `NEEDS`, `_night_of` and `_due` read.
+_WITH: LiteralString = f"{_ACTIVE}, {dispatch_ctes(started('n'))}"
+
+
+def _due(alias: LiteralString) -> LiteralString:
+    """Whether the pending item `alias` is due: at its `not_before`, or, a text pass's, as the
+    night's dispatch claims it now (`dispatch_ctes`: in its first sweep, at once)."""
+    return (
+        f"({alias}.not_before <= now() OR {alias}.kind = 'fulltext' "
+        f"AND {alias}.key IN (SELECT key FROM dispatch))"
+    )
 
 
 def _needs() -> LiteralString:
@@ -230,14 +241,15 @@ def _needs() -> LiteralString:
 
 
 def _night_of(alias: LiteralString) -> LiteralString:
-    """The nightly whose try item `alias` runs, or would as it is claimed, or NULL (D2): of a
-    text pass running, the night its claim was stamped with (`fulltext_passes.night_id`, which
-    a claim taking it over keeps); of an automatic one to try afresh, the night whose dispatch
-    claims it now (`dispatching`)."""
+    """The nightly whose try item `alias` runs, or would as it is taken, or NULL (D2): of a text
+    pass running, the night its claim was stamped with (`fulltext_passes.night_id`, which a
+    claim taking it over keeps); of one reserved for the started night (`take`), that night; of
+    one to try afresh, the night whose dispatch claims it now (`dispatch`)."""
     return (
         f"CASE WHEN {alias}.kind = 'fulltext' THEN (SELECT CASE WHEN f.state = 'running' "
-        f"THEN f.night_id WHEN '{classes.ROUTED}' = ANY({alias}.needs) THEN (SELECT n.id "
-        f"FROM work_items n WHERE {started('n')} AND {dispatching('n', 'f')}) END "
+        "THEN f.night_id WHEN f.reserved AND f.night_id IN (SELECT id FROM night) "
+        f"THEN f.night_id WHEN {alias}.key IN (SELECT key FROM dispatch) "
+        "THEN (SELECT id FROM night) END "
         f"FROM fulltext_passes f WHERE f.id = {alias}.key::bigint) END"
     )
 
@@ -842,8 +854,8 @@ async def take(
     keys: Mapping[str, Collection[str]] | None = None,
 ) -> WorkItem | None:
     """Claim the pending item of `kinds` (and of a kind in `keys`, only those keys) that is due
-    and may be admitted (`_admitted`: no conflicting hold, room in its lane, its needs holding),
-    of the lowest level, then priority, then the one that has waited longest past its
+    (`_due`) and may be admitted (`_admitted`: no conflicting hold, room in its lane, its needs
+    holding), of the lowest level, then priority, then the one that has waited longest past its
     `not_before`. None when there is none. Once claimed it holds all it holds.
 
     Claims run one at a time: each first takes the claim lock (`work_claims`' one row, to this
@@ -853,15 +865,24 @@ async def take(
     row, and what it holds, as they stood when it began; a resubmission that committed before
     the row was locked may have redeclared it since, so once locked it is decided again, in a
     statement of its own, and passed over when it may no longer be admitted. The lease it is
-    given is stamped by `stamp`, in the same unit: this claim may have waited for the lock."""
+    given is stamped by `stamp`, in the same unit: this claim may have waited for the lock.
+
+    A text pass's try is decided here, once (D2, `_decided`): a process serving text passes
+    takes the started nightly's row after the claim lock (which orders the take against the
+    nightly's first claim; the row, against its dispatch's close, its cancel and its turns),
+    and the candidate's pass row, skipping it while another unit holds it; the decision made
+    again under those locks reserves the pass for the night, or leaves it unreserved for no
+    night's, and commits with the item's lease."""
     params = {**_serving(kinds, keys), "lease": lease}
     await unit.execute("SELECT 1 FROM work_claims FOR UPDATE")
+    if _TEXT in kinds:
+        await unit.execute(f"SELECT 1 FROM work_items n WHERE {started('n')} FOR NO KEY UPDATE")
     passed: list[int] = []
     while True:
         found = await (
             await unit.execute(
-                f"WITH {_ACTIVE} SELECT id FROM work_items w WHERE {_served('w')} "
-                "AND state = 'pending' AND not_before <= now() AND id <> ALL(%(passed)s) "
+                f"WITH {_WITH} SELECT id, kind, key FROM work_items w WHERE {_served('w')} "
+                f"AND state = 'pending' AND {_due('w')} AND id <> ALL(%(passed)s) "
                 f"AND {_admitted()} "
                 "ORDER BY level, priority, not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED",
                 params | {"passed": passed},
@@ -869,14 +890,10 @@ async def take(
         ).fetchone()
         if found is None:
             return None
-        still = await (
-            await unit.execute(
-                f"WITH {_ACTIVE} SELECT 1 FROM work_items w "
-                f"WHERE id = %(id)s AND state = 'pending' AND {_admitted()}",
-                {"id": found["id"]},
-            )
-        ).fetchone()
-        if still is not None:
+        text = found["kind"] == _TEXT
+        if (not text or await _pass_free(unit, int(found["key"]))) and await _decided(
+            unit, found["id"], int(found["key"]) if text else None
+        ):
             break
         passed.append(found["id"])
     row = await (
@@ -889,6 +906,62 @@ async def take(
     ).fetchone()
     assert row is not None  # locked above
     return _item(row)
+
+
+# The kind of a text pass's try, keyed by its pass's id, whose take decides it (`_decided`).
+_TEXT = classes.TEXT_AUTOMATIC.kind
+
+
+async def _pass_free(unit: WriteUnit, pass_id: int) -> bool:
+    """Lock the text pass's row for the take unless another unit holds it (a settle, its
+    Worker writing a try), which the take never waits for: a unit holding a pass may wait for
+    the nightly's row the take holds. True when locked, or when the pass is gone (its item finds
+    nothing to do)."""
+    row = await (
+        await unit.execute(
+            "SELECT EXISTS (SELECT 1 FROM fulltext_passes WHERE id = %(id)s) AS present, "
+            "(SELECT id FROM fulltext_passes WHERE id = %(id)s FOR UPDATE SKIP LOCKED) AS locked",
+            {"id": pass_id},
+        )
+    ).fetchone()
+    assert row is not None  # a SELECT of values has its row
+    return row["locked"] is not None or not row["present"]
+
+
+async def _decided(unit: WriteUnit, item_id: int, pass_id: int | None) -> bool:
+    """Whether the locked candidate may still be admitted, decided again in one statement; for
+    a text pass's try (`pass_id`), with its decision (D2): a pass to try afresh is reserved
+    (`fulltext_passes.reserved`, `night_id`) for the night whose dispatch claims it now, or, for
+    no night's, left unreserved (a reservation of a night that has ended let go, its stamp
+    kept); a night's reservation in its first sweep counts as the sweep's claim (`claimed`). A
+    pass running (a lost claim, to take over) keeps its stamp, and one reserved for the started
+    night (a Worker gone before it claimed) keeps its reservation, spending no second slot. Its
+    Worker claims the pass as reserved, or on no night's account (`store.fulltext.decide`), and
+    never decides again."""
+    row = await (
+        await unit.execute(
+            f"WITH {_WITH}, admitted AS MATERIALIZED (SELECT {_night_of('w')} AS night_id "
+            f"FROM work_items w WHERE w.id = %(id)s AND w.state = 'pending' AND {_admitted()}), "
+            "reserved AS (UPDATE fulltext_passes f SET reserved = a.night_id IS NOT NULL, "
+            "night_id = coalesce(a.night_id, f.night_id) "
+            "FROM admitted a WHERE f.id = %(pass)s AND f.kind <> 'deep' "
+            "AND f.state IN ('ready', 'awaiting_text') AND (a.night_id IS NOT NULL OR f.reserved) "
+            "AND NOT (f.reserved AND f.night_id IN (SELECT id FROM night)) "
+            "RETURNING CASE WHEN f.reserved THEN f.night_id END AS night_id) "
+            "SELECT (SELECT night_id FROM reserved) AS fresh, "
+            "(SELECT first FROM night) AS first FROM admitted",
+            {"id": item_id, "pass": pass_id},
+        )
+    ).fetchone()
+    if row is None:
+        return False
+    if row["fresh"] is not None and row["first"]:
+        await unit.execute(
+            "UPDATE work_items SET scope = jsonb_set(scope, '{dispatch,claimed}', "
+            "to_jsonb((scope -> 'dispatch' ->> 'claimed')::int + 1)) WHERE id = %s",
+            (row["fresh"],),
+        )
+    return True
 
 
 async def stamp(unit: WriteUnit, item: WorkItem, lease: timedelta) -> WorkItem:
@@ -1076,13 +1149,16 @@ async def wait_seconds(
 ) -> float | None:
     """Seconds until something of `kinds` (and of a kind in `keys`, only those keys) changes
     without a notification: a pending item that could be admitted as things stand (`_admitted`)
-    comes to its `not_before`, or a running one's lease expires. None when nothing waits; 0 or
-    less when it is due already."""
+    comes to its `not_before`, or a text pass's item does, which may bring it into the night's
+    dispatch (`dispatch_ctes` takes only items due), or a running one's lease expires. None when
+    nothing waits; 0 or less when it is due already."""
     row = await (
         await unit.execute(
-            f"WITH {_ACTIVE} SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
-            "SELECT w.not_before AS at FROM work_items w "
-            f"WHERE {_served('w')} AND w.state = 'pending' AND {_admitted()} "
+            f"WITH {_WITH} SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
+            f"SELECT CASE WHEN {_due('w')} THEN now() ELSE w.not_before END AS at "
+            "FROM work_items w "
+            f"WHERE {_served('w')} AND w.state = 'pending' AND ({_admitted()} "
+            "OR w.kind = 'fulltext' AND w.not_before > now()) "
             "UNION ALL SELECT l.lease_until FROM work_items l "
             f"WHERE {_served('l')} AND l.state = 'running') due",
             _serving(kinds, keys),
@@ -1154,7 +1230,7 @@ async def cancel(unit: WriteUnit, item_id: int) -> WorkItem | None:
     (the CLI's nightly) has the cancel asked either way, and a pending one is wanted at once:
     its next turn closes what it opened and ends it (`jobs.orchestrator`); its steps still open
     have it asked too, so a running one stops and a pending one ends as it is taken
-    (`gates.work`); its dispatch claims nothing more (`dispatching`). Returns the item as it
+    (`gates.work`); its dispatch claims nothing more (`dispatch_ctes`). Returns the item as it
     stands after.
 
     Rows are taken in the order every other unit takes them: a parent's open steps first, in id

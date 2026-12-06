@@ -335,15 +335,20 @@ async def _let_go(db: DatabaseGate, claimed: list[Claimed]) -> None:
 
 
 # Each archive client's reads in flight, `CONCURRENCY` at a time across every wave on it: the
-# passes' items each work a wave of one, many at once in the uncapped sub-lane.
-_READS: weakref.WeakKeyDictionary[ArchiveClient, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+# passes' items each work a wave of one, many at once. A night's tries (`Claimed.night`), apart
+# from its passes lane's capacity, read under an allowance of their own, as the base nightly's
+# wave read on a client of its own: the owner's try never queues behind the night's reads.
+_READS: weakref.WeakKeyDictionary[ArchiveClient, dict[bool, asyncio.Semaphore]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _reads(archive: ArchiveClient) -> asyncio.Semaphore:
-    found = _READS.get(archive)
-    if found is None:
-        found = _READS[archive] = asyncio.Semaphore(CONCURRENCY)
-    return found
+def _reads(archive: ArchiveClient, *, night: bool) -> asyncio.Semaphore:
+    """The allowance of `archive`'s reads for a night's tries (`night`) or for the others."""
+    found = _READS.setdefault(archive, {})
+    if night not in found:
+        found[night] = asyncio.Semaphore(CONCURRENCY)
+    return found[night]
 
 
 async def wave(
@@ -356,15 +361,14 @@ async def wave(
     models: ModelGate | None = None,
 ) -> Counter[str]:
     """Try the claimed passes once: settle each paper (`still_wanted`), read the texts, and
-    write from them, `CONCURRENCY` at a time, the reads on `archive` across waves too
-    (`_reads`). The calls go on `run`, or on a run of kind `fulltext` opened through `models`
+    write from them, `CONCURRENCY` at a time, the reads on `archive` across waves too, a night's
+    apart (`_reads`). The calls go on `run`, or on a run of kind `fulltext` opened through `models`
     only when some text arrived. Returns how the tries ended."""
     counts: Counter[str] = Counter()
     rules = word.rules(config)
-    reads = _reads(archive)
 
     async def read_one(c: Claimed) -> Attempt:
-        async with reads:
+        async with _reads(archive, night=c.night is not None):
             return await read(archive, c)
 
     wanted = []

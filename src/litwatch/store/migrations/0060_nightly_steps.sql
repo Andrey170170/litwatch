@@ -13,13 +13,20 @@ ALTER TABLE work_items ADD COLUMN IF NOT EXISTS wanted_at timestamptz;
 -- what can change it makes the parent due (the night wake below).
 ALTER TABLE work_waits ADD COLUMN IF NOT EXISTS live boolean NOT NULL DEFAULT false;
 
--- The nightly whose dispatch claimed a text pass's current or latest try (docs/plans/a3-lanes.md,
--- D2): stamped by the claim, kept by a claim that takes a lost one over, written afresh by every
--- fresh claim (NULL: billed as before, `store.fulltext.decide`). The night's tries in flight are
--- found by it.
+-- The nightly a text pass's current or latest try is for (docs/plans/a3-lanes.md, D2; NULL: billed
+-- as before), and whether its next try is reserved for the night `night_id` names (`reserved`):
+-- the take of its item reserves it for the night whose dispatch claims it, or leaves it unreserved
+-- for no night's, the decision made once (`store.work.take`); its item's claim stamps it so
+-- (`store.fulltext.decide`), and a claim that takes a lost one over keeps it. The night's tries reserved or in flight are found by it, and the
+-- dispatch's passes in the base nightly's order by `fulltext_passes_dispatch`.
 ALTER TABLE fulltext_passes ADD COLUMN IF NOT EXISTS night_id bigint;
-CREATE INDEX IF NOT EXISTS fulltext_passes_night_running ON fulltext_passes (night_id)
-    WHERE state = 'running' AND night_id IS NOT NULL;
+ALTER TABLE fulltext_passes ADD COLUMN IF NOT EXISTS reserved boolean NOT NULL DEFAULT false;
+DROP INDEX IF EXISTS fulltext_passes_night_running;
+CREATE INDEX IF NOT EXISTS fulltext_passes_night_flying ON fulltext_passes (night_id)
+    WHERE (state = 'running' OR reserved) AND night_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS fulltext_passes_dispatch
+    ON fulltext_passes (priority, tried_at NULLS FIRST, id)
+    WHERE state IN ('ready', 'awaiting_text') AND kind <> 'deep' AND job_id IS NULL;
 
 -- A job's chunk left running by a stop, given back first, so it takes its new holds when it is
 -- claimed again rather than keep the old ones.
@@ -48,14 +55,14 @@ UPDATE work_items w SET
 FROM fulltext_passes f
 WHERE w.kind = 'deep' AND w.state <> 'ended' AND w.key = f.id::text;
 
--- A text pass's attempt by what its pass is for, from its priority (`core.work.pass_work`): an
--- automatic one needs no started night or the night's open dispatch (`routed`), as one
--- submitted now does; the owner's and a re-run's need nothing. All hold their pass, in the
--- passes lane.
+-- A text pass's attempt by what its pass is for, from its priority (`core.work.pass_work`): one
+-- not the owner's (automatic, or a re-run's left to the regular queue) needs no started night or
+-- the night's open dispatch (`routed`), as one submitted now does; the owner's needs nothing. All
+-- hold their pass, in the passes lane.
 UPDATE work_items w SET
     work_class = 'fulltext/' || CASE WHEN f.priority < 0 THEN 'request'
         WHEN f.priority >= 2 THEN 'background' ELSE 'automatic' END,
-    needs = CASE WHEN f.priority >= 0 AND f.priority < 2 THEN ARRAY['routed'] ELSE '{}' END
+    needs = CASE WHEN f.priority >= 0 THEN ARRAY['routed'] ELSE '{}' END
 FROM fulltext_passes f
 WHERE w.kind = 'fulltext' AND w.state <> 'ended' AND w.key = f.id::text;
 
@@ -87,8 +94,10 @@ ON CONFLICT DO NOTHING;
 -- makes its parent due, in the transaction that makes it, serialized with the parent's turn on
 -- its row, which reads the wait's predicate again under that lock (`store.work.release_live`).
 -- What can: a text pass leaving `running` or its open states, relabelled, made the owner's,
--- given to a job or taken from one, moved to another revision or deleted; its paper dropped or
--- revised; a text pass's item leaving `running` (a try that raised keeps its pass running). Deferred to the commit, after the transaction's own row locks, and once per
+-- given to a job or taken from one, moved to another revision or deleted (a Deep pass's changes,
+-- which no live wait reads, do not); its paper dropped or revised; a text pass's item leaving
+-- `running` (a try that raised keeps its pass running). Deferred to the commit, after the
+-- transaction's own row locks, and once per
 -- transaction. It wakes every started parent with a dispatch, running or not (a turn under way
 -- waits for none of this and is woken after it), matched on columns of its own row, which the
 -- update reads again once a turn holding it commits.
@@ -115,14 +124,16 @@ DROP TRIGGER IF EXISTS fulltext_passes_night_wake ON fulltext_passes;
 CREATE CONSTRAINT TRIGGER fulltext_passes_night_wake
     AFTER UPDATE OF state, kind, reason, priority, job_id, paper_revision ON fulltext_passes
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-    WHEN (OLD.state IS DISTINCT FROM NEW.state AND NEW.state <> 'running'
+    WHEN ((OLD.kind <> 'deep' OR NEW.kind <> 'deep')
+        AND (OLD.state IS DISTINCT FROM NEW.state AND NEW.state <> 'running'
         OR OLD.kind IS DISTINCT FROM NEW.kind OR OLD.reason IS DISTINCT FROM NEW.reason
         OR OLD.priority IS DISTINCT FROM NEW.priority OR OLD.job_id IS DISTINCT FROM NEW.job_id
-        OR OLD.paper_revision IS DISTINCT FROM NEW.paper_revision)
+        OR OLD.paper_revision IS DISTINCT FROM NEW.paper_revision))
     EXECUTE FUNCTION litwatch_night_wake();
 DROP TRIGGER IF EXISTS fulltext_passes_night_wake_gone ON fulltext_passes;
 CREATE CONSTRAINT TRIGGER fulltext_passes_night_wake_gone
     AFTER DELETE ON fulltext_passes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (OLD.kind <> 'deep')
     EXECUTE FUNCTION litwatch_night_wake();
 DROP TRIGGER IF EXISTS papers_night_wake ON papers;
 CREATE CONSTRAINT TRIGGER papers_night_wake

@@ -192,9 +192,10 @@ def step_of(kind: str) -> str | None:
 _NIGHT = (Hold("nightly"), Hold("digests"))
 
 
-# An automatic text pass is claimed while no night has started, or by the started night's open
-# dispatch (docs/plans/a3-lanes.md, D2; `store.work.NEEDS`): so one queued during a night runs
-# in the night's batches and on its run, not as a normal call of its own.
+# A text pass not the owner's (automatic, or a re-run's left to the regular queue) is taken while
+# no night has started, or by the started night's open dispatch (docs/plans/a3-lanes.md, D2;
+# `store.work.NEEDS`), as the base nightly's queue took them: so one queued during a night runs in
+# the night's batches and on its run, not as a normal call of its own.
 ROUTED = "routed"
 
 
@@ -247,7 +248,11 @@ DECLARED: dict[WorkClass, Declaration] = {
         needs=(ROUTED,),
     ),
     TEXT_BACKGROUND: _at(
-        Lane.PASSES, Level.BACKGROUND, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY
+        Lane.PASSES,
+        Level.BACKGROUND,
+        Hold("fulltext:{key}"),
+        priority=BACKGROUND_PRIORITY,
+        needs=(ROUTED,),
     ),
     DEEP_REQUEST: _owner(Hold("deep"), priority=REQUEST_PRIORITY),
     DEEP_AUTOMATIC: _at(Lane.PASSES, Level.NIGHTLY, Hold("deep"), priority=AUTOMATIC_PRIORITY),

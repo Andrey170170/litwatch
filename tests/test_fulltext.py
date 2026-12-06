@@ -531,6 +531,8 @@ async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db
 async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):
     """Each pass's item works a wave of one, a night's many at once while it batches: their
     reads on one archive share its bound (`CONCURRENCY`), not one bound each."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
     reading, most = 0, 0
 
     async def read(archive, c):
@@ -551,7 +553,7 @@ async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeyp
     monkeypatch.setattr(fulltext, "still_wanted", wanted)
     monkeypatch.setattr(fulltext, "record_in_change", unrecorded)
     shared = archive(FakeArchive())
-    claimed = cast(Any, list(range(fulltext.CONCURRENCY)))
+    claimed = cast(Any, [SimpleNamespace(night=None)] * fulltext.CONCURRENCY)  # no night's
     waves = [fulltext.wave(cast(Any, None), CONFIG, shared, claimed) for _ in range(3)]
     await asyncio.gather(*waves)
     assert most == fulltext.CONCURRENCY
@@ -1014,10 +1016,9 @@ async def test_an_item_waits_for_a_unit_that_holds_its_pass_then_works_it(db: Se
     fake, writer = ready(FakeArchive()), Writer()
     other = await sessions.sibling(db)
 
-    async def blocked() -> bool:  # the item's decision waits for the row
+    async def untaken() -> bool:  # the take passes over a pass a unit holds, never waits on it
         found = await db.execute(
-            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-            "AND query LIKE 'SELECT 1 FROM fulltext_passes WHERE id = % FOR UPDATE'"
+            "SELECT count(*) AS n FROM work_items WHERE kind = 'fulltext' AND state = 'pending'"
         )
         return (await found.fetchone())["n"] == 1
 
@@ -1028,8 +1029,8 @@ async def test_an_item_waits_for_a_unit_that_holds_its_pass_then_works_it(db: Se
             await other.execute(
                 "SELECT 1 FROM fulltext_passes WHERE id = %s FOR UPDATE", (row["id"],)
             )
-            async with serving(WorkGate(gate), workers(gate, fake, writer)):
-                await until(blocked, "the item waits for the row")
+            async with serving(WorkGate(gate), workers(gate, fake, writer)):  # it looked: asleep
+                assert await untaken() and writer.asked == []
                 await held.aclose()  # the settle commits, leaving the pass runnable
                 await until(lambda: item_ended(db, row["id"]), "the item ends")
     finally:

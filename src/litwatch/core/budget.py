@@ -78,6 +78,12 @@ class Found:
 # How the rows of a batch whose creation's outcome was unknown, and that was not found, are
 # settled (`llm.batches`): such a batch is never followed again (`store.calls.CallJournal`).
 MAY_HAVE_BEEN_MADE = "provider: the batch may have been made"
+# How the rows of a batch staged and then not made are settled (`llm.batches`), before anything
+# was sent: its deadline passed, or no call waited on it. Such a row counts as no call
+# (`store.calls`); its call asks again on a row of its own.
+NOT_MADE_EXPIRED = "provider: the batch was not made: its deadline passed"
+NOT_MADE_UNWANTED = "provider: the batch was not made: no call waits on it"
+NOT_MADE = (NOT_MADE_EXPIRED, NOT_MADE_UNWANTED)
 
 
 # A projection from the first hours of a month says little; spend is spread over at least a day.

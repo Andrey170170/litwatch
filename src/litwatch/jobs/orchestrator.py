@@ -147,10 +147,11 @@ class Turn:
         name: str,
         over: Callable[[], Awaitable[bool]],
         *,
-        deadline: datetime,
+        deadline: datetime | None,
         released: Callable[[Waited], Awaitable[None]] | None = None,
     ) -> Waited:
-        """The parent's live wait `name` (`store.work.record_wait`), until `deadline`: over when
+        """The parent's live wait `name` (`store.work.record_wait`), until `deadline` (None: no
+        deadline): over when
         `over`, read in this turn under the parent's row lock, says so; released then by
         `children`, or by `deadline` once that has passed first (`store.work.release_live`), and
         `released` writes what goes with the release, in this turn's unit; while it holds,

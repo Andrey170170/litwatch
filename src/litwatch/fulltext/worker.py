@@ -12,14 +12,14 @@ it does not claim says what follows:
 - one held back while the deep service is paused: the item waits and looks again;
 - one done, gone, or no longer the regular queue's: there is nothing to do.
 
-An automatic text pass, while a nightly has started, is claimed only by the night's open
-dispatch (docs/plans/a3-lanes.md, D2; `store.fulltext.decide`): its try is stamped with the night
-and keeps it, a claim taking a lost one over included. The try journals its calls on the night's
-run and, while the night batches, in its batches, its pass claimed until that deadline (and the
-batches' drain) is past, and its outcome goes on the night's run with its pass write
-(`store.fulltext.counted`); a call of a try taken over still looks for the batch the earlier try
-left. One the night's dispatch does not take now (closed, or its `--limit` spent) waits and
-looks again; once the night has ended, on its run, whose calls the item then retallies.
+A text pass not the owner's, while a nightly has started, is taken only by the night's open
+dispatch (docs/plans/a3-lanes.md, D2): the take reserves it for the night (`store.work.take`),
+and the item claims it so (`store.fulltext.decide`), its try stamped with the night and keeping
+it, a claim taking a lost one over included; the item never decides that again. The try journals
+its calls on the night's run and, while the night batches, in its batches, its pass claimed until
+that deadline (and the batches' drain) is past, and its outcome goes on the night's run with its
+pass write (`store.fulltext.counted`); a call of a try taken over still looks for the batch the
+earlier try left, and one that ends once the night has ended retallies its run.
 
 A pass awaiting its text is tried again after `TEXT_WAIT`, and a Deep pass the service failed
 after its pause, as the same item. An item whose
@@ -55,14 +55,10 @@ from litwatch.store.fulltext import Claimed, Decision
 
 def _unclaimed(decision: Decision) -> Later | None:
     """What follows for an item that did not claim its pass (`store.fulltext.decide`): the end
-    of another owner's claim; when only a night's dispatch claims it and does not now, due
-    again at once, its `routed` need keeping it untaken until the dispatch claims it, and the
-    night's first sweep seeing it due (`store.fulltext.night_idle`); else nothing to do (one no
-    night of a `nights_only` Worker's claims included)."""
+    of another owner's claim; else nothing to do (one no night of a `nights_only` Worker's
+    claims included)."""
     if decision.held_until is not None:
         return Later(decision.held_until)
-    if decision.held_back:
-        return Later(datetime.now(UTC))
     return None
 
 
@@ -109,10 +105,10 @@ async def _tried_again(
 
 class TextPassWorker:
     """Works text passes, reading their texts from `archive`, through `models`, the process's
-    Model gate. With `nights_only` (the schedule off: only a CLI nightly runs), an automatic
-    pass only on a night's account (`store.fulltext.decide`), the owner's at once; another
-    automatic one ends with nothing done, and the startup sweep of a `serve` with the schedule
-    on submits it again."""
+    Model gate. With `nights_only` (the schedule off: only a CLI nightly runs), a pass not the
+    owner's only on a night's account (`store.fulltext.decide`), the owner's at once; another
+    ends with nothing done, and the startup sweep of a `serve` with the schedule on submits it
+    again."""
 
     def __init__(
         self,
