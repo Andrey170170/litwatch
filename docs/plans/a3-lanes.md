@@ -188,7 +188,7 @@ Found in a survey of the code at 3a68a63e:
     served `intake archive`), so none revises a paper while a night runs; the parent's intake step holds its own
     step.
   - **A re-run leaves alone the papers the open night is still due to grade:** the night grades them under the
-    current topics, so their passes stay the night's, outside any re-run's ceiling and inside the digests' wait.
+    current topics, so the passes its grading queues are the night's, outside any re-run's ceiling.
   - **`admission` stays, still written, until P6:** the item's first exclusive hold, so the image before P7 runs on a
     rollback as it does now. P6 drops it with the other columns kept for rollback.
   - **Owner Deep requests need nothing at the Model gate:** their model calls are made by the deep service, and they
@@ -250,7 +250,7 @@ priorities); P3 changes the routing to this.
 | Write again · `digests write` | owner | owner | `digests` exclusive | – |
 | Process chunk | owner | owner | as today | – |
 | re-run · replay chunk | background | background | as today | – |
-| text pass | passes | by who asked | its pass, exclusive | – |
+| text pass | passes | by who asked | its pass, exclusive | automatic: no started night, or its dispatch open (`routed`, D2) |
 | Deep pass | by purpose | by purpose | `deep` exclusive | – |
 | delivery | deliveries | nightly | its integration, exclusive | – |
 
@@ -266,25 +266,36 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 - **D2. The night dispatches its text passes, each try is billed to whoever dispatched it, and the digests read
   the queue** (amended 2026-12-06, the owner's choice after the rework's first review round; it replaces one record
   per pass the night takes on). The base nightly answers three questions apart, and P3 keeps them apart:
-  - **Which passes get a try tonight.** The text-passes step reconciles and retries as today, the retry sweep once
-    a night and committed with its count, so replay keeps it. It then dispatches the due automatic passes, in the
-    base's order and within `--limit`, as ordinary attempts of the passes lane. Until the cutoff it dispatches those
-    that come due (a text arriving), as the base's wait keeps working the queue. It waits for the tries it
-    dispatched to end before the digests' wait, and before it ends with `--no-digests`: the base's drain. An
-    automatic pass queued during a started night waits for the step (the `routed` need), so it runs batched on the
-    night's run; with no night open it runs at once. The owner's passes run at once on their own runs, as today.
-  - **Who pays for a try.** A try is stamped with the account it was dispatched on, once, at dispatch, and nothing
-    re-decides it. The night's tries count against `--limit`, run batched to the night's deadline in the passes
-    sub-lane with no cap, and put their outcome and cost on the night's run, a failure climbing the ladder once.
-    Every other try is billed as today: the owner's on a full-text run of its own, a re-run's on its job's run. A
-    try taken back after a lost claim keeps its stamp. A pass its try gives back (its text not there yet) gets a new
-    try when next dispatched, billed to whoever dispatches it: the night's again only before the cutoff.
-  - **What the digests wait for.** The base's predicate, read live over the passes: the Briefs and Weight re-checks a
-    Focus or Area topic queued since the night's first run began, still to run on the paper's current text, the
-    paper not dismissed and the pass not a re-run's, whoever queued them. The wait is released when it reads none,
-    or at the cutoff; the parent decides the release under its row lock and records it, so replay reads the same
-    answer. A unit that ends, withdraws or drops such a pass wakes the parent. A missed wake costs a wait until the
-    cutoff, never a different digest.
+  - **Which passes get a try tonight.** The text-passes step reconciles, and runs the base's retry sweep once (Deep
+    included), its count committed so replay keeps it. Then the night's dispatch opens: due automatic Briefs and
+    Weight re-checks of the regular queue, revision Briefs included, are claimed on the night's account, in the
+    base's order and within `--limit` as the base spends it (written and failed tries count; a try that finds no
+    text does not). The step waits for the tries of this first sweep to end. With `--no-digests` dispatch closes
+    there; otherwise it stays open while the digests' wait is, a pass being claimed as it comes due (its next try
+    time, its text arriving), and closes when the wait releases or at the cutoff. While a night is started, an
+    automatic Brief or Weight re-check not yet claimed, one queued before the night included, is claimed only by
+    the night's open dispatch (the `routed` need), in the Worker and in `litwatch fulltext` alike; a standalone try
+    already started keeps its account. The owner's passes are claimed at once wherever their Worker runs, as today.
+    Deep keeps its own Worker.
+  - **Who pays for a try.** A queued pass is only eligible; its try is stamped with the claimer's account when it is
+    claimed, and nothing re-decides it. A try reclaimed after a lost claim keeps its stamp; a try given back (its
+    text not there yet) ends, and the pass's next claim is stamped afresh. The night's tries put their outcome and
+    cost on the night's run, run as wide as the batch while its deadline holds and at the base's wave width
+    otherwise, archive reads bounded as today; a try admitted wide keeps that admission through its drain, taking
+    none of the ordinary Worker's room. Every other try is billed as today: a standalone Brief or Weight re-check
+    on a `fulltext` run once it reaches a model call, a re-run's on its job's run and ceiling, a Deep read on its
+    Deep attempt. Each try's outcome is recorded once with its pass write, under the base's rules for
+    `failed_runs`, `unusable_runs` and refusals.
+  - **What the digests wait for.** `store.digests.waiting_passes` unchanged, read live, with the base's `since` (the
+    first nightly run's start in the scheduled window, this run's outside it) fixed for replay: the pass's reason,
+    state, revision, queue time and job, and its paper's dropped flag, decide, whoever queued it. The wait is
+    released when it reads none, or at the cutoff. A change that can make it read none (a pass ending, withdrawn,
+    relabelled or dropped, its paper dropped) makes the waiting parent due in the same transaction, serialized with
+    the parent's check on its row; the parent reads the predicate again under its row lock before it records the
+    release, so replay reads the same answer.
+  - **At the cutoff** no night try starts; those under way finish through the batch drain and normal-call fallback
+    as today, with `--no-digests` too. `digest_wait_ended` is counted once if the predicate still matches after
+    that drain.
   - The inline wave and the 30-second loop go, as the spec says.
   - Chosen over one durable record per pass the night takes on (2026-12-05; two builds, nine review rounds): one
     record answered all three questions and had to agree with every route that changes a pass, and adoption, the
@@ -336,7 +347,10 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
     previous image runs, and rehearses rollback and re-upgrade with unfinished work on the sandbox:
     - P3: an unfinished night's parent and steps are ended and its fire handed back to the old scheduler, whose
       lasting key would otherwise make it skip that occurrence; an unfinished CLI nightly is ended and run again on
-      the old image with the same flags, its steps picking only what is still due;
+      the old image with the same flags, its steps picking only what is still due; the night's committed try
+      outcomes and journal charges are tallied into their runs once, and its open passes handed back in the
+      queue's form; on upgrade, the old image's long batching leases are taken back and counted, as its nightly
+      did;
     - P7: nothing to hand over; `admission` is still written, so the previous image admits as before, and an item
       it writes with no hold rows holds its `admission` on re-upgrade;
     - P4: the settle queue is drained before switching;
@@ -377,7 +391,7 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 |---|---|---|
 | **V1** | A lane admits up to its capacity and no more, per-kind limits hold inside it, four passes run whenever four are due, With the Worker units saturated, the Work gate's bookkeeping and a request still get connections. | pytest on real Postgres (`tests/test_work_gate.py`), two takers racing under a timeout; a test that saturates Worker units and acquires the reserves. The take query's `EXPLAIN (ANALYZE)` on a production copy in the PR, and a test that plans it with sequential scans off and names its index. |
 | **V2** | A turn submits each child once. Fan-in wakes the parent in the unit that ends the last child of its current wait, with two children ending at once included, and a child a released wait left open holds up no later wait. Each release is recorded and replayed. A failed child lets the parent go on. A kill at any turn boundary loses or repeats nothing. A parent's run reads alive between turns. | pytest with a test Orchestrator, one test per sentence, kills simulated between submit and end, concurrent ends on two connections. |
-| **V3** | The nightly produces what it did before, as six steps, within the pool. A restart mid-night resumes without redoing ended steps (D4). A second nightly queued while the first waits between turns does not start. An automatic pass queued during grading waits for the passes step and runs on the night's run; the owner's runs at once on its own, and the digests wait for it as the base's do. Process and the nightly on the same due paper record one result and one event. | pytest for the second nightly, `done_elsewhere` and record once, and a mixed night: an older Brief awaiting its text, a Focus Brief a label queues during grading, and a standalone pass failing during grading; its digest wait, first tries, retry count and each run's tallies at the cutoff are the base's, and again with `--no-digests`. On two sandboxes from one snapshot of a weekday built from the archive, under a strict `serve` with a batch deadline and no `--limit`: <ul><li>the base's run and P3's run compared, the base's aggregate counts and outputs against P3's outputs and six step records;</li><li>the logs searched for pool timeouts and gate errors;</li><li>`serve` killed once mid-turn and once mid-step, and the resumed night's work records read back.</li></ul> About $3 to $8 a night, twice. |
+| **V3** | The nightly produces what it did before, as six steps, within the pool. A restart mid-night resumes without redoing ended steps (D4). A second nightly queued while the first waits between turns does not start. An automatic pass queued during grading waits for the passes step and runs on the night's run; the owner's runs at once on its own, and the digests wait for it as the base's do. Process and the nightly on the same due paper record one result and one event. | pytest for the second nightly, `done_elsewhere` and record once, and a mixed night: an older Brief awaiting its text, an automatic Focus Brief a label queues during grading, an owner's Run now on another paper, and a standalone try started before the night that fails before the retry sweep; its digest wait, first tries, retry count and each run's tallies at the cutoff are the base's, and again with `--no-digests`, and with `--limit=1` and a first read that finds no text. On two sandboxes from one snapshot of a weekday built from the archive, under a strict `serve` with a batch deadline and no `--limit`: <ul><li>the base's run and P3's run compared, the base's aggregate counts and outputs against P3's outputs and six step records;</li><li>the logs searched for pool timeouts and gate errors;</li><li>`serve` killed once mid-turn and once mid-step, and the resumed night's work records read back.</li></ul> About $3 to $8 a night, twice. |
 | **V4** | The owner's work runs beside a nightly. Background work makes progress during it without pushing it past its deadline, and every other digest writer waits for it to end (amended). A job subtype or Deep purpose never takes another lane's share, and a freed Deep read goes to the highest level waiting. | pytest at P3 for the routing by subtype and purpose, and for each digest writer and intake command waiting on the parent's holds. During V3's P3 night, with the job Workers on: <ul><li>a few one-paper Process jobs submitted through the API finish while the nightly runs;</li><li>a Write again of a digest made to fail beforehand, sent during grading, waits for the night to end, then writes the whole digest;</li><li>a re-run of about 200 papers under a $0.50 ceiling, queued at the night's start, runs during the night: its chunks' timings overlap the night's steps, and the night's step timings match the base night's within variance.</li></ul> Their timings read back. An interval where the night's normal calls and two background chunks on the same provider overlap is recorded with queue and completion timings; if the batching night gives none, a controlled normal-call case covers it. Under $1.50 beyond V3. |
 | **V5** | A Field-sized edit returns in under a second, and its papers then settle exactly as the inline settle did; a second edit and a failing chunk behave as the spec says. | Two copies of production given the same edit to the largest Field, one through the base image's inline path and one through P4: <ul><li>Save's time recorded;</li><li>the queue drained;</li><li>every paper's standing, library place and queued passes diffed, with zero differences.</li></ul> pytest for merged classes, retries, the failure after 5, and the chip state. |
 | **V6** | The taxonomy write API works as DESIGN.md says. | API tests; the regenerated client, `pnpm typecheck` and `pnpm test`. On a production copy, walked in the preview at 390 and 1440 px, dark and light: <ul><li>a class edit with Save and the class re-run offer, run under a $0.50 ceiling;</li><li>an import;</li><li>a topic moved;</li><li>the chip appearing and clearing;</li><li>"re-run not run ›" linking to the offer.</li></ul> |
