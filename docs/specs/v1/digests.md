@@ -129,7 +129,8 @@ ends, for the full-text passes queued since the night's first run began that dig
 them (an owner's Run now included): Focus Briefs and the Area Weight re-checks.
 The wait ends when each of them has finished, has failed in this run (it is retried on the next run, so waiting longer
 gains nothing), or is terminal (three failed runs; refused by every model of `brief`'s list; text awaited for more than seven days), or at the nightly run's deadline (`[schedule] deadline`, default 07:30; [models.md](models.md), batches), whichever
-comes first. Passes already under way at the deadline finish first (their cancelled batch's requests go as normal
+comes first. The nightly's own passes already under way at the deadline finish first (an owner's still running then
+is not waited for) (their cancelled batch's requests go as normal
 calls), so digests carry them and are written by about 08:00; a pass that finishes later updates its paper, not
 the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120).
 

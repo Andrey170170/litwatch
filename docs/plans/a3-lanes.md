@@ -270,12 +270,13 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
     included), its count committed so replay keeps it. Then the night's dispatch opens: due automatic Briefs and
     Weight re-checks of the regular queue, revision Briefs included, are claimed on the night's account, in the
     base's order and within `--limit` as the base spends it: the first sweep claims at most `--limit` distinct
-    passes; after it, the night's tries in flight and those written or failed (a permanent archive failure
+    passes, none twice, across replay too; after it, the night's tries in flight and those written or failed (a permanent archive failure
     included) stay within it, so a try that found no text frees its place; the counts are kept across replay. The
     step waits for the tries of this first sweep to end. With `--no-digests` dispatch closes there; otherwise it
     stays open while the digests' wait is, a pass being claimed as it comes due (its next try time, its text
-    arriving). When the wait releases, before or at the cutoff, dispatch closes and the night's tries already
-    started finish before the digests are written, as the base's running wave did. While a night is started, a
+    arriving). Before the cutoff, the wait is released only when no night try is in flight or due to be claimed
+    and the predicate, read again, is empty, as the base reads it after each sweep returns; dispatch closes then.
+    At the cutoff it closes at once. While a night is started, a
     fresh claim of an automatic Brief or Weight re-check, one queued before the night included, is made only by the
     night's open dispatch (the `routed` need), in the Worker and in `litwatch fulltext` alike; a try already
     claimed (a standalone one started before the night, or the night's own reclaimed after a restart) keeps its
