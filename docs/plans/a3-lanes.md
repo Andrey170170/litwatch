@@ -282,10 +282,13 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   record per pass).
   - **The passes step** reconciles the queue and runs the retry sweep once, its counts committed so replay keeps
     them. Every text pass, automatic or the owner's, queued before the night or during it, is an ordinary item of
-    the passes lane, worked by the Worker under the lane's capacity, with no night account, stamp or need.
-  - **Batching comes from the clock.** A Worker claiming an automatic pass while a batching night is open sends it
-    in the night's batch, to the night's batch deadline, read at claim and stored nowhere (a reclaim reads it
-    again); otherwise it is a normal call. The owner's passes are normal calls, as today. Each try is billed to a
+    the passes lane, worked by the Worker, with no night account, stamp or need.
+  - **Batching comes from the clock.** The take of an automatic pass while a batching night is open admits it
+    batched: it is sent in the night's batch, to the night's batch deadline, and takes no slot of the passes lane
+    (a try waits on a batch for hours, so four slots would let only four Briefs into the night's batch and keep
+    the owner's passes out). The take decides it once, under the claim lock, and the item's lease carries it; the
+    Worker reads the lease, not the night, and a reclaim keeps it. Archive reads stay bounded as today. Any other
+    try is a normal call in one of the lane's four slots, the owner's passes included, as today. Each try is billed to a
     `fulltext` run of its own, as a standalone pass is today; the nightly's run counts its steps.
   - **The digests step waits on a timer.** Before submitting digests, the parent checks
     `store.digests.waiting_passes` (with the base's `since`, fixed for replay) every couple of minutes, a turn with
