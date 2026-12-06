@@ -294,7 +294,8 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   - **What the digests wait for.** `store.digests.waiting_passes` unchanged, read live, with the base's `since` (the
     first nightly run's start in the scheduled window, this run's outside it) fixed for replay: the pass's reason,
     state, revision, queue time and job, and its paper's dropped flag, decide, whoever queued it. The wait is
-    released when it reads none, or at the cutoff. A change that can make it read none (a pass ending, withdrawn,
+    released when it reads none, or at the cutoff; with no archive configured no pass can run, so it is released
+    at once with no members, as today's nightly skips the wait. A change that can make it read none (a pass ending, withdrawn,
     relabelled or dropped, its paper dropped) makes the waiting parent due in the same transaction, serialized with
     the parent's check on its row; the parent reads the predicate again under its row lock before it records the
     release, so replay reads the same answer.
