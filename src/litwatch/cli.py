@@ -21,7 +21,8 @@ from rich.console import Console
 from litwatch import config as configuration
 from litwatch import logs, seeds, store
 from litwatch.core import Paper, Taxonomy
-from litwatch.core.work import ItemState, Outcome, WorkItem
+from litwatch.core import work as classes
+from litwatch.core.work import ItemState, Outcome, WorkClass, WorkItem
 from litwatch.feedback import word
 from litwatch.gates.context import Attribution, attributed
 from litwatch.gates.database import (
@@ -136,7 +137,7 @@ def _submit(
     scope: dict[str, Any],
     *,
     command: str,
-    admission: str | None = None,
+    work: WorkClass | None = None,
     key: str | Callable[[dict[str, Any]], str] | None = None,
     opening: Opening | None = None,
     sidecars: Collection[Path] = (),
@@ -144,13 +145,13 @@ def _submit(
     resumed: WorkItem | None = None,
 ) -> None:
     """Submit the command `name`'s work item (`jobs.commands`) with `scope`, under `key` (by
-    default a fresh one; a function of the scope, for a replay's), admitted by `admission` (by
-    default its key), and follow it to its end (`_follow`), as the request `cli <command>`: the
-    database is the one `serve` works from, and `serve` runs it. Refused, before anything is
-    written, when no `serve` runs its kind: a live `workers` row, read and locked in the unit
-    that submits (`store.work.served_here`). `opening` writes what the item works on in that
-    unit, and gives what it adds to the scope (a replay's record). `sidecars` name the item as
-    the one writing into an evaluation's outputs (`_owned`).
+    default a fresh one; a function of the scope, for a replay's), of the class `work` (by
+    default the command's, `core.work.command`), and follow it to its end (`_follow`), as the
+    request `cli <command>`: the database is the one `serve` works from, and `serve` runs it.
+    Refused, before anything is written, when no `serve` runs its kind: a live `workers` row,
+    read and locked in the unit that submits (`store.work.served_here`). `opening` writes what
+    the item works on in that unit, and gives what it adds to the scope (a replay's record).
+    `sidecars` name the item as the one writing into an evaluation's outputs (`_owned`).
 
     An item `serve` stopped under ends failed (`STOPPED`): the command says so, waits until a
     `serve` runs its kind again, and submits a fresh item, which goes on from what the first
@@ -163,7 +164,8 @@ def _submit(
     row), or whose commit is known to have rolled back (`_rolled_back`), is made again; one
     whose commit is uncertain is D4's. Ctrl-C asks whether to cancel the
     item or leave it to run (`_interrupted`). A failed item fails the command with its error."""
-    work_kind, followed = commands.kind(name), _Followed()
+    work = classes.command(name) if work is None else work
+    work_kind, followed = work.kind, _Followed()
     followed.kind = work_kind
     committing = False
 
@@ -188,9 +190,7 @@ def _submit(
                 chosen = key(current)
             followed.key = chosen
             _owned(sidecars, work_kind, chosen)
-            item = await queue.submit(
-                unit, work_kind, chosen, scope=current, admission=admission or chosen
-            )
+            item = await queue.submit(unit, work, chosen, scope=current)
             committing = True  # what fails from here may have committed
         return item
 
@@ -1431,11 +1431,16 @@ def publications(
     """Look up published versions on DBLP for the library papers that are due, as the
     scheduler does daily, or for one paper. `serve` runs it."""
     if paper:
-        _submit("publications", {"paper": paper}, command="publications")
+        # One paper's lookup waits for no scheduled one (`core.work.PUBLICATIONS_OF_ONE`).
+        _submit(
+            "publications",
+            {"paper": paper},
+            command="publications",
+            work=classes.PUBLICATIONS_OF_ONE,
+        )
         return
-    # Admitted as the scheduled lookups are: a run here and a scheduled one never overlap.
-    admission = commands.ADMISSIONS["publications"]
-    _submit("publications", {"limit": limit}, command="publications", admission=admission)
+    # Its class holds what the scheduled lookups do: a run here and a scheduled one never overlap.
+    _submit("publications", {"limit": limit}, command="publications")
 
 
 @app.command()
@@ -1560,8 +1565,8 @@ def fulltext_queue(
     deep service. `serve` runs it, with its archive and deep integration."""
     scope = {"limit": limit, "wait": wait}
     if deep:
-        # Admitted as `serve`'s Deep passes are, so one Deep job runs at a time between them.
-        _submit("deep", scope, command="fulltext", admission=commands.ADMISSIONS["deep"])
+        # Its class holds what `serve`'s Deep passes do, so one Deep job runs at a time.
+        _submit("deep", scope, command="fulltext")
         return
     _submit("fulltext", scope, command="fulltext")
 

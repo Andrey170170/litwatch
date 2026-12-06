@@ -40,6 +40,7 @@ from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import links as links_store
 from litwatch.store import outbox
+from litwatch.store import work as work_queue
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +99,9 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     everything has stopped. Before any work starts, it takes over the batches left open that no
     live claim will read (`ModelGate.recover`), once for the process's life.
 
+    Before the sweeps, every open work item is given its priority's level (`store.work.relevel`),
+    which the image before declared work, run after a rollback, does not keep.
+
     The gate also runs the CLI's commands (`jobs.commands`), whatever the schedule: each is the
     owner's own request, which the command submits and follows. Startup and the stop run under
     the system attribution `serve`."""
@@ -150,6 +154,7 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     try:
         with attributed(SERVE):
             await _recover(models, config)
+            await _relevel(db)
             for sweep in swept:
                 await sweep()
             work_gate = WorkGate(db)
@@ -181,6 +186,13 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
                         await close()
             if app.state.archive is not None:
                 await app.state.archive.aclose()
+
+
+async def _relevel(db: DatabaseGate) -> None:
+    """Give every open work item its priority's level (`store.work.relevel`), before anything is
+    submitted or taken: after a rollback, the image before declared work leaves them out."""
+    async with db.write("relevel work") as unit:
+        await work_queue.relevel(unit)
 
 
 async def _recover(models: ModelGate, config: Config) -> None:

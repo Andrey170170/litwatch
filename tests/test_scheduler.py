@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from litwatch.config import Schedule
-from litwatch.core.work import ItemState, WorkItem
+from litwatch.core.work import NIGHTLY, ItemState, WorkItem
 from litwatch.gates.work import Later, WorkGate
 from litwatch.jobs import nightly, scheduler
 from litwatch.store import jobs as jobs_store
@@ -166,7 +166,7 @@ async def test_a_fire_a_run_served_already_is_neither_submitted_nor_run(
 
     monkeypatch.setattr(nightly, "locked", never)
     async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, "nightly", scheduler.fire_key(fired), lasting=True)
+        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(fired), lasting=True)
     assert await scheduler.NightlyWorker(db, config, Scripted().gate(config))(item) is None
 
 
@@ -255,7 +255,7 @@ async def test_a_nightly_blocked_by_the_run_lock_stays_pending_then_runs(
     models = Scripted()
     monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
     async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, "nightly", scheduler.fire_key(DAY), lasting=True)
+        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
     workers = {"nightly": scheduler.NightlyWorker(db, CONFIG, models.gate(CONFIG))}
     gate = WorkGate(db, poll=0.1)
 
@@ -298,7 +298,7 @@ async def test_a_nightly_brings_forward_the_chunks_it_held_back_as_it_lets_go(
     )
     if through == "the fire":
         async with db.write("a fire's item") as unit:
-            item = await work.submit(unit, "nightly", scheduler.fire_key(DAY), lasting=True)
+            item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
         assert await scheduler.NightlyWorker(db, CONFIG, Scripted().gate(CONFIG))(item) is None
     else:
         await nightly.run(db, CONFIG, models=Scripted().gate(CONFIG))
@@ -357,7 +357,7 @@ async def test_a_fire_whose_nightly_could_not_close_runs_it_again_and_releases_t
 
         monkeypatch.setattr(db, "read", read)
     async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, "nightly", scheduler.fire_key(DAY), lasting=True)
+        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
     if then == "many attempts":
         await conn.execute("UPDATE work_items SET attempts = 60 WHERE id = %s", (item.id,))
 
@@ -426,7 +426,7 @@ async def test_a_fire_whose_digests_lose_a_conflict_is_tried_again(conn: Session
     monkeypatch.setattr(digests, "write", write)
     monkeypatch.setattr(digests.store_, "released", released)
     async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, "nightly", scheduler.fire_key(DAY), lasting=True)
+        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
 
     async def ended() -> bool:
         (row,) = await items_of(conn, "nightly", item.key)

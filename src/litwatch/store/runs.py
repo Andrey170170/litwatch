@@ -99,7 +99,7 @@ _SERVES = "(r.work_id IS NULL OR (r.finished_at IS NOT NULL AND r.error IS NULL)
 async def last_served(unit: ReadUnit, kind: str) -> datetime | None:
     """When the newest run of `kind` that serves a fire started (`_SERVES`): a fire since is
     due. A run of this image still open serves none yet: its fire is submitted, and its item
-    finds out under the run lock, or its kind's admission, whether that run served it
+    finds out under the run lock, or what its kind holds, whether that run served it
     (`served`)."""
     row = await (
         await unit.execute(
@@ -115,7 +115,7 @@ async def served(unit: ReadUnit, kind: str, fired: datetime) -> bool:
     (`_SERVES`): closed without an error (by hand, or the fire's own earlier attempt, its item's
     end lost after it), or the image before's. One cut off (the database lost, its close failed,
     its process or the service stopping) served nothing. Read where no other run of `kind` can
-    be under way (under the run lock, or the kind's admission), so a run not closed is a dead
+    be under way (under the run lock, or what the kind holds), so a run not closed is a dead
     one."""
     row = await (
         await unit.execute(

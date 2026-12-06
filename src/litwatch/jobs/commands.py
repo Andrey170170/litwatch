@@ -54,7 +54,6 @@ from litwatch.store import papers as papers_store
 from litwatch.store import runs
 from litwatch.store import work as queue
 from litwatch.store.calls import EVAL, CallJournal
-from litwatch.store.fulltext import DEEP_WORK
 
 log = logging.getLogger(__name__)
 
@@ -249,8 +248,8 @@ async def _fulltext(s: Serving, item: WorkItem, out: Output) -> Done:
 
 
 async def _deep(s: Serving, item: WorkItem, out: Output) -> Done:
-    """`litwatch fulltext --deep`: the Deep passes due, one at a time, under the `deep`
-    admission its item has (one Deep job at a time, the passes' own items' included). Its
+    """`litwatch fulltext --deep`: the Deep passes due, one at a time, holding `deep` as the
+    passes' own items do (`core.work.DECLARED`: one Deep job at a time). Its
     `--limit` counts the Deep jobs that ended (a card written or failed), so a pass claimed while
     it awaits its text is claimed again on the next look. Stopped while a Deep job runs, it
     says that job goes on, followed by the pass's next claim (`fulltext.deep.work`)."""
@@ -281,8 +280,8 @@ async def _deep(s: Serving, item: WorkItem, out: Output) -> Done:
 
 
 async def _publications(s: Serving, item: WorkItem, out: Output) -> Done:
-    """`litwatch publications`: the library papers due (under the `publications` admission, so
-    never beside a scheduled lookup), or one paper."""
+    """`litwatch publications`: the library papers due (holding `publications`, so never beside
+    a scheduled lookup), or one paper."""
     source = s.publications
     assert source is not None  # `serve` has one
     if (paper := item.scope.get("paper")) is not None:
@@ -488,7 +487,3 @@ HANDLERS: Mapping[str, tuple[Handler, Callable[[Serving], bool]]] = {
     "briefs": (_briefs, _archived),
     "ladders": (_ladders, _always),
 }
-
-# The admission a command's item takes when it is not its own: the Deep passes' (one Deep job
-# at a time) and the publication lookup's (never beside a scheduled one).
-ADMISSIONS = {"deep": DEEP_WORK, "publications": "publications"}

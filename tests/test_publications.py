@@ -12,6 +12,7 @@ import pytest
 from litwatch.api import create_app
 from litwatch.config import Config
 from litwatch.core import Hand, Publication
+from litwatch.core.work import PUBLICATIONS
 from litwatch.jobs import publications as lookups
 from litwatch.jobs import scheduler
 from litwatch.publications import SourceError, dblp
@@ -240,7 +241,7 @@ async def test_runs_never_overlap(db: Session, gate, tmp_path, monkeypatch):
             async with gate.write("a fire") as unit:
                 fired = datetime.now(UTC)
                 fire = await work.submit(
-                    unit, "publications", scheduler.fire_key(fired), lasting=True
+                    unit, PUBLICATIONS, scheduler.fire_key(fired), lasting=True
                 )
             await asyncio.sleep(0.3)
             assert not await ended()  # it waits for the command's run

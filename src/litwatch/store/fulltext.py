@@ -11,7 +11,7 @@ The item decides what to do with its pass under the pass's row lock, and claims 
 worker does (`decide`); a pass worked inline (the nightly) retires its item as it ends
 (`done`, `failed`). As in the queue before: due passes run in `claim`'s order of priorities,
 text passes as many at once as the passes lane admits, and Deep passes one at a time
-(`_admission`). A paper brought back after a withdrawal has its passes submitted again
+(`submit`). A paper brought back after a withdrawal has its passes submitted again
 (`submit_restored`)."""
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from litwatch.core.fulltext import (
     TextPass,
     TextRead,
 )
+from litwatch.core.work import DEEP_REQUEST, TEXT_REQUEST, pass_work
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
@@ -47,8 +48,8 @@ from litwatch.store.taxonomy import require_lock, row_to_class
 from litwatch.store.text import stored
 
 # The kinds of the passes' work items: text passes, and Deep passes, each run by its Worker.
-TEXT_WORK = "fulltext"
-DEEP_WORK = "deep"
+TEXT_WORK = TEXT_REQUEST.kind
+DEEP_WORK = DEEP_REQUEST.kind
 # The states in which a claim can take a pass (a running one once its claim's lease lapsed).
 _CLAIMABLE = [PassState.READY.value, PassState.AWAITING_TEXT.value, PassState.RUNNING.value]
 
@@ -58,34 +59,24 @@ def work_kind(kind: PassKind) -> str:
     return DEEP_WORK if kind == PassKind.DEEP else TEXT_WORK
 
 
-def _admission(kind: PassKind, pass_id: int) -> str | None:
-    """Which items a pass's item is admitted one at a time with: a text pass's with none but
-    itself, so any due text passes run, up to the passes lane's capacity (`core.work.lane`);
-    Deep passes one at a time, by their kind."""
-    return None if kind == PassKind.DEEP else f"{TEXT_WORK}:{pass_id}"
-
-
 async def submit(
     unit: WriteUnit, pass_id: int, at: datetime | None = None, *, ensure: bool = False
 ) -> None:
-    """Submit the pass's work item, to run no earlier than `at` (now when not given), in line
-    by the pass's priority, as `claim` takes passes: the owner's, then the automatic ones, then
-    a re-run's: every submission of a pass's item, a Worker's retry after an error included,
-    comes through here, so its admission and priority come from one place. With `ensure`, an
-    open item is left as it stands (`store.work.ensure`). A pass gone meanwhile has none."""
+    """Submit the pass's work item, to run no earlier than `at` (now when not given), of the
+    class its pass's kind and priority make it (`core.work.pass_work`), in line as `claim`
+    takes passes: the owner's, then the automatic ones, then a re-run's; a text pass holding
+    itself alone, so any due text passes run up to the passes lane's capacity, and Deep passes
+    one at a time. Every submission of a pass's item, a Worker's retry after an error included,
+    comes through here, so its class comes from one place. With `ensure`, an open item is left
+    as it stands (`store.work.ensure`). A pass gone meanwhile has none."""
     row = await (
         await unit.execute("SELECT kind, priority FROM fulltext_passes WHERE id = %s", (pass_id,))
     ).fetchone()
     if row is None:
         return
-    kind = PassKind(row["kind"])
+    deep = PassKind(row["kind"]) == PassKind.DEEP
     await (work.ensure if ensure else work.submit)(
-        unit,
-        work_kind(kind),
-        str(pass_id),
-        not_before=at,
-        admission=_admission(kind, pass_id),
-        priority=row["priority"],
+        unit, pass_work(deep, row["priority"]), str(pass_id), not_before=at
     )
 
 

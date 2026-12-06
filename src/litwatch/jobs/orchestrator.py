@@ -2,8 +2,8 @@
 as a parent work item, in short turns replayed from its children's records.
 
     async def body(turn: Turn) -> dict:
-        intake = await turn.step("intake", {"day": day})
-        texts = await turn.step("passes", {"day": day}, deadline=cutoff)
+        intake = await turn.step("intake", {"day": day}, work=INTAKE)
+        texts = await turn.step("passes", {"day": day}, work=PASSES, deadline=cutoff)
         return {"intake": intake.outcome, "texts": texts.outcome}
 
     gate.run({"nightly": OrchestratorWorker(db, body), "intake": ..., "passes": ...})
@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
-from litwatch.core.work import NEVER, Child, Outcome, Waited, WorkItem
+from litwatch.core.work import NEVER, Child, Outcome, Waited, WorkClass, WorkItem
 from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, WriteUnit
 from litwatch.gates.work import Settled, failure, retryable
 from litwatch.store import runs
@@ -79,21 +79,20 @@ class Turn:
         run_id = await queue.lock_parent(unit, item)
         return cls(unit, item, await queue.children(unit, item.id), run_id)
 
-    async def submit(self, name: str, scope: dict[str, Any], *, kind: str | None = None) -> Child:
-        """The child of step `name`, of `kind` (`name` when not given), as it stood when the
-        turn began: submitted now, with `scope`, if it has none (`wait` reads it as it stands).
-        Keyed by its parent and step alone, for good: a step keeps the kind it was first
-        submitted with, and naming another raises."""
-        kind = name if kind is None else kind
+    async def submit(self, name: str, scope: dict[str, Any], *, work: WorkClass) -> Child:
+        """The child of step `name`, of class `work`, as it stood when the turn began:
+        submitted now, with `scope`, if it has none (`wait` reads it as it stands). Keyed by its
+        parent and step alone, for good: a step keeps the kind it was first submitted with, and
+        naming another raises."""
         if (found := self._steps.get(name)) is not None:
-            if found.kind != kind:
-                raise ValueError(f"step {name!r} is of kind {found.kind!r}, not {kind!r}")
+            if found.kind != work.kind:
+                raise ValueError(f"step {name!r} is of kind {found.kind!r}, not {work.kind!r}")
             return found
         key = f"{self.item.id}:{name}"
         submitted = await queue.submit(
-            self.unit, kind, key, scope=scope, lasting=True, parent=self.item.id
+            self.unit, work, key, scope=scope, lasting=True, parent=self.item.id
         )
-        child = Child(id=submitted.id, kind=kind, key=key)
+        child = Child(id=submitted.id, kind=work.kind, key=key)
         self._steps[name] = child
         return child
 
@@ -128,12 +127,12 @@ class Turn:
         name: str,
         scope: dict[str, Any],
         *,
-        kind: str | None = None,
+        work: WorkClass,
         deadline: datetime | None = None,
     ) -> Child:
         """Step `name`: its child once it ended, or without an outcome once `deadline` passed
         first; submitted with `scope` if it has no child (`submit`); `Wait` while it is open."""
-        child = await self.submit(name, scope, kind=kind)
+        child = await self.submit(name, scope, work=work)
         (waited,) = await self.wait(name, [child], deadline=deadline)
         return waited
 

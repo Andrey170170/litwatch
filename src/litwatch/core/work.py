@@ -1,19 +1,29 @@
 """Work items (docs/specs/architecture/a2-work-gate.md, "Work items"): one attempt at one unit
-of work, as the Work gate records, admits and leases it; the lane each is admitted in
-(docs/specs/architecture/a3-lanes.md, "Lanes"); and a parent's children and waits, as its
-Orchestrator's turns read them (ibid., "The Orchestrator")."""
+of work, as the Work gate records, admits and leases it; the declared map of work classes, each
+with the lane it is admitted in, its level, what it holds while it runs and what it needs
+(docs/specs/architecture/a3-lanes.md, "Lanes"; docs/plans/a3-lanes.md, "Declared work"); and a
+parent's children and waits, as its Orchestrator's turns read them (ibid., "The
+Orchestrator")."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import Any
 from uuid import UUID
 
+from litwatch.core.fulltext import (
+    AUTOMATIC_PRIORITY,
+    BACKGROUND_PRIORITY,
+    REQUEST_PRIORITY,
+    TEXT_PRIORITY,
+    TEXT_REQUEST_PRIORITY,
+)
+
 
 class ItemState(StrEnum):
-    PENDING = "pending"  # waits for its `not_before` and its admission
+    PENDING = "pending"  # waits for its `not_before` and to be admitted
     RUNNING = "running"  # leased to a worker
     ENDED = "ended"
 
@@ -25,7 +35,7 @@ class Outcome(StrEnum):
 
 class Lane(StrEnum):
     """What a work item is admitted in: the Work gate runs a lane's items up to its capacity
-    (the `lanes` table), and within it one item at a time per admission."""
+    (the `lanes` table), and among them only items whose holds do not conflict."""
 
     NIGHTLY = "nightly"
     OWNER = "owner"
@@ -34,23 +44,205 @@ class Lane(StrEnum):
     DELIVERIES = "deliveries"
 
 
-# The kinds outside the owner lane, by the names their stores give them (`jobs.commands` for
-# the CLI's). A3's P3 routes jobs by subtype and Deep passes by purpose; until then, by kind,
-# and Deep passes stay in the owner lane, so one never takes a text pass's place. The CLI's
-# nightly stays there too while the run lock keeps one nightly at a time: a scheduled one left
-# running by a `serve` killed, which a `serve` without the schedule never takes back, must not
-# hold it out.
-_LANES = {
-    "nightly": Lane.NIGHTLY,
-    "fulltext": Lane.PASSES,
-    "deliver": Lane.DELIVERIES,
+class Level(IntEnum):
+    """Whose work an item is, which orders every due item first, across lanes: the owner's,
+    then the nightly's, then background work. Within a level, a class's `priority` orders."""
+
+    OWNER = 0
+    NIGHTLY = 1
+    BACKGROUND = 2
+
+
+def by_priority(priority: int) -> Level:
+    """The level of a class of work at `priority` until P3 declares levels by whose work it is
+    (docs/plans/a3-lanes.md): nondecreasing in priority alone, so ordering by level and then
+    priority is today's order by priority. `store.work` writes it in SQL too (`_LEVEL`)."""
+    return Level(min(max(priority, Level.OWNER), Level.BACKGROUND))
+
+
+class Mode(StrEnum):
+    """How an item holds a resource while it runs: an exclusive hold conflicts with any other
+    hold on the resource, a shared one only with an exclusive one."""
+
+    SHARED = "shared"
+    EXCLUSIVE = "exclusive"
+
+
+@dataclass(frozen=True)
+class Hold:
+    """A resource a class of work holds while it runs; `{key}` in its name stands for the
+    item's key (a text pass's own pass, an integration's deliveries)."""
+
+    resource: str
+    mode: Mode = Mode.EXCLUSIVE
+
+    def on(self, key: str) -> str:
+        """The resource's name for the item of `key`."""
+        return self.resource.replace("{key}", key)
+
+
+@dataclass(frozen=True)
+class WorkClass:
+    """A class of work: a kind of work item (the Worker that runs it), or a kind with what its
+    item is for (a job's subtype, a pass's purpose). Stored on its items by its name (`str`)."""
+
+    kind: str
+    purpose: str | None = None
+
+    def __str__(self) -> str:
+        return self.kind if self.purpose is None else f"{self.kind}/{self.purpose}"
+
+    @classmethod
+    def named(cls, name: str) -> WorkClass:
+        """The class stored as `name`."""
+        kind, slash, purpose = name.partition("/")
+        return cls(kind, purpose if slash else None)
+
+
+@dataclass(frozen=True)
+class Declaration:
+    """How a class of work shares the machine: its `lane` (whose capacity it counts against),
+    its `level`, and within the level its `priority` (the lowest first), the resources it
+    `holds` while it runs, all taken at once when it is admitted, and the `needs` (named
+    conditions, `store.work.NEEDS`) that must hold before it is."""
+
+    lane: Lane
+    level: Level
+    priority: int = 0
+    holds: tuple[Hold, ...] = ()
+    needs: tuple[str, ...] = ()
+
+    @property
+    def order(self) -> tuple[int, int]:
+        """Its place in line among due items: by level, then priority."""
+        return (self.level, self.priority)
+
+    def held(self, key: str) -> dict[str, Mode]:
+        """What the item of `key` holds, by resource; a resource named twice, exclusive if
+        either is."""
+        found: dict[str, Mode] = {}
+        for hold in self.holds:
+            name = hold.on(key)
+            if found.get(name) != Mode.EXCLUSIVE:
+                found[name] = hold.mode
+        return found
+
+    def admission(self, kind: str, key: str) -> str:
+        """The item's `admission`, which the image before declared work admits by: its first
+        exclusive hold, or, holding none, one unique to it (its kind and key)."""
+        for hold in self.holds:
+            if hold.mode == Mode.EXCLUSIVE:
+                return hold.on(key)
+        return f"{kind}:{key}"
+
+
+class UndeclaredWorkError(LookupError):
+    """A class of work with no declaration: it cannot be submitted."""
+
+
+def _in(lane: Lane, *holds: Hold, priority: int = 0) -> Declaration:
+    return Declaration(lane, by_priority(priority), priority, holds)
+
+
+def _owner(*holds: Hold, priority: int = 0) -> Declaration:
+    return _in(Lane.OWNER, *holds, priority=priority)
+
+
+_PREFIX = "command:"  # a CLI command's kind (`jobs.commands.kind`)
+
+# The classes the code names, each declared in `DECLARED`.
+SCHEDULE = WorkClass("schedule")  # the scheduler's one item (`jobs.scheduler`)
+NIGHTLY = WorkClass("nightly")  # a scheduled nightly fire
+PUBLICATIONS = WorkClass("publications")  # a scheduled publication lookup
+DELIVERY = WorkClass("deliver")  # an integration's delivery turn, keyed by its name
+RECHECK = WorkClass("link check")  # a release link's re-check
+FIND_BY_OWNER = WorkClass("links", "owner")  # a find of a paper's release links
+FIND = WorkClass("links", "automatic")
+# The text passes' and Deep passes' items, by why their pass runs (`pass_work`).
+TEXT_REQUEST = WorkClass("fulltext", "request")
+TEXT_AUTOMATIC = WorkClass("fulltext", "automatic")
+TEXT_BACKGROUND = WorkClass("fulltext", "background")
+DEEP_REQUEST = WorkClass("deep", "request")
+DEEP_AUTOMATIC = WorkClass("deep", "automatic")
+DEEP_BACKGROUND = WorkClass("deep", "background")
+PUBLICATIONS_OF_ONE = WorkClass(_PREFIX + "publications", "paper")  # `publications --paper`
+
+# Every class of work, as A3's P7 declares today's routing (docs/plans/a3-lanes.md, P7): each
+# kind in the lane P1 put it in, each admission it had an exclusive hold, today's priorities,
+# and each level by its priority alone (`by_priority`), so the order is today's. A CLI command's
+# item holds nothing unless it waits for scheduled work (one Deep job at a time; a publication
+# lookup never beside the scheduled one); the CLI's nightly is in the owner lane while the run
+# lock keeps one nightly at a time. P3 routes jobs by subtype and Deep passes by purpose, and
+# sets levels by whose work it is; until then they share their kind's lane and hold.
+DECLARED: dict[WorkClass, Declaration] = {
+    SCHEDULE: _owner(Hold("schedule")),
+    NIGHTLY: _in(Lane.NIGHTLY, Hold("nightly")),
+    PUBLICATIONS: _owner(Hold("publications")),
+    DELIVERY: _in(Lane.DELIVERIES, Hold("deliver:{key}")),
+    RECHECK: _owner(Hold("link check")),
+    FIND_BY_OWNER: _owner(Hold("links")),
+    FIND: _owner(Hold("links"), priority=1),
+    # The jobs the owner waits on go first: each is one short chunk.
+    WorkClass("job", "process"): _owner(Hold("job")),
+    WorkClass("job", "digest"): _owner(Hold("job")),
+    WorkClass("job", "rerun"): _owner(Hold("job"), priority=1),
+    WorkClass("job", "replay"): _owner(Hold("job"), priority=1),
+    TEXT_REQUEST: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_REQUEST_PRIORITY),
+    TEXT_AUTOMATIC: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=TEXT_PRIORITY),
+    TEXT_BACKGROUND: _in(Lane.PASSES, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY),
+    DEEP_REQUEST: _owner(Hold("deep"), priority=REQUEST_PRIORITY),
+    DEEP_AUTOMATIC: _owner(Hold("deep"), priority=AUTOMATIC_PRIORITY),
+    DEEP_BACKGROUND: _owner(Hold("deep"), priority=BACKGROUND_PRIORITY),
+    WorkClass(_PREFIX + "nightly"): _owner(),
+    WorkClass(_PREFIX + "digests"): _owner(),
+    WorkClass(_PREFIX + "intake"): _owner(),
+    WorkClass(_PREFIX + "intake-catalog"): _owner(),
+    WorkClass(_PREFIX + "intake-archive"): _owner(),
+    WorkClass(_PREFIX + "fulltext"): _owner(),
+    WorkClass(_PREFIX + "deep"): _owner(Hold("deep")),
+    WorkClass(_PREFIX + "publications"): _owner(Hold("publications")),
+    PUBLICATIONS_OF_ONE: _owner(),
+    WorkClass(_PREFIX + "replay"): _owner(),
+    WorkClass(_PREFIX + "ping"): _owner(),
+    WorkClass(_PREFIX + "classify"): _owner(),
+    WorkClass(_PREFIX + "briefs"): _owner(),
+    WorkClass(_PREFIX + "ladders"): _owner(),
 }
 
 
-def lane(kind: str) -> Lane:
-    """The lane an item of `kind` is admitted in: the owner's for every kind not named in
-    `_LANES` (jobs, finds, the scheduler's upkeep, the CLI's other commands)."""
-    return _LANES.get(kind, Lane.OWNER)
+def declared(work: WorkClass) -> Declaration:
+    """The declaration of `work`; `UndeclaredWorkError` when it has none."""
+    try:
+        return DECLARED[work]
+    except KeyError:
+        raise UndeclaredWorkError(f"no declaration for the work class {work}") from None
+
+
+def command(name: str) -> WorkClass:
+    """The class of the CLI command `name`'s item."""
+    return WorkClass(_PREFIX + name)
+
+
+def job(kind: str) -> WorkClass:
+    """The class of a chunk of a job of `kind`."""
+    return WorkClass("job", kind)
+
+
+def find(by_owner: bool) -> WorkClass:
+    """The class of a find of a paper's release links: the owner's, or the finder's."""
+    return FIND_BY_OWNER if by_owner else FIND
+
+
+def pass_work(deep: bool, priority: int) -> WorkClass:
+    """The class of a pass's item, by the pass's kind and its priority (`core.fulltext`): the
+    owner's request, an automatic pass, or a re-run's."""
+    if deep:
+        if priority <= REQUEST_PRIORITY:
+            return DEEP_REQUEST
+        return DEEP_AUTOMATIC if priority < BACKGROUND_PRIORITY else DEEP_BACKGROUND
+    if priority < TEXT_PRIORITY:
+        return TEXT_REQUEST
+    return TEXT_AUTOMATIC if priority < BACKGROUND_PRIORITY else TEXT_BACKGROUND
 
 
 @dataclass(frozen=True)
@@ -71,7 +263,8 @@ class WorkItem:
     lease_until: datetime | None = None
     outcome: Outcome | None = None
     error: str | None = None
-    priority: int = 0  # its place in line among those due: the lowest first
+    priority: int = 0  # its place in line within its level: the lowest first
+    level: int = 0  # its place in line among those due (`Level`): the lowest first
     result: Any = None
     cancel_asked: datetime | None = None
 

@@ -14,6 +14,7 @@ from litwatch import events
 from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.config import Models
+from litwatch.core.work import DELIVERY
 from litwatch.events import dispatch
 from litwatch.events import worker as delivery_worker
 from litwatch.events.worker import DeliveryWorker
@@ -698,7 +699,7 @@ async def test_serve_delivers_its_own_turns_and_ends_and_wakes_none_of_the_other
             f"attempts) VALUES (%s, %s, %s, 'running', gen_random_uuid(), now() {lease}, 1)",
             (outbox.DELIVERY, name, f"deliver:{name}"),
         )
-    await in_write(conn, queue.submit, outbox.DELIVERY, deep.name, admission="deliver:deep")
+    await in_write(conn, queue.submit, DELIVERY, deep.name)
     ids = await emit(conn, events.PAPER_SAVED)
     waits: list[float | None] = []
     wait_seconds = queue.wait_seconds
@@ -777,6 +778,7 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
 
     monkeypatch.setattr(WorkGate, "run", run)
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(app_module, "_relevel", sweep)  # no database here either
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])
@@ -805,7 +807,11 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
     async def sweep(worker):
         raise psycopg.OperationalError("the connection dropped")
 
+    async def relevel(db):
+        pass  # no database here
+
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(app_module, "_relevel", relevel)
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])

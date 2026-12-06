@@ -521,10 +521,11 @@ async def test_a_replay_job_from_overview_writes_only_to_the_evaluation_tables(
     await work_out(worker.JobWorker(db, SCHEDULED, priced.gate(SCHEDULED)))
     after = await contents(conn)
     changed = {t for t in before if before[t] != after[t]}
-    # Its job, its chunks' work items, run and call journal; nothing of the pipeline moves,
-    # verdicts and the outbox included, nor what the status document reads of the providers.
+    # Its job, its chunks' work items and what they hold, run and call journal; nothing of the
+    # pipeline moves, verdicts and the outbox included, nor what the status document reads of the
+    # providers.
     evaluated = {"eval_runs", "eval_labels", "eval_results", "runs", "inference_calls"}
-    assert changed == evaluated | {"jobs", "work_items"}
+    assert changed == evaluated | {"jobs", "work_items", "work_holds"}
     done = await in_read(conn, jobs_store.get, job["id"])
     assert (done["state"], done["done"], done["counts"]["graded"]) == ("done", 3, 3)
     shown = await in_read(conn, quality.replay_recall)

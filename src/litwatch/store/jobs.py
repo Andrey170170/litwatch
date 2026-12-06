@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core.fulltext import REQUESTED
 from litwatch.core.work import WorkItem
+from litwatch.core.work import job as job_work
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
@@ -33,7 +34,8 @@ from litwatch.store.text import stored
 NOT_RUN = ("offered", "stopped")
 ACTIVE = ("tonight", "queued", "running")
 
-# The kinds the owner waits on, which go first: each is one short chunk, keeping no run open.
+# The kinds the owner waits on, which go first (`core.work.DECLARED`): each is one short chunk,
+# keeping no run open.
 FIRST = ("process", "digest")
 
 # The work items of jobs' chunks (`jobs.worker`), keyed by the job's id, one running at a time.
@@ -108,7 +110,7 @@ async def _schedule(unit: WriteUnit, row: dict[str, Any] | None, how: How) -> No
         await work.bring_forward(unit, WORK, key, row["due"])
         return
     await (work.ensure if how == "ensure" else work.submit)(
-        unit, WORK, key, not_before=row["due"], priority=0 if row["kind"] in FIRST else 1
+        unit, job_work(row["kind"]), key, not_before=row["due"]
     )
 
 

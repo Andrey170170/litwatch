@@ -17,7 +17,7 @@ import psycopg
 import pytest
 from psycopg.abc import Params
 
-from litwatch.core.work import ItemState, Outcome, WorkItem
+from litwatch.core.work import Hold, ItemState, Mode, Outcome, WorkItem
 from litwatch.gates.context import (
     Attribution,
     Work,
@@ -40,6 +40,7 @@ from tests.sessions import Session, sibling, staged
 from tests.working import (
     SHORT,
     WAIT,
+    declared,
     item,
     passed,
     serving,
@@ -50,13 +51,19 @@ from tests.working import (
 )
 
 LONG = timedelta(minutes=5)  # one that does not
-# The statement of a claim that waits for another claim in its lane (`queue.take`).
-LANE_LOCK = "SELECT 1 FROM lanes"
+# The statement of a claim that waits for another claim (`queue.take`).
+CLAIM_LOCK = "SELECT 1 FROM work_claims"
 
 
-async def submit(db: DatabaseGate, kind: str, key: str, **kwargs) -> WorkItem:
+async def submit(
+    db: DatabaseGate, kind: str, key: str, *, admission: str | None = None, priority: int = 0,
+    **kwargs,
+) -> WorkItem:  # fmt: skip
+    """Submit an item of a test class of `kind` that holds `admission` (by default its kind)
+    exclusive, at `priority` in the owner's level."""
     async with db.write("submit") as unit:
-        return await queue.submit(unit, kind, key, **kwargs)
+        work = declared(kind, holds=admission, priority=priority)
+        return await queue.submit(unit, work, key, **kwargs)
 
 
 @pytest.fixture
@@ -93,7 +100,7 @@ def finished(event: asyncio.Event) -> Worker:
 async def test_a_submission_commits_with_its_unit_or_not_at_all(conn: Session, db):
     with pytest.raises(RuntimeError, match="the caller's data failed"):
         async with db.write("rolled back") as unit:
-            await queue.submit(unit, "fulltext", "1")
+            await queue.submit(unit, declared("fulltext"), "1")
             raise RuntimeError("the caller's data failed")
     assert (await (await conn.execute("SELECT count(*) AS n FROM work_items")).fetchone())["n"] == 0
 
@@ -207,7 +214,7 @@ async def test_a_resubmission_open_while_the_item_settles_is_not_lost(conn: Sess
     assert taken is not None
     async with other.transaction():
         # The owner's retry, not yet committed, while the item's run settles.
-        assert (await queue.submit(staged(other), "fulltext", "7")).id == first.id
+        assert (await queue.submit(staged(other), declared("fulltext"), "7")).id == first.id
         settling = asyncio.create_task(
             gate._change("end", lambda u: queue.end(u, taken, Outcome.DONE))
         )
@@ -307,7 +314,7 @@ async def test_a_submission_follows_its_key_through_every_handoff(conn: Session,
 
         async def submitting() -> WorkItem:
             async with session.transaction():
-                return await queue.submit(submitter, "fulltext", "7")
+                return await queue.submit(submitter, declared("fulltext"), "7")
 
         async with other.transaction():
             # The first handoff: the item ends, and its successor takes the key, as the
@@ -323,7 +330,7 @@ async def test_a_submission_follows_its_key_through_every_handoff(conn: Session,
             successor = await queue.take(staged(other), ["fulltext"], LONG)
             assert successor is not None and successor.id != first.id
             successor = await queue.stamp(staged(other), successor, LONG)
-            await queue.submit(staged(other), "fulltext", "7")
+            await queue.submit(staged(other), declared("fulltext"), "7")
             assert await queue.end(staged(other), successor, Outcome.DONE)
             submitter.resume.set()
             await until(lambda: waiting_on_a_lock(conn, "SELECT id, kind"), "it waits again")
@@ -383,7 +390,7 @@ async def test_two_processes_claiming_for_one_admission_get_one(conn: Session, d
         mine = await queue.take(staged(other), ["deliver"], LONG)
         assert mine is not None and mine.key == "webhook:1"
         peer = asyncio.create_task(take(gate, ["deliver"]))
-        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the peer waits")
+        await until(lambda: waiting_on_a_lock(conn, CLAIM_LOCK), "the peer waits")
     async with asyncio.timeout(WAIT):
         assert await peer is None
     running = await (
@@ -400,15 +407,16 @@ async def test_a_claim_kept_waiting_by_a_peer_starts_its_lease_when_it_wins(
     await submit(db, "deliver", "webhook:2", admission="deliver:webhook")
     before = (await (await conn.execute("SELECT clock_timestamp() AS at")).fetchone())["at"]
     async with other.transaction():
-        # A peer's claim, held open, then rolled back: the waiting claim wins after it.
+        # A peer's claim, held open, then rolled back: the waiting claim, which decides only
+        # once it has the claim lock, takes the first in line after it.
         assert await queue.take(staged(other), ["deliver"], LONG) is not None
         peer = asyncio.create_task(take(gate, ["deliver"]))
-        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits")
+        await until(lambda: waiting_on_a_lock(conn, CLAIM_LOCK), "the claim waits")
         await until(lambda: passed(conn, before + SHORT), "a lease from before the wait lapsed")
         raise psycopg.Rollback()
     async with asyncio.timeout(WAIT):
         taken = await peer
-    assert taken is not None and taken.key == "webhook:2"
+    assert taken is not None and taken.key == "webhook:1"
     assert not await passed(conn, taken.lease_until)  # live as it starts
 
 
@@ -478,7 +486,7 @@ async def test_two_processes_claiming_in_one_lane_never_exceed_its_capacity(
         peers = await queue.take(staged(other), ["fulltext"], LONG)
         assert peers is not None and peers.key == "4"
         mine = asyncio.create_task(take(gate, ["fulltext"]))
-        await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits for the lane")
+        await until(lambda: waiting_on_a_lock(conn, CLAIM_LOCK), "the claim waits for the lane")
     async with asyncio.timeout(WAIT):
         assert await mine is None
     assert await running_in(conn, "passes") == [f"fulltext {n}" for n in range(1, 5)]
@@ -499,52 +507,117 @@ async def test_a_gate_waits_for_a_full_lanes_items_as_for_a_taken_admission(conn
 
 async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     """`take` runs for every claim, and the gate claims again whenever an item ends, however
-    wide a step fans out: each of its statements must read by an index, not walk the table of
-    every item ever run (P26). Planned with sequential scans off, so the plan says which index
-    its predicates allow, on a table as production's stands: mostly ended items, some pending
-    and running in several lanes."""
+    wide a step fans out: its statement must read by an index, not walk the table of every item
+    ever run or every hold ever written (P26, R7). Planned with sequential scans off, so the
+    plan says which index its predicates allow, on tables as production's stand: mostly ended
+    items and their holds, every one of them holding one resource too (an integration's turns
+    hold `deliver:archive`, night after night), some pending and running in several lanes, one
+    running holding `deliver:archive` exclusive, which keeps the pending ones holding it back,
+    and one declaring a need, admitted. Both of the claim's statements, its decision and its
+    decision again once the candidate is locked, are planned and run as they stood: what they
+    read of the holds is what is held now, not their history."""
     await conn.execute(
         "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
         "SELECT 'fulltext', n::text, 'fulltext:' || n, 'passes', 'ended', 'done', now() "
         "FROM generate_series(1, 3000) n"
     )
+    await conn.execute(
+        "INSERT INTO work_holds (item_id, resource, exclusive) "
+        "SELECT id, admission, true FROM work_items UNION ALL "
+        "SELECT id, 'deliver:archive', false FROM work_items"
+    )
+    monkeypatch.setitem(
+        queue.NEEDS,
+        "test-quiet",
+        "NOT EXISTS (SELECT 1 FROM work_items n WHERE n.kind = 'test:busy' AND n.state <> 'ended')",
+    )
+    repeated = declared(
+        "fulltext", holds=[Hold("fulltext:{key}"), Hold("deliver:archive", Mode.SHARED)]
+    )
     for n in range(3001, 3011):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+        async with db.write("submit") as unit:
+            await queue.submit(unit, repeated, str(n))
+    async with db.write("submit") as unit:
+        await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
     await submit(db, "job", "1")
+    await submit(db, "test:holder", "1", admission="deliver:archive")
     gate = WorkGate(db)
     assert await take(gate, ["job"]) is not None
+    assert await take(gate, ["test:holder"]) is not None
     await conn.execute("ANALYZE work_items")
+    await conn.execute("ANALYZE work_holds")
 
     asked: list[tuple[LiteralString, Params | None]] = []
     execute = WriteUnit.execute
 
     async def recording(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
-        if isinstance(query, str) and query.startswith("SELECT") and "work_items" in query:
+        if isinstance(query, str) and query.startswith("WITH"):
             asked.append((cast(LiteralString, query), params))
         return await execute(self, query, params, **kwargs)
 
     with monkeypatch.context() as patched:
         patched.setattr(WriteUnit, "execute", recording)
         async with db.write("take") as unit:
-            assert await queue.take(unit, ["fulltext"], LONG) is not None
-    assert len(asked) == 2  # the item, then its lane's running items
-    async with db.write("plan") as unit:
-        await unit.execute("SET LOCAL enable_seqscan = off")
-        plans = []
-        for query, params in asked:
-            rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
-            plans.append("\n".join(r["QUERY PLAN"] for r in rows))
-    item, room = plans
-    for index in (
-        "work_items_pending",  # the due items
-        "work_items_admitted",  # whether their admission runs
-        "work_items_turns",  # or a parent holds it between turns
-        "work_items_lane_running",  # how many of a lane's items run
+            taken = await queue.take(unit, ["fulltext"], LONG)
+    assert taken is not None and taken.key == "needy"
+    (decided, decided_with), (again, again_with) = asked  # under the claim lock, then locked
+    assert "test:busy" in decided and "test:busy" in again  # the need is read
+    await conn.execute(  # pending again, as both statements found it
+        "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL "
+        "WHERE id = %s",
+        (taken.id,),
+    )
+    for query, params, indexes in (
+        (
+            decided,
+            decided_with,
+            (
+                "work_items_pending",  # the due items
+                "work_holds_pkey",  # what each holds, by item
+                "work_items_lane_running",  # the running items, and how many of a lane's run
+                "work_items_turns",  # the parents between turns
+                "work_items_key",  # the need's open items of a kind
+            ),
+        ),
+        (
+            again,
+            again_with,
+            (
+                "work_items_pkey",  # the candidate, by its id
+                "work_holds_pkey",
+                "work_items_lane_running",
+                "work_items_turns",
+                "work_items_key",
+            ),
+        ),
     ):
-        assert index in item, item
-    assert "work_items_lane_running" in room, room
-    for plan in plans:
+        async with db.write("plan") as unit:
+            await unit.execute("SET LOCAL enable_seqscan = off")
+            rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+            plan = "\n".join(r["QUERY PLAN"] for r in rows)
+        for index in indexes:
+            assert index in plan, plan
         assert "Seq Scan on work_items" not in plan, plan
+        assert "Seq Scan on work_holds" not in plan, plan
+        async with db.write("run") as unit:
+            rows = await (
+                await unit.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", params)
+            ).fetchall()
+        run = rows[0]["QUERY PLAN"][0]["Plan"]
+        assert 0 < _read_of(run, "work_holds") < 100  # the holders' holds, looked up
+
+
+def _read_of(node: dict, table: str) -> float:
+    """The rows a plan's nodes read of `table`, those its filters dropped included (each given
+    per loop)."""
+    read = 0.0
+    if node.get("Relation Name") == table:
+        per_loop = sum(
+            node.get(count, 0)
+            for count in ("Actual Rows", "Rows Removed by Filter", "Rows Removed by Index Recheck")
+        )
+        read += node.get("Actual Loops", 0) * per_loop
+    return read + sum(_read_of(child, table) for child in node.get("Plans", []))
 
 
 # -- the pool's shares (docs/plans/a3-lanes.md, V1) ------------------------------------------------
@@ -794,7 +867,7 @@ async def test_a_write_waiting_on_a_paper_lock_does_not_deadlock_a_submitter(con
         async with db.write("producer", taxonomy="shared", papers=[paper]) as unit:
             locked.set()
             await finish.wait()
-            await queue.submit(unit, "fulltext", "1")
+            await queue.submit(unit, declared("fulltext"), "1")
 
     async def working_on_it() -> None:
         # The item's own write, for the same paper: its fence holds the item's row.
@@ -1324,7 +1397,7 @@ async def test_notify_wakes_the_gate_on_commit_not_on_rollback(conn: Session, db
     async with db.listen(queue.CHANNEL) as notes:
         with contextlib.suppress(RuntimeError):
             async with db.write("rolled back") as unit:
-                await queue.submit(unit, "rolled-back", "1")
+                await queue.submit(unit, declared("rolled-back"), "1")
                 raise RuntimeError
         await submit(db, "committed", "1")
         async with asyncio.timeout(WAIT):
@@ -1556,7 +1629,7 @@ async def test_a_submission_and_a_retirement_have_an_order_and_serve_supersedes_
             lambda: waiting_on_a_lock(conn, "DELETE FROM workers"), "the retirement to wait"
         )
         assert not retiring.done()
-        await queue.submit(unit, "command:test", "1")
+        await queue.submit(unit, declared("command:test"), "1")
     await retiring
     async with db.write("test: after it retired") as unit:
         assert not await queue.served_here(unit, "command:test", LONG)

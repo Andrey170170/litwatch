@@ -14,7 +14,6 @@ import psycopg
 import pytest
 from psycopg.abc import Params
 
-from litwatch.core import work as work_core
 from litwatch.core.work import (
     NEVER,
     Child,
@@ -35,6 +34,7 @@ from tests.sessions import Session, in_read, sibling, staged
 from tests.working import (
     SHORT,
     WAIT,
+    declared,
     item,
     passed,
     serving,
@@ -45,10 +45,11 @@ from tests.working import (
 )
 
 PARENT = "test:parent"
-A, B = "test:a", "test:b"  # the children's kinds, each its own admission
+A, B = "test:a", "test:b"  # the children's kinds, each holding itself
+PARENT_WORK, A_WORK, B_WORK = declared(PARENT), declared(A), declared(B)
 # The statement with which the unit that ends a child waits for its parent's row (`_fan_in`).
 FAN_IN = "SELECT 1 FROM work_items WHERE id = $1 FOR NO KEY UPDATE"
-LANE_LOCK = "SELECT 1 FROM lanes"  # a claim waiting for another in its lane (`queue.take`)
+CLAIM_LOCK = "SELECT 1 FROM work_claims"  # a claim waiting for another (`queue.take`)
 WINDOW = (datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC))  # a harvest's
 
 
@@ -61,14 +62,14 @@ class Killed(BaseException):  # noqa: N818 - a death, simulated
 
 
 async def two_steps(turn: Turn) -> dict[str, Any]:
-    a = await turn.step("a", {"n": 1}, kind=A)
-    b = await turn.step("b", {"n": 2}, kind=B)
+    a = await turn.step("a", {"n": 1}, work=A_WORK)
+    b = await turn.step("b", {"n": 2}, work=B_WORK)
     return {"a": [a.outcome, a.result, a.error], "b": [b.outcome, b.result]}
 
 
 async def both(turn: Turn) -> list[str | None]:
-    a = await turn.submit("a", {}, kind=A)
-    b = await turn.submit("b", {}, kind=B)
+    a = await turn.submit("a", {}, work=A_WORK)
+    b = await turn.submit("b", {}, work=B_WORK)
     return [c.outcome for c in await turn.wait("both", [a, b])]
 
 
@@ -77,39 +78,39 @@ def deadline(turn: Turn) -> datetime:
 
 
 async def first_then_next(turn: Turn) -> dict[str, str | None]:
-    first = await turn.step("first", {}, kind=A, deadline=deadline(turn))
-    then = await turn.step("then", {}, kind=B)
+    first = await turn.step("first", {}, work=A_WORK, deadline=deadline(turn))
+    then = await turn.step("then", {}, work=B_WORK)
     return {"first": first.outcome, "then": then.outcome}
 
 
 async def on_time_or_late(turn: Turn) -> str:
-    a = await turn.step("a", {}, kind=A, deadline=deadline(turn))
-    after = await turn.step("late" if a.outcome is None else "on time", {}, kind=B)
+    a = await turn.step("a", {}, work=A_WORK, deadline=deadline(turn))
+    after = await turn.step("late" if a.outcome is None else "on time", {}, work=B_WORK)
     return after.key
 
 
 async def both_by(turn: Turn) -> list[str | None]:
-    a = await turn.submit("a", {}, kind=A)
-    b = await turn.submit("b", {}, kind=B)
+    a = await turn.submit("a", {}, work=A_WORK)
+    b = await turn.submit("b", {}, work=B_WORK)
     return [c.outcome for c in await turn.wait("both", [a, b], deadline=deadline(turn))]
 
 
 async def in_flight_by(turn: Turn) -> list[list[Any]]:
-    a = await turn.submit("a", {}, kind=A)
-    b = await turn.submit("b", {}, kind=B)
+    a = await turn.submit("a", {}, work=A_WORK)
+    b = await turn.submit("b", {}, work=B_WORK)
     got = await turn.wait("both", [a, b], deadline=deadline(turn))
     return [[c.outcome, c.in_flight] for c in got]
 
 
 async def looked_late(turn: Turn) -> str | None:
     """Looks again at `a`, ended, past a deadline that has passed already."""
-    a = await turn.step("a", {}, kind=A)
+    a = await turn.step("a", {}, work=A_WORK)
     (looked,) = await turn.wait("look", [a], deadline=deadline(turn))
     return looked.outcome
 
 
 async def at_once(turn: Turn) -> str:
-    a = await turn.step("a", {}, kind=A)
+    a = await turn.step("a", {}, work=A_WORK)
     await turn.wait("nothing", [])
     await turn.wait("a again", [a])
     return "done"
@@ -137,27 +138,27 @@ async def done_inline(turn: Turn) -> str | None:
 async def probe(turn: Turn) -> list[list[Any]]:
     """Waits on the children of kind `A` still open as it reaches the wait: none, on a replay
     after `a` ended."""
-    await turn.submit("a", {}, kind=A)
+    await turn.submit("a", {}, work=A_WORK)
     still_open = [
         c
         for c in await queue.children(turn.unit, turn.item.id)
         if c.kind == A and c.outcome is None
     ]
     got = await turn.wait("cutoff", still_open, deadline=deadline(turn))
-    await turn.step("after", {}, kind=B)
+    await turn.step("after", {}, work=B_WORK)
     return [[c.id, c.outcome] for c in got]
 
 
 async def releasing(turn: Turn) -> str:
-    await turn.step("a", {}, kind=A)
+    await turn.step("a", {}, work=A_WORK)
     await jobs_store.release(turn.unit)  # the nightly's last turn, under its `tonight` lock
     return "released"
 
 
 async def counted(turn: Turn) -> int:
     run_id = await turn.run("test", WINDOW)
-    a = await turn.step("a", {}, kind=A)
-    b = await turn.step("b", {}, kind=B)
+    a = await turn.step("a", {}, work=A_WORK)
+    b = await turn.step("b", {}, work=B_WORK)
     await runs.finish(turn.unit, run_id, counts={"papers": a.result["papers"] + b.result["papers"]})
     return run_id
 
@@ -165,8 +166,8 @@ async def counted(turn: Turn) -> int:
 async def breaking(turn: Turn) -> None:
     """Opens its run and steps `a`; once `a` ended, submits `b` and fails for good."""
     await turn.run("test", WINDOW)
-    await turn.step("a", {}, kind=A)
-    await turn.submit("b", {}, kind=B)
+    await turn.step("a", {}, work=A_WORK)
+    await turn.submit("b", {}, work=B_WORK)
     raise TerminalError("the night cannot go on", cost=Decimal("0.25"))
 
 
@@ -180,9 +181,20 @@ async def finishing(turn: Turn, error: Exception) -> None:
 # -- helpers ---------------------------------------------------------------------------------------
 
 
-async def submit_parent(db: DatabaseGate, key: str = "1", **kwargs: Any) -> WorkItem:
+async def submit_parent(
+    db: DatabaseGate,
+    key: str = "1",
+    *,
+    admission: str | None = None,
+    priority: int = 0,
+    lane: Lane | None = None,
+    **kwargs: Any,
+) -> WorkItem:
+    """Submit a parent of a test class that holds `admission` (by default its kind) exclusive,
+    at `priority`, in `lane` (by default the owner's)."""
+    work = declared(PARENT, holds=admission, priority=priority, lane=lane)
     async with db.write("submit a parent") as unit:
-        return await queue.submit(unit, PARENT, key, turns=True, **kwargs)
+        return await queue.submit(unit, work, key, turns=True, **kwargs)
 
 
 async def run_turn(gate: WorkGate, taken: WorkItem, body: Body, **kwargs: Any) -> None:
@@ -513,17 +525,16 @@ async def test_a_parent_holding_its_admission_across_turns_blocks_a_second_while
     the first, once started, holds the admission between its turns and through a restart, so
     its child runs in the lane and the second waits until the first has ended. A parent
     between turns takes no room in its lane."""
-    monkeypatch.setitem(work_core._LANES, PARENT, Lane.NIGHTLY)
-    monkeypatch.setitem(work_core._LANES, A, Lane.NIGHTLY)
+    nightly_child = declared(A, lane=Lane.NIGHTLY)
 
     async def one_step(turn: Turn) -> str | None:
-        return (await turn.step("c", {}, kind=A)).outcome
+        return (await turn.step("c", {}, work=nightly_child)).outcome
 
     gate = WorkGate(db, lease=SHORT)
     kinds = [PARENT, A]
-    first = await submit_parent(db, "first", admission="nightly")
+    first = await submit_parent(db, "first", admission="nightly", lane=Lane.NIGHTLY)
     await turn(gate, one_step)
-    second = await submit_parent(db, "second", admission="nightly", priority=-1)
+    second = await submit_parent(db, "second", admission="nightly", priority=-1, lane=Lane.NIGHTLY)
     child = await take(gate, kinds)
     assert child is not None and child.kind == A
     assert await take(gate, kinds) is None  # the lane is full; the second is held back anyway
@@ -768,7 +779,7 @@ async def test_a_parent_resubmitted_while_its_turn_runs_keeps_turns_in_its_succe
     taken = await take(gate, [PARENT])
     assert taken is not None
     async with db.write("asked again") as unit:
-        await queue.submit(unit, PARENT, parent.key, turns=True)
+        await queue.submit(unit, PARENT_WORK, parent.key, turns=True)
     await end_in(gate, taken)
     row = await (
         await conn.execute(
@@ -788,7 +799,7 @@ async def test_a_child_adopted_during_the_turn_that_first_waits_on_it_is_answere
     parent = await submit_parent(db)
 
     async def adopting_late(turn: Turn) -> list[int]:
-        await queue.submit(turn.unit, A, "late", parent=turn.item.id)
+        await queue.submit(turn.unit, A_WORK, "late", parent=turn.item.id)
         adopted = [c for c in await queue.children(turn.unit, turn.item.id) if c.kind == A]
         past = datetime.now(UTC) - timedelta(hours=1)
         return [c.id for c in await turn.wait("late", adopted, deadline=past)]
@@ -813,7 +824,7 @@ async def test_a_wait_first_reached_after_its_turn_ended_the_child_answers_it_en
     gate = WorkGate(db)
     parent = await submit_parent(db)
     async with db.write("adopt") as unit:
-        await queue.submit(unit, A, "pass", parent=parent.id)
+        await queue.submit(unit, A_WORK, "pass", parent=parent.id)
     await turn(gate, done_inline)
     found = await item(conn, parent.id)
     assert (found.outcome, found.result) == (Outcome.DONE, "done")
@@ -828,7 +839,7 @@ async def test_a_wait_held_when_its_turn_began_is_released_by_the_child_that_tur
     gate = WorkGate(db)
     parent = await submit_parent(db)
     async with db.write("adopt") as unit:
-        await queue.submit(unit, A, "pass", parent=parent.id)
+        await queue.submit(unit, A_WORK, "pass", parent=parent.id)
 
     async def waits_first(turn: Turn) -> str | None:
         (adopted,) = await adopted_of(turn)
@@ -853,7 +864,7 @@ async def test_a_turn_settles_beside_a_unit_adopting_one_child_and_ending_anothe
     gate = WorkGate(db)
     parent = await submit_parent(db)
     async with db.write("adopt") as unit:
-        await queue.submit(unit, A, "first", parent=parent.id)
+        await queue.submit(unit, A_WORK, "first", parent=parent.id)
     await turn(gate, adopting)
     first = await take(gate, [A])
     assert first is not None
@@ -867,7 +878,7 @@ async def test_a_turn_settles_beside_a_unit_adopting_one_child_and_ending_anothe
 
     async def produce() -> None:
         async with gate._write("adopt and end") as unit:
-            await queue.submit(unit, A, "second", parent=parent.id)
+            await queue.submit(unit, A_WORK, "second", parent=parent.id)
             assert await queue.end(unit, first, Outcome.DONE)
 
     turning = asyncio.create_task(turn(gate, held))
@@ -891,12 +902,12 @@ async def test_a_wait_follows_an_adopted_child_resubmitted_while_it_runs(conn: S
     gate = WorkGate(db)
     parent = await submit_parent(db)
     async with db.write("adopt") as unit:
-        await queue.submit(unit, A, "pass", parent=parent.id)
+        await queue.submit(unit, A_WORK, "pass", parent=parent.id)
     await turn(gate, adopting)
     first = await take(gate, [A])
     assert first is not None
     async with db.write("asked again") as unit:
-        await queue.submit(unit, A, "pass")
+        await queue.submit(unit, A_WORK, "pass")
     await end_in(gate, first)
     (successor,) = [
         r["id"]
@@ -998,8 +1009,8 @@ async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_
     conn: Session, db
 ):
     """Another process claims parent `first` and, in the same transaction, sends it back to
-    pending, as its first turn does; this claim, which chose `second` before that committed,
-    waits for the lane, then finds the admission held and claims nothing."""
+    pending, as its first turn does; this claim waits for the claim lock, then finds what
+    `first` holds held, between its turns, and claims nothing."""
     gate = WorkGate(db)
     first = await submit_parent(db, "first", admission="once")
     second = await submit_parent(db, "second", admission="once")
@@ -1009,7 +1020,7 @@ async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_
             assert peers is not None and peers.id == first.id
             assert await queue.again(staged(other), peers, NEVER)
             mine = asyncio.create_task(take(gate, [PARENT]))
-            await until(lambda: waiting_on_a_lock(conn, LANE_LOCK), "the claim waits for the lane")
+            await until(lambda: waiting_on_a_lock(conn, CLAIM_LOCK), "the claim waits")
         async with asyncio.timeout(WAIT):
             assert await mine is None
     found = await item(conn, second.id)

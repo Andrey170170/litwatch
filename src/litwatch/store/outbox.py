@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 from psycopg.types.json import Jsonb
 
 from litwatch.core import Event
+from litwatch.core.work import DELIVERY as DELIVERY_WORK
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
 from litwatch.store.text import stored
@@ -141,7 +142,7 @@ async def wake(unit: WriteUnit, name: str, *, at: datetime | None = None) -> Non
     ).fetchone()
     if at is None and row is not None:
         at = row["backoff"]
-    await work.submit(unit, DELIVERY, name, admission=f"deliver:{name}", not_before=at)
+    await work.submit(unit, DELIVERY_WORK, name, not_before=at)
 
 
 async def unwoken(unit: ReadUnit, names: list[str]) -> list[str]:

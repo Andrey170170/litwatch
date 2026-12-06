@@ -26,7 +26,8 @@ from typer.testing import CliRunner
 from litwatch import cli
 from litwatch.api import app as app_module
 from litwatch.config import Config, Models, RoleConfig
-from litwatch.core.work import ItemState, Outcome, WorkItem
+from litwatch.core import work as classes
+from litwatch.core.work import TEXT_AUTOMATIC, ItemState, Outcome, WorkItem
 from litwatch.gates.work import WorkGate
 from litwatch.integrations import archive as archive_integration
 from litwatch.jobs import commands
@@ -437,7 +438,7 @@ async def test_an_evaluation_rerun_follows_its_item_while_it_still_runs(
 
 
 async def test_work_follow_is_for_a_commands_item_only(conn: Session, db, tmp_path, monkeypatch):
-    other = await in_write(conn, queue.submit, "fulltext", "1")
+    other = await in_write(conn, queue.submit, TEXT_AUTOMATIC, "1")
     result = await command(conn, tmp_path, monkeypatch, "work", "follow", str(other.id))
     assert result.exit_code != 0 and f"no command's work item {other.id}" in result.output
 
@@ -503,7 +504,7 @@ async def test_a_replay_resumed_follows_its_open_item_before_it_estimates(
     monkeypatch.setattr(replay, "resume", resume)
     async with served(db, Config()):
         detached = await in_write(
-            conn, queue.submit, "command:replay", "41", scope={"eval_run_id": 41}
+            conn, queue.submit, classes.command("replay"), "41", scope={"eval_run_id": 41}
         )
 
         async def running() -> bool:
@@ -631,7 +632,7 @@ async def test_a_follower_waits_out_a_lost_database_from_where_it_was(
     result once, and so does the wait for a `serve`."""
     import psycopg  # noqa: PLC0415
 
-    submitted = await in_write(conn, queue.submit, "command:ping", "k")
+    submitted = await in_write(conn, queue.submit, classes.command("ping"), "k")
     for text in ("one", "two"):
         await conn.execute(
             "INSERT INTO work_results (work_id, body) VALUES (%s, %s)",
@@ -916,7 +917,7 @@ async def test_an_evaluation_with_no_serve_still_drains_what_its_items_answered(
     )
     out = tmp_path / "runs"
     path = out / "decider.jsonl"
-    item = await in_write(conn, queue.submit, "command:classify", "old")
+    item = await in_write(conn, queue.submit, classes.command("classify"), "old")
     answer = classify.Result(paper_id=pid, request=asked).model_dump_json()
     await conn.execute(
         "INSERT INTO work_results (work_id, body) VALUES (%s, %s)",
@@ -966,7 +967,7 @@ async def test_ladders_with_no_serve_and_the_archive_down_still_drains_what_its_
     row = ladders.Row(set="quality", role="judge", case=case, paper="2610.09999",
                       candidate="own", model="anthropic:a/own", request="r", outcome="answered",
                       cost=0.2, reserved=0.5, attempt="a1")  # fmt: skip
-    item = await in_write(conn, queue.submit, "command:ladders", "old")
+    item = await in_write(conn, queue.submit, classes.command("ladders"), "old")
     for to, line in (
         (ladders.PENDING, json.dumps(reserved)),
         ("judge.jsonl", row.model_dump_json()),
@@ -1035,7 +1036,7 @@ async def test_ctrl_c_on_work_follow_of_an_item_no_command_owns_asks_nothing(
     async def cut(*args, **kwargs):
         raise KeyboardInterrupt
 
-    item = await in_write(conn, queue.submit, "fulltext", "1")
+    item = await in_write(conn, queue.submit, TEXT_AUTOMATIC, "1")
     monkeypatch.setattr(cli, "_follow", cut)
     result = await command(conn, tmp_path, monkeypatch, "work", "follow", str(item.id), input="y\n")
     assert isinstance(result.exception, SystemExit), result.output
