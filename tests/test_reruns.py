@@ -1868,6 +1868,65 @@ async def test_a_class_rerun_chunk_tried_again_after_its_progress_was_lost_write
     assert (await job_of(conn, job))["counts"]["graded"] == 2  # its passes then wait
 
 
+async def test_a_class_rerun_judged_before_its_class_is_retired_finishes_its_passes(
+    conn: Session, db, models
+):
+    """A class re-run of Agents over A, classified into Faithfulness, grades it central there,
+    and the Brief it queues is the job's. Agents' class is retired once the judging is done:
+    the job is not failed; it works its Brief under its ceiling and ends done, the pass its
+    own."""
+    await classify_priced(conn)
+    await analysed(conn, "incremental", A.id)
+    await answered(conn, A, FAITH.slug, **{FAITH.slug: 0.9})
+    for role in ("judge", "check"):
+        models.scripted.fits[(role, A.title)] = {"reason": "On the subject.", "fit": "central"}
+    job = await class_rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
+    assert await step(w)  # the judging
+    assert (await text_pass(conn))["job_id"] == job
+    tree = await live_tree(conn)
+    retired = Taxonomy(
+        classes=[c for c in tree.classes if c.slug != AGENTS.slug],
+        topics=[t for t in tree.topics if t.slug != AGENTS.slug],
+    )
+    await settling.save_taxonomy(conn, retired)
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["briefs_written"]) == ("done", None, 1)
+    brief = await text_pass(conn)
+    assert (brief["state"], brief["job_id"]) == ("done", job)
+
+
+async def test_a_class_rerun_takes_a_topic_held_from_earlier_text_only_until_it_is_graded(
+    conn: Session, db, models
+):
+    """C's second text, in Agents only, was graded by the night for Agents and, held from its
+    first text's related, for Faithfulness (none). Faithfulness' rubric is edited: a class re-run
+    of Agents grades nothing, as the nightly would not, for the held topic has a verdict on the
+    current text and C's memberships do not reach it."""
+    await classify_priced(conn)
+    await conn.execute("UPDATE papers SET revision = 2 WHERE id = %s", (C.id,))
+    second = C.model_copy(update={"revision": 2})
+    await answered(conn, second, AGENTS.slug, agents=0.9)
+    for topic, version, revision, fit in (
+        (FAITH.slug, FAITH.version, 1, "related"),
+        (FAITH.slug, FAITH.version, 2, "none"),
+        (AGENTS.slug, AGENTS.version, 2, "related"),
+    ):
+        v = Verdict(
+            paper_id=C.id, topic=topic, topic_version=version, paper_revision=revision,
+            fit=Fit(fit), reason="r", opinions={},
+        )  # fmt: skip
+        await in_write(conn, verdicts_store.add, v)
+    await edited(conn, FAITH, rubric="A method or benchmark for detecting such mismatch at scale.")
+    job = await class_rerun(conn, AGENTS.slug, [C.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("judge") == [] and models.sent("check") == []
+    assert models.sent("field_grade") == []
+    done = await job_of(conn, job)
+    assert (done["state"], done["counts"]["graded"]) == ("done", 1)
+
+
 async def test_try_again_on_a_stale_class_rerun_is_a_fresh_offer_and_a_retired_class_says_so(
     conn: Session, db, models
 ):

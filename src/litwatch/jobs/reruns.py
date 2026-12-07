@@ -246,12 +246,17 @@ def edited_since(job: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) ->
     its results would be under two versions. A topic re-run's topic; a class re-run's
     fingerprint (`stale`). The editor offers a re-run of the new one."""
     scope = job["scope"]
-    left = job["done"] < len(scope["papers"]) or bool(job.get("deferred"))
+    left = _judging(job)
     if "class" in scope:
         return left and stale(scope, tree, thresholds)
     topic = tree.topic(scope["topic"])
     made = scope.get("version")
     return left and made is not None and topic is not None and made != topic.version
+
+
+def _judging(job: dict[str, Any]) -> bool:
+    """Whether the re-run's judging remains: papers past its cursor, or kept (`deferred`)."""
+    return job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
 
 
 def stale(scope: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
@@ -263,10 +268,13 @@ def stale(scope: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool
 
 def gone(job: dict[str, Any], tree: Taxonomy | None, thresholds: Thresholds) -> str | None:
     """Why the re-run can no longer run, or None: its topic is no longer followed and active,
-    its class no longer in the tree, or what it judges under was edited (`edited_since`)."""
+    its class no longer in the tree while its judging remains (one judged works the text passes
+    it queued, under its ceiling), or what it judges under was edited (`edited_since`)."""
     scope = job["scope"]
     if "class" in scope:
-        if tree is None or scope["class"] not in {c.slug for c in tree.classes}:
+        if tree is None:
+            return RETIRED
+        if scope["class"] not in {c.slug for c in tree.classes} and _judging(job):
             return RETIRED
         if edited_since(job, tree, thresholds):
             return STALE

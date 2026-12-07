@@ -293,11 +293,14 @@ async def reached(conn: ReadUnit, tree: Taxonomy, ids: list[str]) -> list[tuple[
     (`core.grading.grading_topics`), and those a miss was reported for, whose latest verdict on
     its current text is not under the topic's current version (none, or one under another), as
     (paper, topic): every topic it reaches, the class's own or not, is graded under the topic as
-    it is."""
+    it is. A topic held from an earlier text (`held`, pipeline.md, section 8) leads to it only
+    until that topic has a verdict on its current text, as the nightly's first pass on the text
+    alone takes it (`due`)."""
     active = {t.slug: t.version for t in tree.topics if t.status == Status.ACTIVE}
     found = []
     for row in await store.reach(conn, ids):
-        should = grading_topics(tree, row["memberships"], row["held"]) | set(row["missed"])
+        held = set(row["held"]) - row["versions"].keys()
+        should = grading_topics(tree, row["memberships"], held) | set(row["missed"])
         owed = [s for s in should & active.keys() if row["versions"].get(s) != active[s]]
         found += [(row["paper_id"], s) for s in sorted(owed)]
     return found

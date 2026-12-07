@@ -754,8 +754,9 @@ section 6's leases).
   or is and its memberships were not derived under `rules` (derived again from the stored answer, no call,
   `classification.rederive`; one by hand, with no answer, has its keyword check alone redone), the rules each
   classification's memberships came from recorded on it (`classifications.rules`, migration 0062); or a topic its
-  memberships reach (an active topic they lead to, or one a miss names, the class's own or any other) has no verdict
-  on its current text under the topic's current version (`grading.reached`). Results are recorded once: a
+  memberships reach (an active topic they lead to, or one a miss names, the class's own or any other; one held from
+  an earlier text only until it has a verdict on the current one, as the nightly's first pass takes it) has no
+  verdict on its current text under the topic's current version (`grading.reached`). Results are recorded once: a
   classification once per tree (`classification.record(versioned=True)`), a derivation only while still owed, a
   verdict once per topic version (`grading.record(versioned=True)`); a chunk tried again after its progress was lost
   writes nothing twice. A failed call records nothing and is the job's (`classification_failed`,
@@ -770,7 +771,8 @@ section 6's leases).
   failed class re-run whose pin is no longer the tree's is not a move: its row's action is `offer`, which opens the
   class's offer afresh under the row on Jobs, ticked with its scopes and dates, the owner seeing the new count and
   ceiling (`POST /jobs/{id}/again` answers 409 for one, as it would fail at once); one whose class is gone offers
-  nothing and says so (`reruns.RETIRED`). The night's deferral, D3's step Services and resume are as for a topic
+  nothing and says so (`reruns.RETIRED`). A class retired while the judging remains fails the job so; once the
+  judging is done, the job finishes the text passes it queued, under its ceiling. The night's deferral, D3's step Services and resume are as for a topic
   re-run.
 - The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
   `topic` names its class, and the page calls it a Class re-run.
