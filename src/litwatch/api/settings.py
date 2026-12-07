@@ -236,7 +236,8 @@ class YamlIn(BaseModel):
 
 
 class Imported(BaseModel):
-    """What an import changed, by slug, and how many papers it queued to re-sort."""
+    """What an import changed, by slug, whether it put the classes or the topics in another
+    order, and how many papers it queued to re-sort."""
 
     classes: int
     topics: int
@@ -244,6 +245,8 @@ class Imported(BaseModel):
     retired_classes: list[str]
     revised_topics: list[str]
     unfollowed_topics: list[str]
+    classes_reordered: bool
+    topics_reordered: bool
     resorting: int
 
 
@@ -255,7 +258,7 @@ async def import_taxonomy(body: YamlIn, db: Db) -> Imported:
     settle again by the `settle` item, where the CLI's import settles them itself. 422 with
     every problem when the file is not a valid taxonomy."""
     try:
-        tree = seeds.taxonomy_from_spec(yaml.safe_load(body.text) or {})
+        tree = seeds.taxonomy_from_text(body.text)
     except ValidationError as exc:
         # As one line, for the toast that says it.
         problems = (
@@ -273,6 +276,8 @@ async def import_taxonomy(body: YamlIn, db: Db) -> Imported:
         retired_classes=saved.retired_classes,
         revised_topics=saved.revised_topics,
         unfollowed_topics=saved.unfollowed_topics,
+        classes_reordered=saved.classes_reordered,
+        topics_reordered=saved.reordered,
         resorting=queued,
     )
 

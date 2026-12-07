@@ -547,18 +547,19 @@ def _holds(unit: WriteUnit, lock: str | tuple[str, str]) -> None:
 
 async def open_rerun(unit: WriteUnit, scope: dict[str, Any]) -> dict[str, Any] | None:
     """The newest re-run not ended (not run, on tonight's run, queued or running) with the
-    same topic version (a class re-run: class and tree version), scopes and date range as
-    `scope`, its row locked: one asked for again after a lost reply. The version is the one it
-    judges under; the revision beside it only names it. The unit holds the topic's or class's
-    re-run lock (`("rerun", slug)`), so two asking at once make one."""
+    same topic version (a class re-run: class, tree and active topics' versions), scopes and
+    date range as `scope`, its row locked: one asked for again after a lost reply. The version
+    is the one it judges under; the revision beside it only names it. The unit holds the
+    topic's or class's re-run lock (`("rerun", slug)`), so two asking at once make one."""
     _holds(unit, ("rerun", scope.get("topic") or scope["class"]))
-    keys = ("topic", "version", "class", "taxonomy", "scopes", "since", "until")
+    keys = ("topic", "version", "class", "taxonomy", "grading", "scopes", "since", "until")
     same = {k: scope.get(k) for k in keys}
     return await (
         await unit.execute(
             "SELECT * FROM jobs WHERE kind = 'rerun' AND state = ANY(%s) "
             "AND jsonb_build_object('topic', scope -> 'topic', 'version', scope -> 'version', "
             "'class', scope -> 'class', 'taxonomy', scope -> 'taxonomy', "
+            "'grading', scope -> 'grading', "
             "'scopes', scope -> 'scopes', 'since', scope -> 'since', 'until', scope -> 'until') "
             "= %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
             ([*NOT_RUN, *ACTIVE], Jsonb(same)),

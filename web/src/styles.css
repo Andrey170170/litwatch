@@ -897,6 +897,7 @@ a.nt:hover { text-decoration: underline; }
 .phone .sess .fv { display: none; }
 .phone .sess[data-sub] { grid-template-columns: 56px minmax(0, 1fr) 10px; }
 /* a text field in a form */
+fieldset.form { border: 0; padding: 0; margin: 0; min-width: 0; }
 .tin { display: block; width: 100%; border: 1px solid var(--line); background: var(--bg); padding: 6px 9px; font-size: 13.5px; line-height: 1.5; resize: vertical; }
 .tin:focus { outline: 0; border-color: var(--acc); }
 .tin.one { min-height: 0; }
@@ -951,6 +952,7 @@ button.car::before { content: ""; border: 5px solid transparent; border-left: 6p
 button.car.open::before { transform: rotate(90deg); }
 button.car:hover { color: var(--fg); background: var(--line2); }
 .crow .nm { flex: 1; min-width: 0; padding: 8px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.crow .crb { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; text-align: left; }
 .crow .mem { width: 80px; text-align: right; }
 .phone .crow .mem { display: none; }
 .phone .crow.d1 { padding-left: 12px; }
@@ -988,7 +990,7 @@ button.car:hover { color: var(--fg); background: var(--line2); }
 
 /* the phone, last so these win over the base rules: every control is at least 40px tall (DESIGN.md, "Every control has a hit area of at least 40 px") */
 @media (max-width: 55.99rem) {
-  :is(button.shh, .btn, .agrid > *, .fchip, .sortseg button, .tf, .rseg, .fitseg .seg, .why button, .sheet .srow button, .sheet .srow input, .trow .grip, .crow .car, .crow .nm, .cpk button, .kw, .sess, .tile, .setlist .it, .calprog button, .drawer .nav .it) { min-height: 40px; }
+  :is(button.shh, .btn, .agrid > *, .fchip, .sortseg button, .tf, .rseg, .fitseg .seg, .why button, .sheet .srow button, .sheet .srow input, .trow .grip, .crow .car, .crow .crb, .cpk button, .kw, .sess, .tile, .setlist .it, .calprog button, .drawer .nav .it) { min-height: 40px; }
   /* a digest's one-line paper or Mark row: 40px tall, its line centred; a two-line one keeps its height */
   :is(.row.dpr, .row.drow) { min-height: 40px; align-content: center; }
   .sws button { width: 40px; height: 40px; }

@@ -369,8 +369,8 @@ export function classSavedLine(resorting: number): string {
   return resorting > 0 ? resortLine(resorting) : "Saved. It applies to papers classified from now on.";
 }
 
-/** What an import changed, in a line: the classes and topics revised, retired or unfollowed, and the papers it
- * re-sorts. */
+/** What an import changed, in a line: the classes and topics revised, retired or unfollowed, put in another
+ * order, and the papers it re-sorts. */
 export function importLine(i: Schemas["Imported"]): string {
   const n = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
   const changes = [
@@ -378,6 +378,8 @@ export function importLine(i: Schemas["Imported"]): string {
     i.retired_classes.length && `${n(i.retired_classes.length, "class", "classes")} retired`,
     i.revised_topics.length && `${n(i.revised_topics.length, "topic")} revised`,
     i.unfollowed_topics.length && `${n(i.unfollowed_topics.length, "topic")} unfollowed`,
+    i.classes_reordered && "the classes in another order",
+    i.topics_reordered && "the topics in another order",
   ].filter(Boolean);
   const resort = i.resorting > 0 ? ` Re-sorting ${n(i.resorting, "paper")}.` : "";
   return changes.length ? `Imported: ${changes.join(", ")}.${resort}` : `Imported; nothing changed.${resort}`;

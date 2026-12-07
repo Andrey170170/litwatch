@@ -89,13 +89,14 @@ export function TaxonomyPage() {
                   ) : (
                     <span className="car" />
                   )}
-                  <button className="nm" onClick={() => setOpen(on ? null : r.cls.slug)} aria-expanded={on}>
-                    {r.cls.name}
+                  {/* The rest of the row is one button that opens the class's editor; the caret folds. */}
+                  <button className="crb" onClick={() => setOpen(on ? null : r.cls.slug)} aria-expanded={on}>
+                    <span className="nm">{r.cls.name}</span>
+                    {topic && <Badge topic={{ name: r.cls.name, depth: topic.depth, monogram: topic.monogram, colour: topic.colour }} size="sm" />}
+                    <Resorting stats={stats.data} slugs={[r.cls.slug]} />
+                    <span className="mono faint mem">{stats.data ? (stats.data.members[r.cls.slug] ?? 0).toLocaleString("en") : ""}</span>
+                    <span className={`mono th${r.cls.threshold == null ? " faint" : ""}`}>{th}</span>
                   </button>
-                  {topic && <Badge topic={{ name: r.cls.name, depth: topic.depth, monogram: topic.monogram, colour: topic.colour }} size="sm" />}
-                  <Resorting stats={stats.data} slugs={[r.cls.slug]} />
-                  <span className="mono faint mem">{stats.data ? (stats.data.members[r.cls.slug] ?? 0).toLocaleString("en") : ""}</span>
-                  <span className={`mono th${r.cls.threshold == null ? " faint" : ""}`}>{th}</span>
                 </div>
                 {on && <ClassEditor key={r.cls.slug} cls={r.cls} followed={!!topic} onClose={() => setOpen(null)} />}
               </div>

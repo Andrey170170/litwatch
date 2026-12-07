@@ -147,31 +147,36 @@ async def current(unit: ReadUnit, paper_id: str) -> dict[str, Any] | None:
 async def recorded(
     unit: ReadUnit, paper_id: str, revision: int, taxonomy_revision: str | None = None
 ) -> bool:
-    """Whether the paper's text at `revision` has a classification, under the tree's
-    `taxonomy_revision` when given (a class re-run's): a step's write that finds one, under the
-    paper's lock, records nothing (another job's step recorded first)."""
+    """Whether the paper's text at `revision` has a classification; with `taxonomy_revision` (a
+    class re-run's), whether its newest is under that tree: one under it before and another
+    since (A, then B, then A again) is classified again. A step's write that finds one, under
+    the paper's lock, records nothing (another job's step recorded first)."""
     row = await (
         await unit.execute(
-            "SELECT 1 FROM classifications WHERE paper_id = %s AND paper_revision = %s "
-            "AND (%s::text IS NULL OR taxonomy_revision = %s) LIMIT 1",
-            (paper_id, revision, taxonomy_revision, taxonomy_revision),
+            "SELECT taxonomy_revision FROM classifications WHERE paper_id = %s "
+            "AND paper_revision = %s ORDER BY id DESC LIMIT 1",
+            (paper_id, revision),
         )
     ).fetchone()
-    return row is not None
+    if row is None:
+        return False
+    return taxonomy_revision is None or row["taxonomy_revision"] == taxonomy_revision
 
 
 async def under(
     unit: ReadUnit, paper_ids: list[str], taxonomy_revision: str, *, classified: bool = True
 ) -> list[str]:
-    """The papers of `paper_ids`, not dropped, whose current text has a classification under
-    the tree's `taxonomy_revision` (`Taxonomy.classes_version`), in id order: those a class
-    re-run has classified; without `classified`, those it has not."""
+    """The papers of `paper_ids`, not dropped, whose current text's newest classification is
+    under the tree's `taxonomy_revision` (`Taxonomy.classes_version`), in id order: those a class
+    re-run has classified; without `classified`, those it has still to classify (none yet, or
+    the newest under another tree)."""
     rows = await (
         await unit.execute(
-            "SELECT p.id FROM papers p WHERE p.id = ANY(%s) AND NOT p.dropped AND %s = EXISTS "
-            "(SELECT 1 FROM classifications c WHERE c.paper_id = p.id "
-            "AND c.paper_revision = p.revision AND c.taxonomy_revision = %s) ORDER BY p.id",
-            (paper_ids, classified, taxonomy_revision),
+            "SELECT p.id FROM papers p LEFT JOIN LATERAL (SELECT c.taxonomy_revision "
+            "FROM classifications c WHERE c.paper_id = p.id AND c.paper_revision = p.revision "
+            "ORDER BY c.id DESC LIMIT 1) c ON true WHERE p.id = ANY(%s) AND NOT p.dropped "
+            "AND (c.taxonomy_revision IS NOT DISTINCT FROM %s) = %s ORDER BY p.id",
+            (paper_ids, taxonomy_revision, classified),
         )
     ).fetchall()
     return [r["id"] for r in rows]

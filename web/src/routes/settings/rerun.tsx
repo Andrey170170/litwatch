@@ -77,6 +77,7 @@ export function RerunOffer({ of = "topic", slug, line, onDone }: { of?: RerunOf;
       })}
       <Failed q={offer} what="the re-run's counts" />
       {resorting && <div className="ofn">Re-sorting the {of}'s papers: the counts are read again once it is done.</div>}
+      {of === "class" && <div className="ofn">The estimate is of classifying them again; the gradings that brings share the ceiling.</div>}
       {o && o.missing.length > 0 && <div className="ofn">No estimate: {o.missing.join(", ")} has no calls to go by yet.</div>}
       {o && o.unpriced.length > 0 && <div className="ofn">No price bound, so not sent under a ceiling: {o.unpriced.join("; ")}.</div>}
       <div className="nact">

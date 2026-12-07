@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { qualityQuery } from "@/api/queries";
-import { freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
+import { type Call, freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
 
 const status = { state: "quiet", papers: 2, awaiting_classification: 0, analysis_failed: 0, ungraded: 0, fulltext_failed: 0, digests_failed: 0 };
 const cls = { slug: "mi", name: "Mech interp", description: "Circuits and features.", parent: null, threshold: null };
@@ -1712,7 +1712,9 @@ describe("The taxonomy write API", () => {
       "POST /api/jobs/reruns": { not_run: [], running: [], failed: [], done: [] },
     });
     renderApp("/settings/taxonomy");
-    await userEvent.click(await screen.findByRole("button", { name: "Mech interp" }));
+    await screen.findByRole("button", { name: /^Mech interp/ });
+    // The rest of the row beside the caret opens the editor: its threshold as well as its name.
+    await userEvent.click(await screen.findByText("0.50"));
     const save = screen.getByRole("button", { name: "Save" });
     expect(save).toBeDisabled();
     const text = screen.getByRole("textbox", { name: "Description" });
@@ -1731,6 +1733,7 @@ describe("The taxonomy write API", () => {
     expect(await screen.findByText("re-sorting")).toHaveClass("st", "running");
     await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/jobs/reruns/offer?class=mi"))).toBe(true));
     expect(screen.getByRole("checkbox", { name: /The class's existing members/ })).toBeInTheDocument();
+    expect(screen.getByText("The estimate is of classifying them again; the gradings that brings share the ceiling.")).toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: "Run · 12 papers ≈ $0.02" }));
     await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ class: "mi", scopes: ["labels", "members"], since: null, until: null, ceiling: 5, run: true }));
     expect(await screen.findByRole("button", { name: "Save" })).toBeDisabled();
@@ -1738,10 +1741,10 @@ describe("The taxonomy write API", () => {
 
   it("imports a YAML file of the tree and says what it changed", async () => {
     viewport(true);
-    const imported = { classes: 1, topics: 1, revised_classes: ["mi"], retired_classes: [], revised_topics: ["mi"], unfollowed_topics: [], resorting: 3 };
+    const imported = { classes: 1, topics: 1, revised_classes: ["mi"], retired_classes: [], revised_topics: ["mi"], unfollowed_topics: [], classes_reordered: false, topics_reordered: false, resorting: 3 };
     const calls = scriptFetch({ ...common, "POST /api/settings/taxonomy/import": imported });
     renderApp("/settings/taxonomy");
-    await screen.findByRole("button", { name: "Mech interp" });
+    await screen.findByRole("button", { name: /^Mech interp/ });
     const yaml = "classes:\n  - slug: mi\n";
     await userEvent.upload(screen.getByLabelText("Taxonomy YAML"), new File([yaml], "taxonomy.yaml", { type: "application/yaml" }));
     await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ text: yaml }));
@@ -1793,5 +1796,58 @@ describe("The taxonomy write API", () => {
     kept = [stale, job];
     renderApp("/settings/topics/mi");
     expect(await screen.findByRole("link", { name: "re-run not run ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+  });
+
+  describe("a move", () => {
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const before = { classes: [cls, probing], topics: [topic] };
+    const moved = { ...topic, class: "probing" };
+    const after = { classes: [cls, { ...probing, description: topic.subject }], topics: [moved] };
+    /** The routes of a move, the taxonomy read after the PUT waiting on `held`. */
+    const script = (held?: Promise<void>) => {
+      const calls: Call[] = scriptFetch({
+        ...common,
+        "GET /api/settings/taxonomy": async () => {
+          if (!calls.some((c) => c.method === "PUT")) return before;
+          await held;
+          return after;
+        },
+        "GET /api/settings/topics/mi/keywords": {},
+        "GET /api/settings/topics/probing/keywords": {},
+        "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+        "PUT /api/settings/topics/mi": { topic: moved, resorting: 1 },
+        "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+      });
+      return calls;
+    };
+
+    it("takes no input while it is saved, so the navigation drops nothing typed", async () => {
+      viewport(true);
+      let release!: () => void;
+      const calls = script(new Promise<void>((r) => (release = r)));
+      renderApp("/settings/topics/mi");
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+      // The PUT answered; its reads are refreshed before the editor moves: the form waits with them.
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "Interests" })).toBeDisabled());
+      release();
+      expect(await screen.findByText("Saved. Re-sorting 1 paper; papers it brings in show ungraded until a re-run grades them.")).toBeInTheDocument();
+    });
+
+    it("opens the destination from the topic saved, not the class's defaults cached before", async () => {
+      viewport(true);
+      script();
+      // The unfollowed class's editor visited first, its read kept as the app keeps it.
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      const { router } = renderApp("/settings/topics/probing", client);
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(probing.description);
+      await router.navigate({ to: "/settings/topics/$slug", params: { slug: "mi" } });
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(topic.subject);
+      expect(screen.getByRole("textbox", { name: "Rubric" })).toHaveValue(topic.rubric);
+    });
   });
 });

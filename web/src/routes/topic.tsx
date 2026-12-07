@@ -29,11 +29,13 @@ export function TopicPage() {
   const reached = useReached(slug);
   // A failed later page or refetch keeps the page and its rows (the shelf offers the retry); only a topic that
   // never loaded is reported here.
-  if (first.isError && !page0)
+  // A topic no longer there (moved to another class, unfollowed) is gone, whatever page was kept.
+  const gone = first.error instanceof ApiError && first.error.status === 404;
+  if (first.isError && (!page0 || gone))
     return (
       <>
         <Back />
-        {first.error instanceof ApiError && first.error.status === 404 ? (
+        {gone ? (
           <div className="empty">No such topic.</div>
         ) : (
           <div className="loadmore">
@@ -74,15 +76,15 @@ export function TopicPage() {
   );
 }
 
-/** What a taxonomy edit re-sorts the topic's papers through: its class and those above it, with the stats that say
- * which re-sort, read again while any does. Once the topic's are settled, its shelves are read again, since the
- * papers in them may have moved. */
+/** What a taxonomy edit re-sorts the topic's papers through: its class, those above it, and those under it, whose
+ * standing it shows a paper at when it has no grade of its own (`store/reading.py`), with the stats that say which
+ * re-sort, read again while any does. Once the topic's are settled, its shelves are read again, since the papers
+ * in them may have moved. */
 function useReached(slug: string) {
   const qc = useQueryClient();
   const stats = useQuery(topicResortingQuery(slug)).data;
   const tree = useQuery(taxonomyQuery).data;
-  const slugs = [slug];
-  for (let c = tree?.classes.find((x) => x.slug === slug); c?.parent; c = tree?.classes.find((x) => x.slug === c!.parent)) slugs.push(c.parent);
+  const slugs = [slug, ...reachedThrough(tree, slug)];
   const resorting = resortChip(stats, slugs) != null;
   const was = useRef(resorting);
   useEffect(() => {
@@ -90,4 +92,17 @@ function useReached(slug: string) {
     was.current = resorting;
   }, [resorting, slug, qc]);
   return { stats, slugs };
+}
+
+/** The classes above `slug` and under it, in the tree. */
+export function reachedThrough(tree: { classes: { slug: string; parent?: string | null }[] } | null | undefined, slug: string): string[] {
+  if (!tree) return [];
+  const parent = new Map(tree.classes.map((c) => [c.slug, c.parent ?? null]));
+  const above: string[] = [];
+  for (let p = parent.get(slug); p; p = parent.get(p)) above.push(p);
+  const under = (s: string): boolean => {
+    for (let p = parent.get(s); p; p = parent.get(p)) if (p === slug) return true;
+    return false;
+  };
+  return [...above, ...tree.classes.map((c) => c.slug).filter(under)];
 }

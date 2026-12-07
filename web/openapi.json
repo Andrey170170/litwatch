@@ -5580,6 +5580,14 @@
             "type": "array",
             "title": "Unfollowed Topics"
           },
+          "classes_reordered": {
+            "type": "boolean",
+            "title": "Classes Reordered"
+          },
+          "topics_reordered": {
+            "type": "boolean",
+            "title": "Topics Reordered"
+          },
           "resorting": {
             "type": "integer",
             "title": "Resorting"
@@ -5593,10 +5601,12 @@
           "retired_classes",
           "revised_topics",
           "unfollowed_topics",
+          "classes_reordered",
+          "topics_reordered",
           "resorting"
         ],
         "title": "Imported",
-        "description": "What an import changed, by slug, and how many papers it queued to re-sort."
+        "description": "What an import changed, by slug, whether it put the classes or the topics in another\norder, and how many papers it queued to re-sort."
       },
       "IntegrationCard": {
         "properties": {

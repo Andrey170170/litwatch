@@ -600,8 +600,9 @@ function treeChanged(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: ["taxonomy"] }),
     qc.invalidateQueries({ queryKey: ["topics"] }),
     qc.invalidateQueries({ queryKey: ["summary"] }),
-    // A topic page's re-sorting chip; its shelves are read again once the chip clears.
-    qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "topic" && q.queryKey[2] === "resorting" }),
+    // Topic pages, heads, shelves and re-sorting chips, at once; a page shown reads its shelves again once its
+    // papers are settled (`routes/topic.tsx`).
+    qc.invalidateQueries({ queryKey: ["topic"] }),
     digestsStale(qc),
     qc.invalidateQueries(settingsReads("topics")),
     qc.invalidateQueries(settingsReads("taxonomy")),

@@ -6,7 +6,7 @@ import pytest
 
 from litwatch.api import create_app
 from litwatch.config import Config
-from litwatch.core import Cause, Depth, Fit, Verdict
+from litwatch.core import Cause, Depth, Fit, Taxonomy, Verdict
 from litwatch.feedback import word
 from litwatch.seeds import dump_taxonomy
 from litwatch.store import papers as papers_store
@@ -144,11 +144,21 @@ async def test_an_api_import_commits_queues_and_answers_without_settling(client,
         "retired_classes": [],
         "revised_topics": [FAITH.slug],
         "unfollowed_topics": [],
+        "classes_reordered": False,
+        "topics_reordered": False,
         "resorting": 1,
     }
     assert await queued(conn) == {P.id: [FAITH.slug]} and await open_settle_items(conn) == 1
     saved_rows = await (await conn.execute("SELECT saved FROM library")).fetchall()
     assert [r["saved"] for r in saved_rows] == [True]  # not settled yet
+
+    # Another order alone is said, though nothing is revised.
+    first, child, agents, other = area.classes  # Agents and Other swapped, the topics reversed
+    turned = Taxonomy(classes=[first, child, other, agents], topics=list(reversed(area.topics)))
+    order = await client.post("/api/settings/taxonomy/import", json={"text": dump_taxonomy(turned)})
+    said = order.json()
+    assert (said["revised_classes"], said["revised_topics"]) == ([], [])
+    assert (said["classes_reordered"], said["topics_reordered"]) == (True, True)
 
     bad = await client.post("/api/settings/taxonomy/import", json={"text": "classes: [1"})
     assert bad.status_code == 422
@@ -157,3 +167,7 @@ async def test_an_api_import_commits_queues_and_answers_without_settling(client,
     twice = "classes:\n" + "  - {slug: a, name: Aa, description: A class of its own.}\n" * 2
     refused = await client.post("/api/settings/taxonomy/import", json={"text": twice})
     assert refused.status_code == 422 and "appears 2 times" in refused.json()["detail"]
+    # A key given twice is refused naming it, not read as the last one.
+    doubled = dump_taxonomy(area) + "classes:\n  - {slug: a, name: Aa, description: A class.}\n"
+    dup = await client.post("/api/settings/taxonomy/import", json={"text": doubled})
+    assert dup.status_code == 422 and "the key 'classes' is given twice" in dup.json()["detail"]

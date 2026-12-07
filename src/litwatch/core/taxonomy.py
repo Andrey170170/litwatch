@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any
 
@@ -29,6 +30,12 @@ def classes_version(classes: list[tuple[str, str]]) -> str:
     """`Taxonomy.classes_version` from each class's slug and version, in tree order: what the
     store reads by key, without loading the tree."""
     return _digest({"classes": [[slug, version] for slug, version in classes]})
+
+
+def grading_version(topics: Iterable[Topic]) -> str:
+    """`Taxonomy.grading_version` from the topics, whichever their order: what the store reads."""
+    active = sorted([t.slug, t.version] for t in topics if t.status == Status.ACTIVE)
+    return _digest({"topics": active})
 
 
 class Depth(StrEnum):
@@ -163,6 +170,12 @@ class Taxonomy(BaseModel):
         """The taxonomy revision a classification records: the hash of every class's version in
         tree order, which is what the classifier's request is built from. Topics do not count."""
         return classes_version([(c.slug, c.version) for c in self.classes])
+
+    @property
+    def grading_version(self) -> str:
+        """What a class re-run grades under beside the tree: the hash of each active topic's
+        slug and version. An edit of one, or a topic paused or made active, changes it."""
+        return grading_version(self.topics)
 
     def get(self, slug: str) -> TaxonomyClass:
         return next(c for c in self.classes if c.slug == slug)

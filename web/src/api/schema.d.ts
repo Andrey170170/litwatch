@@ -2182,7 +2182,8 @@ export interface components {
         };
         /**
          * Imported
-         * @description What an import changed, by slug, and how many papers it queued to re-sort.
+         * @description What an import changed, by slug, whether it put the classes or the topics in another
+         *     order, and how many papers it queued to re-sort.
          */
         Imported: {
             /** Classes */
@@ -2197,6 +2198,10 @@ export interface components {
             revised_topics: string[];
             /** Unfollowed Topics */
             unfollowed_topics: string[];
+            /** Classes Reordered */
+            classes_reordered: boolean;
+            /** Topics Reordered */
+            topics_reordered: boolean;
             /** Resorting */
             resorting: number;
         };

@@ -357,6 +357,7 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
                 "class": body.taxonomy_class,
                 "revision": offer.topic.revision,
                 "taxonomy": tree.classes_version,
+                "grading": tree.grading_version,
                 # Its weekly digests wait for it (`store.jobs.rerunning`).
                 "topics": [t.slug for t in tree.under(body.taxonomy_class)],
             }

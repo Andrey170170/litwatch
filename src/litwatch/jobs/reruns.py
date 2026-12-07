@@ -38,6 +38,7 @@ from litwatch.store import calls, quality
 from litwatch.store import classifications as classifications_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
+from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
 from litwatch.store import work as work_store
 
@@ -237,15 +238,21 @@ def edited_since(job: dict[str, Any], tree: Taxonomy) -> bool:
     """Whether what the re-run judges under was edited since it was made, its judging not done
     (papers past its cursor, or kept, `deferred`: left to a night, or made stale by the edit):
     its results would be under two versions. A topic re-run's topic; a class re-run's tree,
-    whose classes' version its classifications record. The editor offers a re-run of the new
+    whose classes' version its classifications record, and its active topics, whose versions
+    its gradings record (`Taxonomy.grading_version`). The editor offers a re-run of the new
     one."""
     scope = job["scope"]
     left = job["done"] < len(scope["papers"]) or bool(job.get("deferred"))
     if "class" in scope:
-        return left and scope.get("taxonomy") != tree.classes_version
+        return left and pinned(scope) != (tree.classes_version, tree.grading_version)
     topic = tree.topic(scope["topic"])
     made = scope.get("version")
     return left and made is not None and topic is not None and made != topic.version
+
+
+def pinned(scope: dict[str, Any]) -> tuple[str, str]:
+    """What a class re-run judges under: the tree's classes' version and its active topics'."""
+    return scope["taxonomy"], scope["grading"]
 
 
 def gone(job: dict[str, Any], tree: Taxonomy | None) -> str | None:
@@ -317,6 +324,8 @@ async def work(
                 # whose judging the edit made stale.
                 left = await _unjudged(unit, job, tree, ids)
                 stale = set(judged["stale"])
+                if "class" in job["scope"] and await _moved(unit, job):
+                    stale = set(ids)  # judged under two versions: the job fails as stale
                 # A stale one stays outstanding (`deferred`): the edit fails the job before its
                 # next chunk (`edited_since`), and edited back, that chunk judges it.
                 stale_left = [p for p in ids if p in stale and _in(left, p)]
@@ -404,11 +413,14 @@ async def _judge(
         return await steps.grade(
             db, config, run, ids=ids, topic=topic, ladder=job["ladder"], job=job["id"]
         )
-    classes = scope["taxonomy"]
-    held = await steps.reclassify(db, config, run, ids, classes=classes, job=job["id"])
-    graded = await steps.grade(
-        db, config, run, ids=ids, classes=classes, ladder=job["ladder"], job=job["id"]
+    classes, grading_at = pinned(scope)
+    held = await steps.reclassify(
+        db, config, run, ids, classes=classes, grading_at=grading_at, job=job["id"]
     )
+    graded = await steps.grade(
+        db, config, run, ids=ids, classes=classes, grading_at=grading_at, ladder=job["ladder"],
+        job=job["id"],
+    )  # fmt: skip
     return graded | {k: list(dict.fromkeys([*held[k], *graded[k]])) for k in held}
 
 
@@ -431,6 +443,16 @@ async def _unjudged(
     classified = await classifications_store.under(unit, ids, classes)
     ungraded = sorted({p for p, _ in await grading.reached(unit, tree, classified)})
     return {"classification_failed": unclassified, "grading_failed": ungraded}
+
+
+async def _moved(unit: ReadUnit, job: dict[str, Any]) -> bool:
+    """Whether a class re-run's tree or active topics moved from what it judges under, read
+    under the taxonomy's lock as its coverage is checked."""
+    live = (
+        await taxonomy_store.classes_version(unit),
+        await taxonomy_store.grading_version(unit),
+    )
+    return live != pinned(job["scope"])
 
 
 async def _judged(unit: ReadUnit, job: dict[str, Any], tree: Taxonomy, papers: list[str]) -> int:

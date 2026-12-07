@@ -163,14 +163,15 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
   const stats = useQuery(taxonomyStatsQuery(`topics/${cls.slug}`));
   const save = useSaveTopic();
   const navigate = useNavigate();
+  const moved = useLocation({ select: (l) => l.state.moved });
+  const arrived = moved?.after.class === cls.slug ? moved : null;
   // The form against what was loaded, or what was last saved here; the taxonomy's refetch after a save does
-  // not reopen it.
-  const [base, setBase] = useState(() => asForm(current ?? fresh(cls)));
+  // not reopen it. A topic just moved here starts from the topic as saved, not from a read cached before the move.
+  const [base, setBase] = useState(() => asForm(arrived?.after ?? current ?? fresh(cls)));
   const [form, setForm] = useState(base);
   // What the last save here sent and replaced, and the papers it queued to re-sort: the offer reads these, not the
   // form, which may be edited again. A topic just moved here opens on its move's.
-  const moved = useLocation({ select: (l) => l.state.moved });
-  const [saved, setSaved] = useState<{ before: Topic | null; after: Topic; resorting: number } | null>(() => (moved?.after.class === cls.slug ? moved : null));
+  const [saved, setSaved] = useState<{ before: Topic | null; after: Topic; resorting: number } | null>(arrived);
   // The keyword being typed, or null while the "+ keyword" button shows.
   const [typing, setTyping] = useState<string | null>(null);
   const matches = useQuery(keywordsQuery(cls.slug, !!current));
@@ -178,6 +179,9 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
   const jobs = useQuery({ ...jobsQuery(`topics/${cls.slug}`), enabled: !!current });
   const path = classPath(tree, cls.slug);
   const dirty = JSON.stringify(form) !== JSON.stringify(base);
+  // A move being saved takes no input until the editor moves with it (its reads refreshed first): nothing typed
+  // meanwhile is lost.
+  const moving = save.isPending && save.variables?.topic.class !== cls.slug;
   // What the API would refuse (a subject under 20 characters, no monogram, a Focus topic without a rubric) is not
   // offered to save; a class not followed yet can be followed with its generated defaults once they pass.
   const valid =
@@ -220,10 +224,10 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
     save.mutate(
       { slug: cls.slug, topic: body },
       {
-        onSuccess: ({ resorting }) => {
-          // Moved: the topic's editor is now its new class's, opened on the move's offer.
+        onSuccess: ({ resorting, topic }) => {
+          // Moved: the topic's editor is now its new class's, opened on the move's offer, from the topic saved.
           if (form.class !== cls.slug) {
-            void navigate({ to: "/settings/topics/$slug", params: { slug: form.class }, state: (s) => ({ ...s, moved: { before: current!, after: form, resorting } }), replace: true });
+            void navigate({ to: "/settings/topics/$slug", params: { slug: form.class }, state: (s) => ({ ...s, moved: { before: current!, after: topic, resorting } }), replace: true });
             return;
           }
           setBase(form);
@@ -236,7 +240,7 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
     <div className="setpg">
       <PageHead title={cls.name} sub={current ? `${version == null ? "" : `Version ${version} · `}follows ${path.join(" › ")}` : `Not followed yet · ${path.join(" › ")}`} deeper />
       <Failed q={stats} what="the topic's version" />
-      <div className="form">
+      <fieldset className="form" disabled={moving}>
         <Field label="Class" hint={form.class !== cls.slug ? "moving it re-sorts both classes' papers; the new class takes its subject as description" : undefined}>
           {current ? (
             <select className="tin one" value={form.class} onChange={(e) => set({ class: e.target.value })} aria-label="Class">
@@ -311,7 +315,7 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
         <Field label="Status" hint="a paused topic keeps its papers and gets no new ones">
           <Seg values={base.status === "draft" ? DRAFT_STATUSES : STATUSES} value={form.status} onPick={(status) => status && set({ status })} label="Status" />
         </Field>
-      </div>
+      </fieldset>
       <div className="mt-4">
         {saved && saved.after.status === "active" ? (
           // The offer's Run or Not now puts it away; the form stays as saved.

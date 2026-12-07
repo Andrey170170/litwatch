@@ -42,6 +42,7 @@ from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
 from litwatch.llm.openai import OpenAIProvider
 from litwatch.llm.openrouter import OpenRouterProvider
+from litwatch.store import classifications as classifications_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
@@ -1476,6 +1477,7 @@ async def class_rerun(
         "class": slug,
         "revision": 1,
         "taxonomy": tree.classes_version,
+        "grading": tree.grading_version,
         "topics": [t.slug for t in tree.under(slug)],
         "scopes": ["members"],
         "papers": ids,
@@ -1604,6 +1606,61 @@ async def test_a_class_rerun_fails_its_classifications_for_try_again_and_on_a_tr
         "failed",
         "the taxonomy was edited since; re-run it from there",
     )
+
+
+async def test_a_class_rerun_classifies_again_a_paper_whose_newest_classification_is_elsewhere(
+    conn: Session, db, models
+):
+    """A, classified under the tree as it is now, then under another (A, then B), and the tree
+    back as it was: its newest classification is not under the job's tree, so the class re-run
+    classifies it again. B, dismissed after the re-run was made, costs no call."""
+    await classify_priced(conn)
+    tree = await live_tree(conn)
+    await classified_under(conn, A, tree.classes_version)
+    await classified_under(conn, A, "another tree", AGENTS.slug)
+    await classified(conn, B, "other")
+    models.scripted.decisions[A.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await conn.execute("UPDATE papers SET dismissed_at = now() WHERE id = %s", (B.id,))
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [A.title]
+    newest = await in_read(conn, classifications_store.current, A.id)
+    assert newest is not None and newest["taxonomy_revision"] == tree.classes_version
+    assert (await job_of(conn, job))["state"] == "done"
+
+
+@pytest.mark.parametrize("edit", ["interests", "activated"])
+async def test_a_class_rerun_ends_stale_when_a_topic_it_grades_for_changes_between_chunks(
+    conn: Session, db, models, monkeypatch, edit
+):
+    """A class re-run of Agents over A and C, a chunk each: after A's chunk, Agents' interests
+    are edited, or the paused Focus topic made active. Its gradings would be under two topic
+    snapshots, so it ends stale, as a tree edit does, before C is judged."""
+    monkeypatch.setattr(worker, "CHUNK", 1)
+    await classify_priced(conn)
+    await edited(conn, FAITH, status=Status.PAUSED)
+    for p in (A, C):
+        await classified(conn, p, "other")
+        models.scripted.decisions[p.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, C.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(w)
+    assert models.sent("field_grade") == [A.title]
+    if edit == "interests":
+        await edited(conn, AGENTS, interests="Planning over long horizons.")
+    else:
+        await edited(conn, FAITH, status=Status.ACTIVE)
+    await work_out(w)
+    ended = await job_of(conn, job)
+    assert (ended["state"], ended["error"]) == (
+        "failed",
+        "the taxonomy was edited since; re-run it from there",
+    )
+    assert models.sent("classify") == [A.title] and models.sent("field_grade") == [A.title]
+    found = await rows(
+        conn, "SELECT DISTINCT topic_version FROM verdicts WHERE topic = %s", "agents"
+    )
+    assert len(found) == 1
 
 
 async def test_a_class_rerun_leaves_alone_the_papers_a_started_night_is_due_to_grade(
