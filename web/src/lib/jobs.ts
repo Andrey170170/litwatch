@@ -8,6 +8,8 @@ import { usd } from "./settings";
 export type Job = Schemas["Job"];
 export type Jobs = Schemas["Jobs"];
 export type JobAction = Job["actions"][number];
+/** What moves a job (the API's actions); `offer`, a stale class re-run's Try again, opens a fresh offer in the page. */
+export type JobMove = Exclude<JobAction, "offer">;
 type JobState = Job["state"];
 
 export const GROUPS: [keyof Jobs, string][] = [
@@ -37,7 +39,7 @@ export function rerunWhat(j: Job): string | null {
 
 const SCOPE_SHORT: Record<Schemas["RerunScopeRow"]["scope"], string> = { labels: "labelled and missed", members: "members", keywords: "keyword matches", range: "date range" };
 
-export const ACTIONS: Record<JobAction, string> = { run: "Run now", tonight: "With tonight's run", discard: "Discard", again: "Try again" };
+export const ACTIONS: Record<JobAction, string> = { run: "Run now", tonight: "With tonight's run", discard: "Discard", again: "Try again", offer: "Try again" };
 
 /** A digest written again: which one, as the Digest names it. */
 export const digestWhat = (j: Job) => (j.digest ? `${j.topic?.name ?? ""} · ${periodLine(j.digest)}` : null);

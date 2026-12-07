@@ -736,30 +736,44 @@ section 6's leases).
   new threshold leaves the topic and its version as they were (`Taxonomy.editing`). A move builds the destination
   class through the class's validation, its description the subject with whitespace collapsed, and the topic keeps
   its subject as written (`Taxonomy.moving`).
-- The class re-run is a `rerun` job whose scope names a `class` in place of a topic, with the tree's
-  `classes_version` it was offered under (`taxonomy`), the active topics' `Taxonomy.grading_version` (`grading`:
-  each active topic's slug and version), and the topics at or under the class then (`topics`, which `rerunning`
-  reads). Offered by `GET /jobs/reruns/offer?class=` and made by `POST /jobs/reruns` with `class`; asked
-  for again with the same tree version, scopes and range, it is the one still open (`open_rerun`, under the class's
-  re-run lock), as a topic's is with its version. It waits (409) while its subtree re-sorts. Its scopes: the labels
-  and misses of the
-  topics under it, the members of its subtree, the keyword matches of the topic following it (none when none does),
-  a date range.
-- A paper counts as classified by it when the newest classification of its current text is under `taxonomy`
-  (`store.classifications.under`, `recorded`): one classified under it before and under another tree since is
-  classified again. A chunk classifies the papers, not dismissed, that are not (`steps.reclassify`, selected so
-  directly: a paper dismissed meanwhile costs no call; recorded once per tree,
-  `classification.record(versioned=True)`; a failed call records nothing and is the job's `classification_failed`),
-  then grades each for the topics it newly reaches (`grading.reached`: the active topics its memberships reach or a
-  miss names, less those with a verdict on its current text, since verdicts outlive the tree), each pair a rung of
-  its own, under the one ceiling. The offer's estimate is of the classifications alone, and says the gradings share
-  the ceiling. Like a topic re-run under D3, it judges under one snapshot: once the tree's classes or its active
-  topics move from `taxonomy` and `grading` (a topic edited, paused or made active), a paper is held back as stale
-  as its results are recorded, the chunk's coverage counts its papers stale, and the job fails before its next
-  chunk ("the taxonomy was edited since; re-run it from there"), so no two versions' verdicts mix. It ends failed, with Try again, when a classification or grading
-  failed, as a topic re-run does.
-- The Jobs listing gains `of` ("topic" or "class"); a class re-run's `topic` names its class, and the page calls it a
-  Class re-run.
+- The class re-run is a `rerun` job whose scope names a `class` in place of a topic, with what it judges under
+  (`jobs.steps.Pin`): the tree's `classes_version` (`taxonomy`), the rules memberships are derived under (`rules`,
+  `core.classification.rules_version`: the Focus topics whatever their status, their keywords, the configured
+  thresholds) and one fingerprint over every input of what it owes (`pin`, `core.taxonomy.judging_version`: those
+  two and every topic's slug, version and status, draft and paused included); and the topics at or under the class
+  then (`topics`, which `rerunning` reads). Offered by `GET /jobs/reruns/offer?class=` and made by
+  `POST /jobs/reruns` with `class`; asked for again with the same pin, scopes and range, it is the one still open
+  (`open_rerun`, under the class's re-run lock), as a topic's is with its version. It waits (409) while its subtree
+  re-sorts. Its scopes: the labels and misses of the topics under it, the members of its subtree, the keyword
+  matches of the topic following it (none when none does), a date range.
+- What it still owes a paper is one rule (`steps.owed`, the owner's decision of 2026-12-07, option A of P5's second
+  review), which selects a chunk's work, counts its coverage and its progress (`graded`), and is checked again under
+  the paper's lock before each result is written. A paper, not dismissed, is owed while either holds: its current
+  text's newest classification is not under `taxonomy` (classified again against the whole tree,
+  `steps.reclassify`: one classified under it, then under another tree, then the tree back, is classified again),
+  or is and its memberships were not derived under `rules` (derived again from the stored answer, no call,
+  `classification.rederive`; one by hand, with no answer, has its keyword check alone redone), the rules each
+  classification's memberships came from recorded on it (`classifications.rules`, migration 0062); or a topic its
+  memberships reach (an active topic they lead to, or one a miss names, the class's own or any other) has no verdict
+  on its current text under the topic's current version (`grading.reached`). Results are recorded once: a
+  classification once per tree (`classification.record(versioned=True)`), a derivation only while still owed, a
+  verdict once per topic version (`grading.record(versioned=True)`); a chunk tried again after its progress was lost
+  writes nothing twice. A failed call records nothing and is the job's (`classification_failed`,
+  `grading_failed`); each grading is a rung of its own, under the one ceiling. The offer's estimate is of the
+  classifications alone, and says the gradings share the ceiling.
+- Like a topic re-run under D3, it judges under one snapshot: while its judging remains, once the live fingerprint
+  moves from `pin` (a class edited, a topic edited, paused, made draft or active, a keyword added, the thresholds
+  configured otherwise), a paper is held back as stale as its results are recorded, the chunk's coverage counts its
+  papers stale, and the job fails before its next chunk (`reruns.STALE`, "the taxonomy was edited since; re-run it
+  from there"), so no two snapshots' results mix; a save after its judging is done lets it finish its text passes.
+  It ends failed, with Try again, when a classification or grading failed, as a topic re-run does. Try again on a
+  failed class re-run whose pin is no longer the tree's is not a move: its row's action is `offer`, which opens the
+  class's offer afresh under the row on Jobs, ticked with its scopes and dates, the owner seeing the new count and
+  ceiling (`POST /jobs/{id}/again` answers 409 for one, as it would fail at once); one whose class is gone offers
+  nothing and says so (`reruns.RETIRED`). The night's deferral, D3's step Services and resume are as for a topic
+  re-run.
+- The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
+  `topic` names its class, and the page calls it a Class re-run.
 - The web: a Taxonomy row is, beside its caret, one button that opens the class's editor in place under it (Save
   once something changed and the API would take it, then the class's offer in Save's place, `RerunOffer` with
   `of`); Import YAML as a file picked in the head, its result in the
@@ -921,7 +935,9 @@ COMMIT;
 SQL
 ```
 
-No migration needs undoing: P5 adds none. On an upgrade again, `serve` gives each held class re-run back as it starts,
+No migration needs undoing: P5's one, `0062_classification_rules`, adds a nullable column (`classifications.rules`)
+that the image before neither writes nor reads; its classifications leave it null, which a class re-run derives
+again once, no call. On an upgrade again, `serve` gives each held class re-run back as it starts,
 before its sweeps (`store.jobs.unhold`): to the state it had, one running to the queue, whose chunk the jobs Worker's
 sweep submits; it goes on from what it recorded. The rehearsal (on a sandbox) makes a class re-run and runs a chunk of
 it, stops `serve`, runs the statement, starts the image before and opens Jobs, then upgrades again and sees the re-run

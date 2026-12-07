@@ -1,7 +1,8 @@
 /** The re-run offer (DESIGN.md, "The re-run offer"): after a topic or a class is saved (`of`), in place of Save and
  * Cancel, the spec's scoped re-runs as rows to tick, each with its papers and estimate, a ceiling, then Not now and
  * Run. Nothing runs by itself: Not now keeps the re-run under Jobs' Not run. A class's re-run classifies its papers
- * again, then grades them for the topics they newly reach. */
+ * again, then grades them for every topic they reach. Jobs opens it too, as a stale class re-run's Try again, ticked
+ * with that re-run's scopes and dates (`scopes`, `since`, `until`). */
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { RESORT_POLL, rerunOfferQuery, scheduleQuery } from "@/api/queries";
@@ -10,12 +11,14 @@ import { CLASS_SCOPES, ceilingOf, dayIn, FIRST_SCOPES, type RerunOf, type RerunS
 import { usd } from "@/lib/settings";
 import { Failed } from "./parts";
 
-export function RerunOffer({ of = "topic", slug, line, onDone }: { of?: RerunOf; slug: string; line: string; onDone: () => void }) {
+type Ticked = { scopes?: RerunScope[]; since?: string | null; until?: string | null };
+
+export function RerunOffer({ of = "topic", slug, line, onDone, ...ticked }: { of?: RerunOf; slug: string; line: string; onDone: () => void } & Ticked) {
   const zone = useQuery(scheduleQuery).data?.zone;
-  const [scopes, setScopes] = useState<RerunScope[]>(FIRST_SCOPES);
+  const [scopes, setScopes] = useState<RerunScope[]>(ticked.scopes?.length ? ticked.scopes : FIRST_SCOPES);
   // The date range: the last 30 days in the schedule's zone until the owner picks others.
-  const [since, setSince] = useState<string | null>(null);
-  const [until, setUntil] = useState<string | null>(null);
+  const [since, setSince] = useState<string | null>(ticked.since ?? null);
+  const [until, setUntil] = useState<string | null>(ticked.until ?? null);
   const range = { since: since ?? dayIn(zone, 30), until: until ?? dayIn(zone) };
   const [typed, setTyped] = useState("$5.00");
   const ceiling = ceilingOf(typed);

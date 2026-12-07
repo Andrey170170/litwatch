@@ -38,8 +38,9 @@ evaluation calls the same functions and writes only to evaluation tables.
   `topic_versions`, and following it again continues from the last one. A class taken out of the tree is retired, its
   row kept; putting the same slug back brings it back, with its memberships.
 - `classifications` (paper, paper revision, taxonomy revision, primary class, the decision response with every class's
-  probability, model, at; the taxonomy revision is the hash of every class's version in tree order, which is what the
-  request is built from) and `memberships` (paper, class, paper revision, class version, source classifier |
+  probability, model, at, and the rules its memberships were derived under; the taxonomy revision is the hash of every
+  class's version in tree order, which is what the request is built from; the rules, the hash of the Focus topics,
+  their keywords and the thresholds, which a class re-run derives memberships again under, no call, when they moved) and `memberships` (paper, class, paper revision, class version, source classifier |
   uncertain | keyword | owner | miss, member yes | no, probability): direct memberships only, a "no" being the
   owner's class label removing the paper from a class; inherited ones come from the tree, and
   the classifier's raw outcome stays in `classifications` whatever the owner says. Memberships are the

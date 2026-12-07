@@ -32,10 +32,13 @@ def classes_version(classes: list[tuple[str, str]]) -> str:
     return _digest({"classes": [[slug, version] for slug, version in classes]})
 
 
-def grading_version(topics: Iterable[Topic]) -> str:
-    """`Taxonomy.grading_version` from the topics, whichever their order: what the store reads."""
-    active = sorted([t.slug, t.version] for t in topics if t.status == Status.ACTIVE)
-    return _digest({"topics": active})
+def judging_version(classes: str | None, topics: Iterable[Topic], rules: str) -> str:
+    """What a class re-run judges under, one fingerprint: the tree's classes (`classes_version`),
+    every topic's slug, version and status, draft and paused included (a status decides which
+    topics a paper's memberships lead to a grading for), and the rules memberships are derived
+    under (`core.classification.rules_version`). Whichever the topics' order."""
+    found = sorted([t.slug, t.version, t.status.value] for t in topics)
+    return _digest({"classes": classes, "topics": found, "rules": rules})
 
 
 class Depth(StrEnum):
@@ -170,12 +173,6 @@ class Taxonomy(BaseModel):
         """The taxonomy revision a classification records: the hash of every class's version in
         tree order, which is what the classifier's request is built from. Topics do not count."""
         return classes_version([(c.slug, c.version) for c in self.classes])
-
-    @property
-    def grading_version(self) -> str:
-        """What a class re-run grades under beside the tree: the hash of each active topic's
-        slug and version. An edit of one, or a topic paused or made active, changes it."""
-        return grading_version(self.topics)
 
     def get(self, slug: str) -> TaxonomyClass:
         return next(c for c in self.classes if c.slug == slug)

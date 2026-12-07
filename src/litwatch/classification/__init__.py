@@ -21,6 +21,7 @@ from litwatch.core.classification import (
     Thresholds,
     keyword,
     memberships,
+    rules_version,
     standing,
 )
 from litwatch.core.taxonomy import Taxonomy
@@ -76,6 +77,7 @@ class Classification:
     paper: Paper
     taxonomy_revision: str  # `Taxonomy.classes_version` of the tree it was asked under
     versions: dict[str, str]  # class slug -> its version in that tree
+    rules: str | None = None  # the rules its memberships are derived under (`rules_version`)
     classified: Classified | None = None
     memberships: list[Membership] = field(default_factory=list)
     response: dict[str, Any] | None = None  # the decision as the model gave it
@@ -97,7 +99,7 @@ async def _one(
 ) -> Classification:
     found = Classification(
         paper, tree.classes_version, {c.slug: c.version for c in tree.classes},
-        failed_runs=failed_runs,
+        rules_version(tree.topics, thresholds), failed_runs=failed_runs,
     )  # fmt: skip
     try:
         answer = await gateway.decide(
@@ -190,11 +192,38 @@ async def record(unit: WriteUnit, c: Classification, *, versioned: bool = False)
         )
         return True
     primary = c.classified.primary
-    await store.add(unit, c.paper, c.taxonomy_revision, primary, c.response, c.model)
+    await store.add(unit, c.paper, c.taxonomy_revision, primary, c.response, c.model, c.rules)
     await store.replace(unit, c.paper, c.memberships, c.versions)
     await failures.succeeded(unit, c.paper.id, "classification")
     await _announce(unit, c.paper, primary, by_owner=False)
     return True
+
+
+async def rederive(
+    unit: WriteUnit,
+    paper: Paper,
+    tree: Taxonomy,
+    newest: dict[str, Any],
+    thresholds: Thresholds = CHOSEN,
+) -> None:
+    """Derive the paper's machine memberships again from its newest classification (`newest`,
+    a row of `store.classifications.newest`, under `tree`'s classes) under the rules now, no
+    new call (a class re-run's, once the Focus topics, their keywords or the thresholds moved),
+    and record the rules on it. The classifier's answer gives them all again; one with no
+    answer (by hand) its keyword check alone, as `by_hand` made it. In the unit of a change of the
+    paper (`word.change`), its text the classification's, which settles it."""
+    if newest["response"] is None:
+        hits = keyword(tree, paper.title, paper.abstract)
+        found = [Membership(slug=f, source=Source.KEYWORD) for f in sorted(hits)]
+        sources = [Source.KEYWORD.value]
+    else:
+        decided = classified(tree, Decision.model_validate(newest["response"]))
+        found = memberships(tree, decided, paper.title, paper.abstract, thresholds)
+        sources = store.MACHINE
+    versions = {c.slug: c.version for c in tree.classes}
+    await store.replace(unit, paper, found, versions, sources)
+    await store.derived(unit, newest["id"], rules_version(tree.topics, thresholds))
+    await _announce(unit, paper, newest["primary_class"], by_owner=newest["model"] == OWNER)
 
 
 async def by_hand(

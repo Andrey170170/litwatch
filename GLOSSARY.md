@@ -169,7 +169,8 @@ _Avoid_: Process limitation, Deep note (Deep notes is only Needs you's group of 
 
 **Job**:
 Work the owner asks for and sees on the Jobs page: processing papers, a topic's re-run, a class's re-run (its papers
-classified again, then graded for the topics they newly reach), a replay, a digest's Write again.
+classified again, then graded for every topic they reach with no verdict under its current version), a replay, a
+digest's Write again.
 
 **Run**:
 One execution of litwatch's work from start to end, with what it did and spent: a nightly, one go of a job, a

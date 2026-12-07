@@ -488,8 +488,9 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
     as Needs you lists it, after `runs` failed runs or a long wait for its text). A dropped
     paper's card is left out unless done or its attempt is open: nothing else runs it. Only the
     newest `done_limit` of those done. A re-run comes with its topic (a class re-run with its
-    class, `of_class`), scopes, revision, ceiling and estimate; a replay with its ceiling and
-    estimate; a digest written again with the digest's topic, period and day."""
+    class, `of_class`, and its `pin`), scopes, date range, revision, ceiling and estimate; a
+    replay with its ceiling and estimate; a digest written again with the digest's topic,
+    period and day."""
     return await (
         await unit.execute(
             f"""
@@ -498,7 +499,8 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
                        j.error, j.changed_at AS at, j.queued_at, j.ceiling, j.estimate,
                        coalesce(j.scope ->> 'topic', j.scope ->> 'class') AS topic,
                        j.scope ? 'class' AS of_class, j.scope -> 'scopes' AS scopes,
-                       j.scope ->> 'revision' AS revision,
+                       j.scope ->> 'revision' AS revision, j.scope ->> 'since' AS since,
+                       j.scope ->> 'until' AS until, j.scope ->> 'pin' AS pin,
                        CASE WHEN j.kind = 'process' THEN j.scope -> 'papers' ->> 0 END
                            AS paper_id,
                        (j.scope ->> 'digest')::bigint AS digest_id,
@@ -516,7 +518,8 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
                             ELSE f.state END,
                        1, CASE WHEN f.state = 'done' THEN 1 ELSE 0 END, '{{}}'::jsonb,
                        f.last_error, coalesce(f.finished_at, f.tried_at, f.queued_at),
-                       f.queued_at, NULL, NULL, NULL, false, NULL, NULL, f.paper_id, NULL,
+                       f.queued_at, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, NULL,
+                       f.paper_id, NULL,
                        {STUCK},
                        NULL
                 FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id
@@ -547,19 +550,18 @@ def _holds(unit: WriteUnit, lock: str | tuple[str, str]) -> None:
 
 async def open_rerun(unit: WriteUnit, scope: dict[str, Any]) -> dict[str, Any] | None:
     """The newest re-run not ended (not run, on tonight's run, queued or running) with the
-    same topic version (a class re-run: class, tree and active topics' versions), scopes and
+    same topic version (a class re-run: class and pin, `jobs.steps.Pin`), scopes and
     date range as `scope`, its row locked: one asked for again after a lost reply. The version
     is the one it judges under; the revision beside it only names it. The unit holds the
     topic's or class's re-run lock (`("rerun", slug)`), so two asking at once make one."""
     _holds(unit, ("rerun", scope.get("topic") or scope["class"]))
-    keys = ("topic", "version", "class", "taxonomy", "grading", "scopes", "since", "until")
+    keys = ("topic", "version", "class", "pin", "scopes", "since", "until")
     same = {k: scope.get(k) for k in keys}
     return await (
         await unit.execute(
             "SELECT * FROM jobs WHERE kind = 'rerun' AND state = ANY(%s) "
             "AND jsonb_build_object('topic', scope -> 'topic', 'version', scope -> 'version', "
-            "'class', scope -> 'class', 'taxonomy', scope -> 'taxonomy', "
-            "'grading', scope -> 'grading', "
+            "'class', scope -> 'class', 'pin', scope -> 'pin', "
             "'scopes', scope -> 'scopes', 'since', scope -> 'since', 'until', scope -> 'until') "
             "= %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
             ([*NOT_RUN, *ACTIVE], Jsonb(same)),

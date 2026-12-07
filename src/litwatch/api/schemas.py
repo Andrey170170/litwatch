@@ -903,7 +903,10 @@ class Changes(BaseModel):
 
 # -- jobs ------------------------------------------------------------------------------------------
 
-JobAction = Literal["run", "tonight", "discard", "again"]
+# What the owner may do to a job on its row: a move (`JobMove`), or `offer`, a stale class
+# re-run's Try again, which opens a fresh offer of its class, scopes and dates in the page.
+JobMove = Literal["run", "tonight", "discard", "again"]
+JobAction = Literal["run", "tonight", "discard", "again", "offer"]
 
 
 class JobPaper(BaseModel):
@@ -938,13 +941,15 @@ class Job(BaseModel):
     `cost` is what its runs spent so far, None before any and for a card, which runs on the
     subscription. `at` is when it last changed state. A re-run has its topic (`of` "class": a
     class re-run, `topic` naming its class, `graded` how many it classified and graded),
-    `scopes`, the `estimate` it was offered with and its `ceiling`, a replay its estimate and
-    ceiling;
+    `scopes` (a date range's first and last day, `since` and `until`), the `estimate` it was
+    offered with and its `ceiling`, a replay its estimate and ceiling;
     stopped by the ceiling, `error` says where. A digest written again has its `digest` and
     topic.
     `actions` are those its state allows: Run now, With tonight's run and Discard while it is
     not run; Try again once it failed, for a card only once it waits for the owner (a card that
-    failed fewer runs is tried again by the next nightly run)."""
+    failed fewer runs is tried again by the next nightly run); a failed class re-run's Try
+    again is `offer` once the taxonomy moved from what it judged under, none once its class is
+    gone, `error` then saying so."""
 
     key: str  # unique across jobs and cards
     kind: Literal["process", "rerun", "replay", "digest", "deep"]
@@ -956,6 +961,8 @@ class Job(BaseModel):
     of: Literal["topic", "class"] | None = None
     digest: JobDigest | None = None
     scopes: list[RerunScope] = []
+    since: date | None = None
+    until: date | None = None
     papers: int
     done: int
     graded: int | None = None

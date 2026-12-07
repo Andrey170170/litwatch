@@ -1155,14 +1155,15 @@ export interface paths {
          * @description Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are
          *     those of its scopes as they stand now. A topic re-run grades them under the topic's version
          *     now (D3), and fails should the topic be edited before its grading is done; a class re-run
-         *     (`class`) classifies them again under the tree's version now, then grades what that newly
-         *     reaches, and fails should the tree be edited before it is done. The same re-run not ended
-         *     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
-         *     found answers only as asked, under its ceiling, queued or running for Run, not run for
-         *     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-         *     jobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit
-         *     (409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs
-         *     page's groups.
+         *     (`class`) judges them under the taxonomy now (`steps.Pin`) until it owes them nothing
+         *     (`steps.owed`: classified under the tree, memberships under the rules, every topic they
+         *     reach graded under its version), and fails should the taxonomy move before it is done. The
+         *     same re-run not ended yet is not made again: Run goes on with one not run, under the new
+         *     ceiling; else the one found answers only as asked, under its ceiling, queued or running for
+         *     Run, not run for Not now (409 otherwise, saying where it is). Run needs the schedule on,
+         *     whose worker runs jobs; neither runs while the papers of the topic's or class's subtree
+         *     re-sort after an edit (409, `RESORTING`), as its scopes would read their old standing.
+         *     Answers with the Jobs page's groups.
          */
         post: operations["rerun_api_jobs_reruns_post"];
         delete?: never;
@@ -1231,11 +1232,12 @@ export interface paths {
          * Act
          * @description Run now, With tonight's run or Discard a job not run; Try again (`again`) a failed one,
          *     a Process job only while no step of its paper waits on the owner, checked under the paper's
-         *     settle lock. Run now and With tonight's run take a re-run's or a replay's new ceiling,
-         *     which a job its ceiling stopped needs above what it spent; a job other than Process runs
-         *     only with the schedule on, as in `rerun`, and a replay only while no other is under way. A
-         *     discarded re-run lets go of its text passes.
-         *     Answers with the page's groups as they stand after it.
+         *     settle lock, a class re-run only while its class is in the tree and the taxonomy is what it
+         *     judged under (else 409: its Try again is the offer afresh, `offer` on its row). Run now and
+         *     With tonight's run take a re-run's or a replay's new ceiling, which a job its ceiling
+         *     stopped needs above what it spent; a job other than Process runs only with the schedule on,
+         *     as in `rerun`, and a replay only while no other is under way. A discarded re-run lets go of
+         *     its text passes. Answers with the page's groups as they stand after it.
          */
         post: operations["act_api_jobs__job_id___action__post"];
         delete?: never;
@@ -2248,13 +2250,15 @@ export interface components {
          *     `cost` is what its runs spent so far, None before any and for a card, which runs on the
          *     subscription. `at` is when it last changed state. A re-run has its topic (`of` "class": a
          *     class re-run, `topic` naming its class, `graded` how many it classified and graded),
-         *     `scopes`, the `estimate` it was offered with and its `ceiling`, a replay its estimate and
-         *     ceiling;
+         *     `scopes` (a date range's first and last day, `since` and `until`), the `estimate` it was
+         *     offered with and its `ceiling`, a replay its estimate and ceiling;
          *     stopped by the ceiling, `error` says where. A digest written again has its `digest` and
          *     topic.
          *     `actions` are those its state allows: Run now, With tonight's run and Discard while it is
          *     not run; Try again once it failed, for a card only once it waits for the owner (a card that
-         *     failed fewer runs is tried again by the next nightly run).
+         *     failed fewer runs is tried again by the next nightly run); a failed class re-run's Try
+         *     again is `offer` once the taxonomy moved from what it judged under, none once its class is
+         *     gone, `error` then saying so.
          */
         Job: {
             /** Key */
@@ -2283,6 +2287,10 @@ export interface components {
              * @default []
              */
             scopes: ("labels" | "members" | "keywords" | "range")[];
+            /** Since */
+            since?: string | null;
+            /** Until */
+            until?: string | null;
             /** Papers */
             papers: number;
             /** Done */
@@ -2306,7 +2314,7 @@ export interface components {
              * Actions
              * @default []
              */
-            actions: ("run" | "tonight" | "discard" | "again")[];
+            actions: ("run" | "tonight" | "discard" | "again" | "offer")[];
         };
         /**
          * JobDigest

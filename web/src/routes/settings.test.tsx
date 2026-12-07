@@ -1662,6 +1662,54 @@ describe("Jobs", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "POST")).toMatchObject({ url: "/api/jobs/7/run", body: { ceiling: 3 } }));
   });
 
+  it("opens a stale class re-run's Try again as its class's offer afresh, ticked with its scopes and dates", async () => {
+    viewport(true);
+    const stale = {
+      ...base,
+      key: "job:8",
+      id: 8,
+      kind: "rerun",
+      of: "class",
+      state: "failed",
+      paper: null,
+      topic: { slug: "agents", name: "Agents", revision: 3 },
+      scopes: ["members", "range"],
+      since: "2026-11-01",
+      until: "2026-11-30",
+      papers: 40,
+      error: "the taxonomy was edited since; re-run it from there",
+      at: at(12),
+      actions: ["offer"],
+    };
+    const rows = ["labels", "members", "keywords", "range"].map((scope) => ({ scope, papers: scope === "members" ? 52 : 3, estimate: null }));
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/jobs": { ...jobs, failed: [stale] },
+      "GET /api/settings/schedule": schedule,
+      "GET /api/jobs/reruns/offer": { of: "class", topic: { slug: "agents", name: "Agents", revision: 4 }, rows, papers: 54, estimate: null, missing: ["classify"], unpriced: [], ceiling: 5 },
+      "POST /api/jobs/reruns": jobs,
+    });
+    renderApp("/settings/runs/jobs");
+    const row = (await screen.findByText(/Agents · version 3 · members, date range/)).closest(".job") as HTMLElement;
+    expect(within(row).getByText("Class re-run")).toBeInTheDocument();
+    await userEvent.click(within(row).getByRole("button", { name: "Try again" }));
+    // The offer reads the class's scopes now, its dates those of the re-run.
+    expect(await within(row).findByRole("checkbox", { name: /class's existing members/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(row).getByRole("checkbox", { name: /A date range/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(row).getByRole("checkbox", { name: /Labelled papers/ })).toHaveAttribute("aria-checked", "false");
+    expect(within(row).getByLabelText("From")).toHaveValue("2026-11-01");
+    const offerRead = calls.find((c) => c.url.startsWith("/api/jobs/reruns/offer"))!;
+    expect(new URL(`http://t${offerRead.url}`).searchParams.get("class")).toBe("agents");
+    await userEvent.click(await within(row).findByRole("button", { name: "Run · 54 papers" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")).toMatchObject({
+        url: "/api/jobs/reruns",
+        body: { class: "agents", scopes: ["members", "range"], since: "2026-11-01", until: "2026-11-30", ceiling: 5, run: true },
+      }),
+    );
+    expect(calls.some((c) => c.url === "/api/jobs/8/again")).toBe(false);
+  });
+
   it("offers twice its ceiling to a re-run its first call stopped before it spent anything", async () => {
     viewport(true);
     const stopped = { ...base, key: "job:8", id: 8, kind: "rerun", state: "stopped", paper: null, topic: { slug: "mi", name: "Mech interp", revision: 4 }, scopes: ["members"], papers: 12, done: 0, graded: 0, cost: null, ceiling: 0.25, estimate: 0.2, error: "stopped at the ceiling after 0 of 12", at: at(12), actions: ["run", "tonight", "discard"] };

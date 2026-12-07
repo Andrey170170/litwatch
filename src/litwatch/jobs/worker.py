@@ -329,7 +329,8 @@ class JobWorker:
         awaiting text too long) to the regular queue."""
         async with self.db.read("re-run: taxonomy") as unit:
             tree = await taxonomy_store.load(unit)
-        if (why := reruns.gone(job, tree)) is not None or tree is None:
+        thresholds = self.config.classification.thresholds
+        if (why := reruns.gone(job, tree, thresholds)) is not None or tree is None:
             await self._end_rerun(job, "failed", why)
             await self._close(job["id"])
             return

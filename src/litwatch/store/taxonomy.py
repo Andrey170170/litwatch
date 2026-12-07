@@ -16,7 +16,6 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core import Status, Taxonomy, TaxonomyClass, Topic
 from litwatch.core.taxonomy import classes_version as hashed
-from litwatch.core.taxonomy import grading_version as graded_under
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
@@ -108,12 +107,6 @@ async def classes_version(unit: ReadUnit) -> str | None:
         )
     ).fetchall()
     return hashed([(r["slug"], r["version"]) for r in rows]) if rows else None
-
-
-async def grading_version(unit: ReadUnit) -> str:
-    """The live tree's `Taxonomy.grading_version`, from the active topics, without loading the
-    tree (a class re-run's check under each paper's lock)."""
-    return graded_under(await topics(unit, Status.ACTIVE))
 
 
 async def class_revision(unit: ReadUnit, slug: str) -> int | None:

@@ -162,10 +162,10 @@ async def candidates(
 
 async def reach(unit: ReadUnit, ids: list[str]) -> list[dict[str, Any]]:
     """What a class re-run grades by (`grading.reached`): each of `ids` not dismissed, with its
-    current revision, its direct membership rows (`memberships`), the topics graded on its
-    current text (`graded`), those whose verdict on an earlier revision held a Fit above none
-    (`held`) and the active topics a miss was reported for (`missed`), as `candidates` reads
-    them, whatever grading pass or failure it has."""
+    current revision, its direct membership rows (`memberships`), the topic version of each
+    topic's latest verdict on its current text (`versions`), the topics whose verdict on an
+    earlier revision held a Fit above none (`held`) and the active topics a miss was reported
+    for (`missed`), as `candidates` reads them, whatever grading pass or failure it has."""
     rows = await (
         await unit.execute(
             """
@@ -173,8 +173,11 @@ async def reach(unit: ReadUnit, ids: list[str]) -> list[dict[str, Any]]:
                    (SELECT coalesce(jsonb_agg(jsonb_build_object(
                         'slug', m.class, 'source', m.source, 'member', m.member)), '[]')
                     FROM memberships m WHERE m.paper_id = p.id) AS memberships,
-                   (SELECT coalesce(array_agg(DISTINCT v.topic), '{}') FROM verdicts v
-                    WHERE v.paper_id = p.id AND v.paper_revision = p.revision) AS graded,
+                   (SELECT coalesce(jsonb_object_agg(o.topic, o.topic_version), '{}') FROM (
+                        SELECT DISTINCT ON (v.topic) v.topic, v.topic_version FROM verdicts v
+                        WHERE v.paper_id = p.id AND v.paper_revision = p.revision
+                        ORDER BY v.topic, v.recorded_at DESC, v.id DESC
+                    ) o) AS versions,
                    (SELECT coalesce(array_agg(o.topic), '{}') FROM (
                         SELECT DISTINCT ON (v.topic) v.topic, v.fit FROM verdicts v
                         WHERE v.paper_id = p.id AND v.paper_revision < p.revision

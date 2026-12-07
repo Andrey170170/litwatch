@@ -52,11 +52,15 @@ async def add(
     primary: str,
     response: dict[str, Any] | None,
     model: str,
+    rules: str | None = None,
 ) -> int:
+    """Record a classification; `rules`, those its memberships are derived under
+    (`core.classification.rules_version`), none for one by hand."""
     row = await (
         await unit.execute(
             "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
-            "primary_class, response, model) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            "primary_class, response, model, rules) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING id",
             (
                 paper.id,
                 paper.revision,
@@ -64,10 +68,18 @@ async def add(
                 primary,
                 Jsonb(response) if response is not None else None,
                 model,
+                rules,
             ),
         )
     ).fetchone()
     return row["id"]
+
+
+async def derived(unit: WriteUnit, classification_id: int, rules: str) -> None:
+    """The classification's memberships derived again under `rules`, no new call."""
+    await unit.execute(
+        "UPDATE classifications SET rules = %s WHERE id = %s", (rules, classification_id)
+    )
 
 
 async def _put(unit: WriteUnit, paper: Paper, m: Membership, class_version: str) -> None:
@@ -90,11 +102,13 @@ async def replace(
     paper: Paper,
     found: list[Membership],
     versions: dict[str, str],
+    sources: list[str] = MACHINE,
 ) -> None:
-    """Make `found` the paper's classifier, uncertain and keyword memberships. The owner's rows
-    stay. `versions` maps each class to the version the memberships were made under."""
+    """Make `found` the paper's classifier, uncertain and keyword memberships, or those of
+    `sources` alone. The owner's rows stay. `versions` maps each class to the version the
+    memberships were made under."""
     await unit.execute(
-        "DELETE FROM memberships WHERE paper_id = %s AND source = ANY(%s)", (paper.id, MACHINE)
+        "DELETE FROM memberships WHERE paper_id = %s AND source = ANY(%s)", (paper.id, sources)
     )
     for m in found:
         await _put(unit, paper, m, versions[m.slug])
@@ -163,23 +177,21 @@ async def recorded(
     return taxonomy_revision is None or row["taxonomy_revision"] == taxonomy_revision
 
 
-async def under(
-    unit: ReadUnit, paper_ids: list[str], taxonomy_revision: str, *, classified: bool = True
-) -> list[str]:
-    """The papers of `paper_ids`, not dropped, whose current text's newest classification is
-    under the tree's `taxonomy_revision` (`Taxonomy.classes_version`), in id order: those a class
-    re-run has classified; without `classified`, those it has still to classify (none yet, or
-    the newest under another tree)."""
+async def newest(unit: ReadUnit, paper_ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    """The newest classification of each paper's current text (its `id`, `taxonomy_revision`,
+    `rules`, `primary_class`, `response` and `model`), or None, for those of `paper_ids` not
+    dropped, in id order: what a class re-run reads of what it still owes
+    (`jobs.steps.owed`)."""
     rows = await (
         await unit.execute(
-            "SELECT p.id FROM papers p LEFT JOIN LATERAL (SELECT c.taxonomy_revision "
-            "FROM classifications c WHERE c.paper_id = p.id AND c.paper_revision = p.revision "
-            "ORDER BY c.id DESC LIMIT 1) c ON true WHERE p.id = ANY(%s) AND NOT p.dropped "
-            "AND (c.taxonomy_revision IS NOT DISTINCT FROM %s) = %s ORDER BY p.id",
-            (paper_ids, taxonomy_revision, classified),
+            "SELECT p.id AS paper_id, c.id, c.taxonomy_revision, c.rules, c.primary_class, "
+            "c.response, c.model FROM papers p LEFT JOIN LATERAL (SELECT * FROM classifications c "
+            "WHERE c.paper_id = p.id AND c.paper_revision = p.revision ORDER BY c.id DESC LIMIT 1) "
+            "c ON true WHERE p.id = ANY(%s) AND NOT p.dropped ORDER BY p.id",
+            (paper_ids,),
         )
     ).fetchall()
-    return [r["id"] for r in rows]
+    return {r["paper_id"]: (None if r["id"] is None else r) for r in rows}
 
 
 async def unclassified(unit: ReadUnit, paper_ids: list[str]) -> list[str]:

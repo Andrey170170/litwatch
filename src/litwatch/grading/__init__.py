@@ -288,15 +288,18 @@ async def due(
 
 
 async def reached(conn: ReadUnit, tree: Taxonomy, ids: list[str]) -> list[tuple[str, str]]:
-    """A class re-run's gradings (pipeline.md, section 10): for each of `ids`, in id order, the
-    active topics its memberships lead to now (`core.grading.grading_topics`), and those a miss
-    was reported for, that have no verdict on its current text, as (paper, topic). A verdict
-    stands whatever tree it was made under, so only a topic newly reached is graded."""
-    active = {t.slug for t in tree.topics if t.status == Status.ACTIVE}
+    """A class re-run's gradings (pipeline.md, section 10; docs/plans/a3-lanes.md, P5): for each
+    of `ids`, in id order, the active topics its memberships lead to now
+    (`core.grading.grading_topics`), and those a miss was reported for, whose latest verdict on
+    its current text is not under the topic's current version (none, or one under another), as
+    (paper, topic): every topic it reaches, the class's own or not, is graded under the topic as
+    it is."""
+    active = {t.slug: t.version for t in tree.topics if t.status == Status.ACTIVE}
     found = []
     for row in await store.reach(conn, ids):
         should = grading_topics(tree, row["memberships"], row["held"]) | set(row["missed"])
-        found += [(row["paper_id"], s) for s in sorted(should & active - set(row["graded"]))]
+        owed = [s for s in should & active.keys() if row["versions"].get(s) != active[s]]
+        found += [(row["paper_id"], s) for s in sorted(owed)]
     return found
 
 

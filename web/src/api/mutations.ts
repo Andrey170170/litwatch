@@ -8,7 +8,7 @@ import { useMutation, useMutationState, useQueryClient, type QueryClient } from 
 import { useCallback, useSyncExternalStore } from "react";
 import { ApiError, api, ok, type Schemas } from "./client";
 import { digestQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
-import { type Job, type JobAction, underWay } from "@/lib/jobs";
+import { type Job, type JobMove, underWay } from "@/lib/jobs";
 import { rememberCard } from "@/lib/remember";
 import { acknowledged, importLine, labelled, noted, type Quality, type Seen, type Session, type SessionRow, sessionRow, settle, type Settled, settleFromPaper, type Waiting } from "@/lib/settings";
 import { plural } from "@/lib/format";
@@ -236,7 +236,7 @@ export function useJobAction() {
   const qc = useQueryClient();
   const card = settling<{ id: number }>("fulltext", (v) => v);
   return useMutation({
-    mutationFn: async ({ job, action, ceiling }: { job: Job; action: JobAction; ceiling?: number }) => {
+    mutationFn: async ({ job, action, ceiling }: { job: Job; action: JobMove; ceiling?: number }) => {
       const body = ceiling == null ? undefined : { ceiling };
       if (job.pass_id == null) ok(await api.POST("/api/jobs/{job_id}/{action}", { params: { path: { job_id: job.id!, action } }, body }));
       else ok(await api.POST("/api/settings/fulltext/{pass_id}/now", { params: { path: { pass_id: job.pass_id } } }));

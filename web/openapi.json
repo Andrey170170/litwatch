@@ -3123,7 +3123,7 @@
     "/api/jobs/reruns": {
       "post": {
         "summary": "Rerun",
-        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now. A topic re-run grades them under the topic's version\nnow (D3), and fails should the topic be edited before its grading is done; a class re-run\n(`class`) classifies them again under the tree's version now, then grades what that newly\nreaches, and fails should the tree be edited before it is done. The same re-run not ended\nyet is not made again: Run goes on with one not run, under the new ceiling; else the one\nfound answers only as asked, under its ceiling, queued or running for Run, not run for\nNot now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs\njobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit\n(409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs\npage's groups.",
+        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now. A topic re-run grades them under the topic's version\nnow (D3), and fails should the topic be edited before its grading is done; a class re-run\n(`class`) judges them under the taxonomy now (`steps.Pin`) until it owes them nothing\n(`steps.owed`: classified under the tree, memberships under the rules, every topic they\nreach graded under its version), and fails should the taxonomy move before it is done. The\nsame re-run not ended yet is not made again: Run goes on with one not run, under the new\nceiling; else the one found answers only as asked, under its ceiling, queued or running for\nRun, not run for Not now (409 otherwise, saying where it is). Run needs the schedule on,\nwhose worker runs jobs; neither runs while the papers of the topic's or class's subtree\nre-sort after an edit (409, `RESORTING`), as its scopes would read their old standing.\nAnswers with the Jobs page's groups.",
         "operationId": "rerun_api_jobs_reruns_post",
         "requestBody": {
           "content": {
@@ -3250,7 +3250,7 @@
     "/api/jobs/{job_id}/{action}": {
       "post": {
         "summary": "Act",
-        "description": "Run now, With tonight's run or Discard a job not run; Try again (`again`) a failed one,\na Process job only while no step of its paper waits on the owner, checked under the paper's\nsettle lock. Run now and With tonight's run take a re-run's or a replay's new ceiling,\nwhich a job its ceiling stopped needs above what it spent; a job other than Process runs\nonly with the schedule on, as in `rerun`, and a replay only while no other is under way. A\ndiscarded re-run lets go of its text passes.\nAnswers with the page's groups as they stand after it.",
+        "description": "Run now, With tonight's run or Discard a job not run; Try again (`again`) a failed one,\na Process job only while no step of its paper waits on the owner, checked under the paper's\nsettle lock, a class re-run only while its class is in the tree and the taxonomy is what it\njudged under (else 409: its Try again is the offer afresh, `offer` on its row). Run now and\nWith tonight's run take a re-run's or a replay's new ceiling, which a job its ceiling\nstopped needs above what it spent; a job other than Process runs only with the schedule on,\nas in `rerun`, and a replay only while no other is under way. A discarded re-run lets go of\nits text passes. Answers with the page's groups as they stand after it.",
         "operationId": "act_api_jobs__job_id___action__post",
         "parameters": [
           {
@@ -5817,6 +5817,30 @@
             "title": "Scopes",
             "default": []
           },
+          "since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Since"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          },
           "papers": {
             "type": "integer",
             "title": "Papers"
@@ -5892,7 +5916,8 @@
                 "run",
                 "tonight",
                 "discard",
-                "again"
+                "again",
+                "offer"
               ]
             },
             "type": "array",
@@ -5910,7 +5935,7 @@
           "at"
         ],
         "title": "Job",
-        "description": "One row of the Jobs page (DESIGN.md, Jobs): a job (`id`), or a Deep card the owner asked\nfor (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready\nis queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);\n`cost` is what its runs spent so far, None before any and for a card, which runs on the\nsubscription. `at` is when it last changed state. A re-run has its topic (`of` \"class\": a\nclass re-run, `topic` naming its class, `graded` how many it classified and graded),\n`scopes`, the `estimate` it was offered with and its `ceiling`, a replay its estimate and\nceiling;\nstopped by the ceiling, `error` says where. A digest written again has its `digest` and\ntopic.\n`actions` are those its state allows: Run now, With tonight's run and Discard while it is\nnot run; Try again once it failed, for a card only once it waits for the owner (a card that\nfailed fewer runs is tried again by the next nightly run)."
+        "description": "One row of the Jobs page (DESIGN.md, Jobs): a job (`id`), or a Deep card the owner asked\nfor (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready\nis queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);\n`cost` is what its runs spent so far, None before any and for a card, which runs on the\nsubscription. `at` is when it last changed state. A re-run has its topic (`of` \"class\": a\nclass re-run, `topic` naming its class, `graded` how many it classified and graded),\n`scopes` (a date range's first and last day, `since` and `until`), the `estimate` it was\noffered with and its `ceiling`, a replay its estimate and ceiling;\nstopped by the ceiling, `error` says where. A digest written again has its `digest` and\ntopic.\n`actions` are those its state allows: Run now, With tonight's run and Discard while it is\nnot run; Try again once it failed, for a card only once it waits for the owner (a card that\nfailed fewer runs is tried again by the next nightly run); a failed class re-run's Try\nagain is `offer` once the taxonomy moved from what it judged under, none once its class is\ngone, `error` then saying so."
       },
       "JobDigest": {
         "properties": {

@@ -3,9 +3,11 @@ may judge a scope of papers again.
 
 A topic re-run, after a topic edit, records a new verdict per paper under the topic's current
 version, each settling its paper. A class re-run, after a class edit (docs/plans/a3-lanes.md,
-P5), classifies its papers again against the whole tree, under the tree's current version, then
-grades each for the active topics its memberships now lead to that have no verdict on its text
-(a verdict stands whatever tree it was made under). Either then works the Brief and Weight
+P5), judges its papers under the taxonomy as it was made (`steps.Pin`) until it owes them
+nothing (`steps.owed`): each classified under the tree's version (again, against the whole
+tree, when its newest classification is not; its memberships derived again, no call, when only
+the rules they come from moved), and graded for every active topic its memberships lead to
+with no verdict under the topic's current version. Either then works the Brief and Weight
 re-checks its verdicts queued, all through its own gateway under its one ceiling; its Deep
 passes go to the Deep worker as background work.
 
@@ -24,10 +26,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
-from litwatch import fulltext, grading
+from litwatch import fulltext
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config, RoleConfig
 from litwatch.core import Depth, Status, Taxonomy, Topic
+from litwatch.core.classification import Thresholds
 from litwatch.core.grading import GRADERS
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.jobs import steps
@@ -35,10 +38,8 @@ from litwatch.jobs.context import ModelRun
 from litwatch.llm.ceiling import Bound, Ceiling, listed_bound, route
 from litwatch.llm.types import DEFAULT_MAX_TOKENS
 from litwatch.store import calls, quality
-from litwatch.store import classifications as classifications_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
-from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
 from litwatch.store import work as work_store
 
@@ -234,40 +235,45 @@ class Chunk:
     failed: str | None = None
 
 
-def edited_since(job: dict[str, Any], tree: Taxonomy) -> bool:
+# Why a class re-run can no longer run: what it judges under moved, or its class is gone.
+STALE = "the taxonomy was edited since; re-run it from there"
+RETIRED = "the class is no longer in the tree"
+
+
+def edited_since(job: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
     """Whether what the re-run judges under was edited since it was made, its judging not done
     (papers past its cursor, or kept, `deferred`: left to a night, or made stale by the edit):
-    its results would be under two versions. A topic re-run's topic; a class re-run's tree,
-    whose classes' version its classifications record, and its active topics, whose versions
-    its gradings record (`Taxonomy.grading_version`). The editor offers a re-run of the new
-    one."""
+    its results would be under two versions. A topic re-run's topic; a class re-run's
+    fingerprint (`stale`). The editor offers a re-run of the new one."""
     scope = job["scope"]
     left = job["done"] < len(scope["papers"]) or bool(job.get("deferred"))
     if "class" in scope:
-        return left and pinned(scope) != (tree.classes_version, tree.grading_version)
+        return left and stale(scope, tree, thresholds)
     topic = tree.topic(scope["topic"])
     made = scope.get("version")
     return left and made is not None and topic is not None and made != topic.version
 
 
-def pinned(scope: dict[str, Any]) -> tuple[str, str]:
-    """What a class re-run judges under: the tree's classes' version and its active topics'."""
-    return scope["taxonomy"], scope["grading"]
+def stale(scope: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
+    """Whether a class re-run's pin (`steps.Pin`: the tree, every topic's version and status,
+    the membership rules) is no longer the tree's, whatever it has left: Try again would judge
+    under a snapshot gone, so Jobs offers it afresh."""
+    return steps.Pin.of(scope).fingerprint != steps.fingerprint(tree, thresholds)
 
 
-def gone(job: dict[str, Any], tree: Taxonomy | None) -> str | None:
+def gone(job: dict[str, Any], tree: Taxonomy | None, thresholds: Thresholds) -> str | None:
     """Why the re-run can no longer run, or None: its topic is no longer followed and active,
     its class no longer in the tree, or what it judges under was edited (`edited_since`)."""
     scope = job["scope"]
     if "class" in scope:
         if tree is None or scope["class"] not in {c.slug for c in tree.classes}:
-            return "the class is no longer in the tree"
-        if edited_since(job, tree):
-            return "the taxonomy was edited since; re-run it from there"
+            return RETIRED
+        if edited_since(job, tree, thresholds):
+            return STALE
         return None
     if tree is None or active_topic(tree, scope["topic"]) is None:
         return "the topic is no longer followed and active"
-    if edited_since(job, tree):
+    if edited_since(job, tree, thresholds):
         return "the topic was edited since; re-run it from there"
     return None
 
@@ -288,8 +294,8 @@ async def work(
 ) -> Chunk:
     """The re-run's next chunk: judge the next `size` papers of its scope (`_judge`: a topic
     re-run grades those with no verdict under the topic's current version, D3; a class re-run
-    classifies again those with none under the tree's version, then grades what they newly
-    reach), each recorded result settling its paper; once its scope is judged, work the text
+    does what it owes them, `steps.owed`), each recorded result settling its paper; once its
+    scope is judged, work the text
     passes it queued. Calls go through the run's gateway, under the job's ceiling.
 
     The papers a started nightly is still to grade or to classify (`steps.grade`: `night`,
@@ -323,14 +329,14 @@ async def work(
                 # again; but those it left alone beside the night, kept for after it, and those
                 # whose judging the edit made stale.
                 left = await _unjudged(unit, job, tree, ids)
-                stale = set(judged["stale"])
-                if "class" in job["scope"] and await _moved(unit, job):
-                    stale = set(ids)  # judged under two versions: the job fails as stale
+                moved = set(judged["stale"])
+                if "class" in job["scope"] and await _moved(unit, config, job):
+                    moved = set(ids)  # judged under two snapshots: the job fails as stale
                 # A stale one stays outstanding (`deferred`): the edit fails the job before its
                 # next chunk (`edited_since`), and edited back, that chunk judges it.
-                stale_left = [p for p in ids if p in stale and _in(left, p)]
+                stale_left = [p for p in ids if p in moved and _in(left, p)]
                 failed = {
-                    name: len([p for p in found if p not in stale and p not in held])
+                    name: len([p for p in found if p not in moved and p not in held])
                     for name, found in left.items()
                 }
                 for name, n in [*failed.items(), ("stale", len(stale_left))]:
@@ -340,8 +346,8 @@ async def work(
             # How far it is, from the results themselves: Try again and a run taken back count
             # what earlier tries judged.
             graded = await _judged(unit, job, tree, papers)
-            moved = not (resuming or reached)
-            done_n = job["done"] + (len(ids) if moved else 0)
+            onward = not (resuming or reached)
+            done_n = job["done"] + (len(ids) if onward else 0)
             merged = _merged(job, counts, graded)
             outstanding = list(dict.fromkeys([*deferred_after, *stale_left]))
             after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder, outstanding)
@@ -403,9 +409,9 @@ async def _judge(
 ) -> dict[str, Any]:
     """Judge the chunk's papers through the step Services (D3), their results naming the job,
     whose passes their settles queue and whose run counts them as each is recorded: the grade
-    step's, for the topic (a topic re-run); classification under the tree's version, then the
-    grade step's for what it reaches (a class re-run). Returns the ladder after it and the
-    papers left alone, by why (`steps.grade`)."""
+    step's, for the topic (a topic re-run); what a class re-run owes them (`steps.owed`), the
+    classifications and derivations first (`steps.reclassify`), then the gradings. Returns the
+    ladder after it and the papers left alone, by why (`steps.grade`)."""
     scope = job["scope"]
     if "class" not in scope:
         topic = active_topic(tree, scope["topic"])
@@ -413,14 +419,11 @@ async def _judge(
         return await steps.grade(
             db, config, run, ids=ids, topic=topic, ladder=job["ladder"], job=job["id"]
         )
-    classes, grading_at = pinned(scope)
-    held = await steps.reclassify(
-        db, config, run, ids, classes=classes, grading_at=grading_at, job=job["id"]
-    )
+    pin = steps.Pin.of(scope)
+    held = await steps.reclassify(db, config, run, ids, pin=pin, job=job["id"])
     graded = await steps.grade(
-        db, config, run, ids=ids, classes=classes, grading_at=grading_at, ladder=job["ladder"],
-        job=job["id"],
-    )  # fmt: skip
+        db, config, run, ids=ids, pin=pin, ladder=job["ladder"], job=job["id"]
+    )
     return graded | {k: list(dict.fromkeys([*held[k], *graded[k]])) for k in held}
 
 
@@ -429,44 +432,37 @@ async def _unjudged(
 ) -> dict[str, list[str]]:
     """Those of `ids`, not dismissed, that the re-run has still to judge on their current text,
     by the count their failure goes to: a topic re-run's with no verdict under the topic's
-    version (`grading_failed`); a class re-run's with no classification under the tree's
-    version (`classification_failed`), or classified so and still reaching a topic with no
-    verdict on that text (`grading_failed`)."""
+    version (`grading_failed`); a class re-run's it still owes a classification or memberships
+    derived again (`classification_failed`), or gradings (`grading_failed`; `steps.owed`)."""
     scope = job["scope"]
     if "class" not in scope:
         topic = active_topic(tree, scope["topic"])
         assert topic is not None
         found = await verdicts_store.ungraded_under(unit, topic.slug, topic.version, ids)
         return {"grading_failed": found}
-    classes = scope["taxonomy"]
-    unclassified = await classifications_store.under(unit, ids, classes, classified=False)
-    classified = await classifications_store.under(unit, ids, classes)
-    ungraded = sorted({p for p, _ in await grading.reached(unit, tree, classified)})
-    return {"classification_failed": unclassified, "grading_failed": ungraded}
+    owed = await steps.owed(unit, tree, steps.Pin.of(scope), ids)
+    return {
+        "classification_failed": sorted([*owed.classify, *owed.rederive]),
+        "grading_failed": sorted({p for p, _ in owed.grade}),
+    }
 
 
-async def _moved(unit: ReadUnit, job: dict[str, Any]) -> bool:
-    """Whether a class re-run's tree or active topics moved from what it judges under, read
-    under the taxonomy's lock as its coverage is checked."""
-    live = (
-        await taxonomy_store.classes_version(unit),
-        await taxonomy_store.grading_version(unit),
-    )
-    return live != pinned(job["scope"])
+async def _moved(unit: ReadUnit, config: Config, job: dict[str, Any]) -> bool:
+    """Whether what a class re-run judges under moved from its pin, read under the taxonomy's
+    lock as its coverage is checked."""
+    live = await steps.live_fingerprint(unit, config.classification.thresholds)
+    return live != steps.Pin.of(job["scope"]).fingerprint
 
 
 async def _judged(unit: ReadUnit, job: dict[str, Any], tree: Taxonomy, papers: list[str]) -> int:
     """How many of the re-run's papers it has judged: a topic re-run's graded under the topic's
-    version; a class re-run's classified under the tree's version with no topic they reach left
-    ungraded."""
+    version; a class re-run's it owes nothing (`steps.owed`)."""
     scope = job["scope"]
     if "class" not in scope:
         topic = active_topic(tree, scope["topic"])
         assert topic is not None
         return await verdicts_store.graded_under(unit, topic.slug, topic.version, papers)
-    classified = await classifications_store.under(unit, papers, scope["taxonomy"])
-    left = {p for p, _ in await grading.reached(unit, tree, classified)}
-    return len(classified) - len(left)
+    return len((await steps.owed(unit, tree, steps.Pin.of(scope), papers)).done)
 
 
 async def _night_grading(db: DatabaseGate) -> bool:

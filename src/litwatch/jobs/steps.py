@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from collections.abc import Awaitable
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -26,7 +27,9 @@ from litwatch import analysis, classification, digests, fulltext, grading, intak
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config
 from litwatch.core import FAILED_RUNS, Cause, Paper, Taxonomy, Topic
+from litwatch.core.classification import Thresholds, rules_version
 from litwatch.core.fulltext import LEASE, RECONCILE_LOOKBACK
+from litwatch.core.taxonomy import judging_version
 from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.intake.collect import missed
@@ -180,8 +183,7 @@ async def grade(
     ids: list[str] | None = None,
     *,
     topic: Topic | None = None,
-    classes: str | None = None,
-    grading_at: str | None = None,
+    pin: Pin | None = None,
     ladder: dict[str, Any] | None = None,
     job: int | None = None,
     judging: bool = False,
@@ -191,27 +193,24 @@ async def grade(
     `FAILED_RUNS` runs in a row is left for the owner, who can have it graded now.
 
     With `topic`, a topic re-run's (jobs.md, D3): the papers of `ids` that have no verdict under
-    the topic's current version. With `classes`, a class re-run's, the tree's version it
-    classifies under (`reclassify`) and `grading_at`, the active topics' it grades under
-    (`Taxonomy.grading_version`): the papers of `ids` classified under it, for each active
-    topic their memberships lead to now with no verdict on their current text
-    (`grading.reached`). A re-run's grading starts as far down its graders' lists as its
+    the topic's current version. With `pin`, a class re-run's: the gradings it owes (`owed`),
+    each reached topic of a paper whose classification is current with no verdict under the
+    topic's current version. A re-run's grading starts as far down its graders' lists as its
     `ladder` entry (`_rung`) says its earlier tries in job `job` reached on the same text (D4).
     Its recorded verdicts name the job, whose passes their settle queues; one recorded under
-    that version (a topic re-run's), or on that text (a class re-run's), meanwhile drops the
-    result; a failure is not recorded but kept in the ladder for the next try. It leaves alone
-    the papers a started nightly is still to grade (`_held_back`), decided as it reads them and
-    again under each paper's lock as it records: those the night grades (for the topic, or any:
-    `night`), whose passes stay the night's, outside the re-run's ceiling and inside the digests'
-    wait, and those the night has yet to classify (`pending`), which classification may yet give
-    it. A grading recorded after the topic, the tree or its active topics were edited (`stale`)
-    is dropped. Returns
-    the ladder after it (empty for the nightly's) and those three lists of papers. With
+    the topic's version meanwhile drops the result (record once); a failure is not recorded but
+    kept in the ladder for the next try. It leaves alone the papers a started nightly is still
+    to grade (`_held_back`), decided as it reads them and again under each paper's lock as it
+    records: those the night grades (for the topic, or any: `night`), whose passes stay the
+    night's, outside the re-run's ceiling and inside the digests' wait, and those the night has
+    yet to classify (`pending`), which classification may yet give it. A grading recorded after
+    the topic was edited, or what a class re-run judges under moved (`stale`), is dropped.
+    Returns the ladder after it (empty for the nightly's) and those three lists of papers. With
     `judging`, the nightly's (`classify`)."""
     ladder = dict(ladder or {})
     held: dict[str, list[str]] = {"night": [], "pending": [], "stale": []}
-    rerun = topic is not None or classes is not None
-    pinned = (classes, grading_at)
+    rerun = topic is not None or pin is not None
+    thresholds = config.classification.thresholds
     async with db.read("grade: due") as unit:
         tree = await taxonomy_store.load(unit)
         if tree is None:
@@ -223,16 +222,15 @@ async def grade(
                 todo = await verdicts_store.ungraded_under(
                     unit, topic.slug, topic.version, ids or []
                 )
+                owing = [(p, topic.slug) for p in todo]
             else:
-                assert classes is not None
-                todo = await classifications_store.under(unit, ids or [], classes)
-            for why, papers in (await _held_back(unit, tree, topic, todo, pinned)).items():
-                held[why] += papers
-            todo = [p for p in todo if not any(p in papers for papers in held.values())]
-            if topic is not None:
-                pairs = [(p, topic.slug) for p in todo]
-            else:
-                pairs = await grading.reached(unit, tree, todo)
+                assert pin is not None
+                owing = (await owed(unit, tree, pin, ids or [])).grade
+                todo = sorted({p for p, _ in owing})
+            why = await _held_back(unit, tree, topic, todo, pin, thresholds)
+            for reason, papers in why.items():
+                held[reason] += papers
+            pairs = [(p, t) for p, t in owing if not any(p in papers for papers in held.values())]
             found = {
                 p.id: p for p in await papers_store.get_many(unit, sorted({p for p, _ in pairs}))
             }
@@ -261,12 +259,14 @@ async def grade(
             async with word.change(
                 db, paper_id, cause=Cause.VERDICT, rules=rules, job=job, name="record grading"
             ) as done:
-                if rerun and (why := await _held_back(done.unit, tree, topic, [paper_id], pinned)):
+                if rerun and (
+                    why := await _held_back(done.unit, tree, topic, [paper_id], pin, thresholds)
+                ):
                     for reason in why:
                         held[reason].append(paper_id)
                     continue
                 retried = judging and await _retried(done.unit, run, g.due.paper, "grading", slug)
-                recorded = await grading.record(done.unit, g, versioned=topic is not None)
+                recorded = await grading.record(done.unit, g, versioned=rerun)
                 if judging and (recorded or g.duplicate):
                     await runs.judged(
                         done.unit, run.run_id, "grade", paper_id, failed=g.verdict is None,
@@ -287,47 +287,120 @@ def _rung(paper_id: str, topic: str, of: Topic | None) -> str:
     return paper_id if of is not None else f"{topic} {paper_id}"
 
 
+@dataclass(frozen=True)
+class Pin:
+    """What a class re-run judges under, pinned in its scope as it was made: the tree's classes
+    (`taxonomy`, `Taxonomy.classes_version`), the rules memberships are derived under (`rules`,
+    `core.classification.rules_version`) and the fingerprint over every input of what it owes
+    (`fingerprint`, `core.taxonomy.judging_version`: those two and every topic's version and
+    status)."""
+
+    taxonomy: str
+    rules: str
+    fingerprint: str
+
+    @classmethod
+    def of(cls, scope: dict[str, Any]) -> Pin:
+        return cls(scope["taxonomy"], scope["rules"], scope["pin"])
+
+    @classmethod
+    def made(cls, tree: Taxonomy, thresholds: Thresholds) -> Pin:
+        """The pin of a class re-run made under the tree as it is."""
+        rules = rules_version(tree.topics, thresholds)
+        taxonomy = tree.classes_version
+        return cls(taxonomy, rules, judging_version(taxonomy, tree.topics, rules))
+
+
+@dataclass
+class Owed:
+    """What a class re-run still owes its papers (`owed`), not dismissed, each in one list:
+    a classification (`classify`: its newest is not under the tree), memberships derived again
+    from its newest classification, no call (`rederive`: under the tree, its memberships under
+    other rules), gradings (`grade`, as (paper, topic): classified so, a topic it reaches with
+    no verdict on its current text under the topic's current version), or nothing (`done`)."""
+
+    classify: list[str] = field(default_factory=list)
+    rederive: dict[str, dict[str, Any]] = field(default_factory=dict)
+    grade: list[tuple[str, str]] = field(default_factory=list)
+    done: list[str] = field(default_factory=list)
+
+
+async def owed(unit: ReadUnit, tree: Taxonomy, pin: Pin, ids: list[str]) -> Owed:
+    """What a class re-run pinned at `pin` still owes the papers of `ids` (docs/plans/
+    a3-lanes.md, P5): its one rule of what is due, which selects a chunk's work (`reclassify`,
+    `grade`) and counts its coverage and progress (`jobs.reruns`); its results are written
+    under the paper's lock only while still due (`classification.record`, `grading.record`,
+    versioned, and `reclassify`'s derivation). `tree` is the live tree, the pin's while its
+    fingerprint holds (`_held_back`)."""
+    found = Owed()
+    current = []
+    for paper_id, row in (await classifications_store.newest(unit, ids)).items():
+        if row is None or row["taxonomy_revision"] != pin.taxonomy:
+            found.classify.append(paper_id)
+        elif row["rules"] != pin.rules:
+            found.rederive[paper_id] = row
+        else:
+            current.append(paper_id)
+    found.grade = await grading.reached(unit, tree, current)
+    graded = {p for p, _ in found.grade}
+    found.done = [p for p in current if p not in graded]
+    return found
+
+
 async def reclassify(
     db: DatabaseGate,
     config: Config,
     run: ModelRun,
     ids: list[str],
     *,
-    classes: str,
-    grading_at: str,
+    pin: Pin,
     job: int,
 ) -> dict[str, list[str]]:
-    """A class re-run's classification (pipeline.md, section 10): the papers of `ids`, not
-    dismissed, whose current text's newest classification is not under the tree's version
-    `classes` (`store.classifications.under`), classified against
-    the whole tree, each recorded classification (`classification.record`, versioned) replacing
-    the paper's machine memberships and settling it under the job, whose passes the settle
-    queues. A failure is the job's, not the paper's: nothing is recorded, and the job's
-    coverage check counts it. It leaves alone the papers a started nightly is still to grade or
-    to classify, and drops all once the tree is no longer at `classes` or its active topics at
-    `grading_at` (`_held_back`), as `grade` does; returns those papers by why."""
-    pinned = (classes, grading_at)
+    """A class re-run's classification (pipeline.md, section 10): the papers of `ids` it owes a
+    classification (`owed`) classified against the whole tree, each recorded classification
+    (`classification.record`, versioned: once per tree) replacing the paper's machine
+    memberships and settling it under the job, whose passes the settle queues; and those it
+    owes memberships derived again from their newest classification, under the rules now, no
+    call (`classification.rederive`), each under the paper's lock only while still owed. A
+    failure is the job's, not the paper's: nothing is recorded, and the job's coverage check
+    counts it. It leaves alone the papers a started nightly is still to grade or to classify,
+    and drops all once what it judges under moved from `pin` (`_held_back`), as `grade` does;
+    returns those papers by why."""
     held: dict[str, list[str]] = {"night": [], "pending": [], "stale": []}
+    thresholds = config.classification.thresholds
     async with db.read("re-classify: due") as unit:
         tree = await taxonomy_store.load(unit)
         if tree is None:
             return held | {"stale": list(ids)}
-        todo = await classifications_store.under(unit, ids, classes, classified=False)
-        for why, papers in (await _held_back(unit, tree, None, todo, pinned)).items():
+        found = await owed(unit, tree, pin, ids)
+        todo = [*found.classify, *found.rederive]
+        for why, papers in (await _held_back(unit, tree, None, todo, pin, thresholds)).items():
             held[why] += papers
         todo = [p for p in todo if not any(p in papers for papers in held.values())]
-        papers = await papers_store.get_many(unit, todo)
+        papers = {p.id: p for p in await papers_store.get_many(unit, todo)}
     rules = word.rules(config)
-    thresholds = config.classification.thresholds
-    async with classification.classify(papers, tree, run.gateway, thresholds) as found:
-        async for c in found:
+    for paper_id in [p for p in todo if p in found.rederive]:
+        async with word.change(
+            db, paper_id, cause=Cause.VERDICT, rules=rules, job=job, name="derive memberships"
+        ) as changed:
+            if why := await _held_back(changed.unit, tree, None, [paper_id], pin, thresholds):
+                for reason in why:
+                    held[reason].append(paper_id)
+                continue
+            now = (await owed(changed.unit, tree, pin, [paper_id])).rederive.get(paper_id)
+            if now is None or not await papers_store.still_current(changed.unit, papers[paper_id]):
+                continue  # derived, or classified again, meanwhile; or its text changed
+            await classification.rederive(changed.unit, papers[paper_id], tree, now, thresholds)
+    asked = [papers[p] for p in found.classify if p in papers]
+    async with classification.classify(asked, tree, run.gateway, thresholds) as answers:
+        async for c in answers:
             if c.error is not None:
                 log.warning("re-run %s: classifying %s failed: %s", job, c.paper.id, c.error)
                 continue
             async with word.change(
                 db, c.paper.id, cause=Cause.VERDICT, rules=rules, job=job, name="record class"
             ) as changed:
-                if why := await _held_back(changed.unit, tree, None, [c.paper.id], pinned):
+                if why := await _held_back(changed.unit, tree, None, [c.paper.id], pin, thresholds):
                     for reason in why:
                         held[reason].append(c.paper.id)
                     continue
@@ -351,25 +424,27 @@ async def _held_back(
     tree: Taxonomy,
     topic: Topic | None,
     paper_ids: list[str],
-    pinned: tuple[str | None, str | None] = (None, None),
+    pin: Pin | None = None,
+    thresholds: Thresholds | None = None,
 ) -> dict[str, list[str]]:
     """Of a re-run's papers, those it leaves alone now, by why: `stale`, all of them, once what
     it judges under has moved: a topic re-run's `topic`'s live version, or a class re-run's
-    tree and active topics, no longer at the versions `pinned` (`classes_version`,
-    `grading_version`; a Process grading under the new ones must stand);
-    else, while a started nightly has not ended its grade step (`store.work.night_grading`),
-    `night`, those `grading.due` gives the night (for the topic, or any topic for a class
-    re-run), and `pending`, those the night has yet to classify, which classification may yet
-    give it (`store.classifications.unclassified`). Read under the taxonomy's lock, and under
-    the papers' as a result is recorded, each by its key."""
+    live fingerprint (`fingerprint`) no longer its `pin`'s (a Process result under the new
+    taxonomy must stand); else, while a started nightly has not ended its grade step
+    (`store.work.night_grading`), `night`, those `grading.due` gives the night (for the topic,
+    or any topic for a class re-run), and `pending`, those the night has yet to classify, which
+    classification may yet give it (`store.classifications.unclassified`). Read under the
+    taxonomy's lock, and under the papers' as a result is recorded, each by its key."""
     if not paper_ids:
         return {}
     if topic is not None:
         live = await taxonomy_store.topic(unit, topic.slug)
         if live is not None and live.version != topic.version:
             return {"stale": list(paper_ids)}
-    elif await _live(unit) != pinned:
-        return {"stale": list(paper_ids)}
+    elif pin is not None:
+        assert thresholds is not None  # a class re-run's rules read the configured thresholds
+        if await live_fingerprint(unit, thresholds) != pin.fingerprint:
+            return {"stale": list(paper_ids)}
     if not await queue.night_grading(unit):
         return {}
     tonight, _ = await grading.due(unit, tree, FAILED_RUNS, None, paper_ids)
@@ -379,9 +454,17 @@ async def _held_back(
     return {k: v for k, v in (("night", night), ("pending", pending)) if v}
 
 
-async def _live(unit: ReadUnit) -> tuple[str | None, str]:
-    """The live tree's classes' version and its active topics' (`_held_back`'s `pinned`)."""
-    return await taxonomy_store.classes_version(unit), await taxonomy_store.grading_version(unit)
+def fingerprint(tree: Taxonomy, thresholds: Thresholds) -> str:
+    """The tree's fingerprint as a class re-run pins it (`Pin`)."""
+    return Pin.made(tree, thresholds).fingerprint
+
+
+async def live_fingerprint(unit: ReadUnit, thresholds: Thresholds) -> str:
+    """The live tree's fingerprint (`Pin.fingerprint`), read by key, without loading the tree:
+    a class re-run's check under each paper's lock."""
+    topics = await taxonomy_store.topics(unit)
+    rules = rules_version(topics, thresholds)
+    return judging_version(await taxonomy_store.classes_version(unit), topics, rules)
 
 
 def _due(paper: Paper, topic: Topic, name: str, ladder: dict[str, Any] | None) -> grading.Due:

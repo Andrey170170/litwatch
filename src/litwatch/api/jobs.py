@@ -20,7 +20,7 @@ from litwatch.core import FAILED_RUNS, Cause, Taxonomy, Topic
 from litwatch.feedback import misses, word
 from litwatch.gates.database import DatabaseGate, ReadUnit, WriteUnit
 from litwatch.intake.search import NoAnswerError
-from litwatch.jobs import replays, reruns
+from litwatch.jobs import replays, reruns, steps
 from litwatch.store import failures, quality
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
@@ -59,9 +59,16 @@ WAITS = "the paper waits on you on Needs you"
 DROPPED = "the paper is dismissed or withdrawn"
 
 
-def _actions(row: dict[str, Any]) -> list[s.JobAction]:
+def _actions(row: dict[str, Any], tree: Taxonomy | None, live: str | None) -> list[s.JobAction]:
+    """The row's actions. A failed class re-run's Try again is the offer afresh (`offer`) once
+    the taxonomy moved from its pin (`live`, the tree's fingerprint now), none once its class
+    is gone: queued again it would judge under a snapshot gone."""
     if row["source"] == "card":  # Try again only once it waits on the owner, as on Needs you
         return ["again"] if row["stuck"] else []
+    if row["of_class"] and row["state"] == "failed":
+        if _retired(row, tree):
+            return []
+        return ["offer"] if row["pin"] != live else ["again"]
     return [
         a
         for a, (sources, _) in MOVES.items()
@@ -69,11 +76,26 @@ def _actions(row: dict[str, Any]) -> list[s.JobAction]:
     ]
 
 
+def _retired(row: dict[str, Any], tree: Taxonomy | None) -> bool:
+    """Whether a class re-run's class is no longer in the tree."""
+    return tree is None or row["topic"] not in {c.slug for c in tree.classes}
+
+
+def _error(row: dict[str, Any], tree: Taxonomy | None) -> str | None:
+    """The row's error; a failed class re-run whose class is gone says so too."""
+    error = row["error"]
+    if not (row["of_class"] and row["state"] == "failed" and _retired(row, tree)):
+        return error
+    if error in (None, reruns.STALE, reruns.RETIRED):
+        return reruns.RETIRED
+    return f"{error}; {reruns.RETIRED}"
+
+
 def _money(value: Any) -> float | None:
     return None if value is None else float(value)
 
 
-def _job(row: dict[str, Any]) -> s.Job:
+def _job(row: dict[str, Any], tree: Taxonomy | None = None, live: str | None = None) -> s.Job:
     card = row["source"] == "card"
     rerun = row["kind"] == "rerun"
     return s.Job(
@@ -99,34 +121,38 @@ def _job(row: dict[str, Any]) -> s.Job:
         if row["digest_topic"] is not None
         else None,
         scopes=row["scopes"] or [],
+        since=row["since"],
+        until=row["until"],
         papers=row["papers"],
         done=row["done"],
         graded=row["counts"].get("graded", 0) if rerun else None,
         cost=_money(row["cost"]),
         estimate=_money(row["estimate"]),
         ceiling=_money(row["ceiling"]),
-        error=row["error"],
+        error=_error(row, tree),
         at=row["at"],
-        actions=_actions(row),
+        actions=_actions(row, tree, live),
     )
 
 
-async def _listing(db: DatabaseGate) -> s.Jobs:
+async def _listing(db: DatabaseGate, config: Config) -> s.Jobs:
     async with db.read("jobs") as unit:
         rows = await jobs_store.listing(unit, DONE_SHOWN, FAILED_RUNS)
+        tree = await taxonomy_store.load(unit)
+    live = None if tree is None else steps.fingerprint(tree, config.classification.thresholds)
     groups: dict[str, list[dict[str, Any]]] = {
         name: [r for r in rows if r["state"] in states] for name, states in _GROUPS.items()
     }
     # Waiting and running in the order they run; the others newest first, as read.
     groups["running"].sort(key=lambda r: (_STATE_ORDER[r["state"]], r["queued_at"], r["id"]))
     groups["not_run"].sort(key=lambda r: (r["queued_at"], r["id"]))
-    return s.Jobs(**{name: [_job(r) for r in found] for name, found in groups.items()})
+    return s.Jobs(**{name: [_job(r, tree, live) for r in found] for name, found in groups.items()})
 
 
 @router.get("")
-async def jobs(db: Db) -> s.Jobs:
+async def jobs(request: Request, db: Db) -> s.Jobs:
     """The jobs and the Deep cards asked for, in the Jobs page's groups."""
-    return await _listing(db)
+    return await _listing(db, request.app.state.config)
 
 
 PROCESS_REFUSED = {
@@ -336,14 +362,15 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
     """Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are
     those of its scopes as they stand now. A topic re-run grades them under the topic's version
     now (D3), and fails should the topic be edited before its grading is done; a class re-run
-    (`class`) classifies them again under the tree's version now, then grades what that newly
-    reaches, and fails should the tree be edited before it is done. The same re-run not ended
-    yet is not made again: Run goes on with one not run, under the new ceiling; else the one
-    found answers only as asked, under its ceiling, queued or running for Run, not run for
-    Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-    jobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit
-    (409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs
-    page's groups."""
+    (`class`) judges them under the taxonomy now (`steps.Pin`) until it owes them nothing
+    (`steps.owed`: classified under the tree, memberships under the rules, every topic they
+    reach graded under its version), and fails should the taxonomy move before it is done. The
+    same re-run not ended yet is not made again: Run goes on with one not run, under the new
+    ceiling; else the one found answers only as asked, under its ceiling, queued or running for
+    Run, not run for Not now (409 otherwise, saying where it is). Run needs the schedule on,
+    whose worker runs jobs; neither runs while the papers of the topic's or class's subtree
+    re-sort after an edit (409, `RESORTING`), as its scopes would read their old standing.
+    Answers with the Jobs page's groups."""
     config = request.app.state.config
     if body.run and not config.schedule.enabled:
         raise HTTPException(status_code=409, detail="the schedule is off: no worker runs jobs")
@@ -353,11 +380,14 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
             tree, offer, chosen = await _class_offered(
                 unit, config, body.taxonomy_class, body.scopes, body.since, body.until
             )
+            pin = steps.Pin.made(tree, config.classification.thresholds)
             scope = {
                 "class": body.taxonomy_class,
                 "revision": offer.topic.revision,
-                "taxonomy": tree.classes_version,
-                "grading": tree.grading_version,
+                # What it judges under (`steps.Pin`), which Try again checks.
+                "taxonomy": pin.taxonomy,
+                "rules": pin.rules,
+                "pin": pin.fingerprint,
                 # Its weekly digests wait for it (`store.jobs.rerunning`).
                 "topics": [t.slug for t in tree.under(body.taxonomy_class)],
             }
@@ -405,7 +435,7 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
                     status_code=409,
                     detail=f"the same re-run is {where} already, its ceiling ${kept:.2f}",
                 )
-    return await _listing(db)
+    return await _listing(db, config)
 
 
 # -- Overview's Run replay -----------------------------------------------------------------------
@@ -473,7 +503,7 @@ async def run_replay(body: s.ReplayIn, request: Request, db: Db) -> s.Jobs:
             if not o.replay.papers:
                 raise HTTPException(status_code=409, detail="no labelled paper in the database")
             await replays.make(c, config, o, body.ceiling)
-    return await _listing(db)
+    return await _listing(db, config)
 
 
 async def _above_spent(c: ReadUnit, job: dict[str, Any], ceiling: float | None) -> None:
@@ -489,18 +519,20 @@ async def _above_spent(c: ReadUnit, job: dict[str, Any], ceiling: float | None) 
 
 @router.post("/{job_id}/{action}", responses=JOB_REFUSED)
 async def act(
-    job_id: int, action: s.JobAction, request: Request, db: Db, body: s.JobRun | None = None
+    job_id: int, action: s.JobMove, request: Request, db: Db, body: s.JobRun | None = None
 ) -> s.Jobs:
     """Run now, With tonight's run or Discard a job not run; Try again (`again`) a failed one,
     a Process job only while no step of its paper waits on the owner, checked under the paper's
-    settle lock. Run now and With tonight's run take a re-run's or a replay's new ceiling,
-    which a job its ceiling stopped needs above what it spent; a job other than Process runs
-    only with the schedule on, as in `rerun`, and a replay only while no other is under way. A
-    discarded re-run lets go of its text passes.
-    Answers with the page's groups as they stand after it."""
+    settle lock, a class re-run only while its class is in the tree and the taxonomy is what it
+    judged under (else 409: its Try again is the offer afresh, `offer` on its row). Run now and
+    With tonight's run take a re-run's or a replay's new ceiling, which a job its ceiling
+    stopped needs above what it spent; a job other than Process runs only with the schedule on,
+    as in `rerun`, and a replay only while no other is under way. A discarded re-run lets go of
+    its text passes. Answers with the page's groups as they stand after it."""
     sources, to = MOVES[action]
     ceiling = body.ceiling if body else None
-    schedule_on = request.app.state.config.schedule.enabled
+    config = request.app.state.config
+    schedule_on = config.schedule.enabled
     # Read first for the locks its unit names: a job's kind and papers never change.
     async with db.read(f"job {action}: kind") as unit:
         job = await jobs_store.get(unit, job_id)
@@ -524,6 +556,11 @@ async def act(
             raise HTTPException(status_code=404, detail="no such job")
         if job["state"] not in sources:
             raise HTTPException(status_code=409, detail=f"the job is {job['state']} now")
+        if action == "again" and "class" in job["scope"]:
+            tree = await taxonomy_store.load(unit)
+            why = reruns.gone(job | {"done": 0}, tree, config.classification.thresholds)
+            if why is not None:  # it would fail at once: its Try again is the offer afresh
+                raise HTTPException(status_code=409, detail=why)
         if job["kind"] != "process" and to in ("queued", "tonight") and not schedule_on:
             raise HTTPException(status_code=409, detail="the schedule is off: no worker runs jobs")
         if to in ("queued", "tonight"):
@@ -532,4 +569,4 @@ async def act(
         await jobs_store.move(unit, job_id, sources, to, held)
         if to == "discarded":
             await fulltext_store.release_job(unit, job_id)
-    return await _listing(db)
+    return await _listing(db, config)
