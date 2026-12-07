@@ -38,6 +38,7 @@ from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate, Query, ReadUnit, WriteUnit
 from litwatch.gates.work import WorkGate
+from litwatch.intake.collect import missed
 from litwatch.jobs import commands, nightly, scheduler, steps, worker
 from litwatch.jobs.context import model_run
 from litwatch.jobs.orchestrator import Turn, Wait
@@ -52,7 +53,7 @@ from litwatch.store import work as queue
 from litwatch.store.calls import tally
 from tests import briefs, settling
 from tests.conftest import TREE, paper
-from tests.fakes import BatchingProvider, ScriptedProvider
+from tests.fakes import FAST, BatchingProvider, ScriptedProvider
 from tests.fakes_http import FakeArchive
 from tests.scripted import CLASSIFY, CONFIG, Scripted
 from tests.sessions import Session, in_write
@@ -371,6 +372,16 @@ async def decided(db, pass_: int, **kwargs: Any) -> fulltext_store.Decision:
         return await fulltext_store.decide(unit, pass_, LEASE, **kwargs)
 
 
+def batching(writer: briefs.Writer) -> ModelGate:
+    """The `brief` role scripted by `writer` on a provider that batches, as a try sent in a
+    night's batches needs: it sends no normal call outside the lane's slots."""
+    providers = {
+        "anthropic": BatchingProvider("anthropic", writer.respond),
+        "openrouter": ScriptedProvider("openrouter", writer.respond),
+    }
+    return ModelGate(briefs.CONFIG.models, providers, retry_delays=(0.0,), batch_options=FAST)
+
+
 async def lane_full(conn: Session) -> None:
     """The passes lane's four slots taken by tries running normal calls."""
     await conn.execute(
@@ -518,9 +529,8 @@ async def test_the_owners_request_voids_a_batched_admission_not_yet_started(
     if when == "taken":
         writer = briefs.Writer()
         w = TextPassWorker(
-            db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())),
-            writer.gate(briefs.CONFIG),
-        )  # fmt: skip
+            db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), batching(writer)
+        )
         with working(Work(taken)):
             later = await w(taken)
         assert later is not None and writer.asked == []
@@ -537,6 +547,42 @@ async def test_the_owners_request_voids_a_batched_admission_not_yet_started(
     await a_slot_freed(conn)
     again = await take(gate, ["fulltext"])
     assert again is not None and again.id == taken.id and again.batch_until is None
+
+
+async def test_a_batched_try_that_would_make_a_normal_call_takes_the_lanes_admission_first(
+    conn: Session, db
+):
+    """P's automatic Brief is admitted to the night's batches, the passes lane's slots full;
+    its route makes a normal call (its provider does not batch). Its try sends nothing, gives
+    its pass back and is put back to take a slot of the lane, its calls normal while the night
+    still batches; once a slot frees, it writes the Brief (review round 2 of P3e, item 10)."""
+    deadline = datetime.now(UTC) + timedelta(hours=2)
+    await open_night(conn, db, batch_until=deadline)
+    pid = await queued_brief(conn)
+    await lane_full(conn)
+    gate = WorkGate(db)
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None and taken.batch_until == deadline
+    writer = briefs.Writer()
+    w = TextPassWorker(
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), writer.gate(briefs.CONFIG)
+    )
+    with working(Work(taken)):
+        later = await w(taken)
+    assert later is not None and writer.asked == []
+    async with db.write("test: the gate puts it back") as unit:
+        assert await queue.again(unit, taken, later.at)
+    (found,) = await rows(conn, "SELECT state FROM fulltext_passes WHERE id = %s", pid)
+    assert found["state"] != "running"
+    assert await take(gate, ["fulltext"]) is None  # no slot
+    await a_slot_freed(conn)
+    again = await take(gate, ["fulltext"])
+    assert again is not None and again.id == taken.id and again.batch_until is None
+    with working(Work(again)):
+        await w(again)
+    assert len(writer.asked) == 1
+    (found,) = await rows(conn, "SELECT state FROM fulltext_passes WHERE id = %s", pid)
+    assert found["state"] == "done"
 
 
 @pytest.mark.parametrize("started", [True, False])
@@ -572,7 +618,7 @@ async def test_with_the_schedule_off_a_started_try_resumes_after_its_night(
     assert again is not None and again.id == taken.id
     writer = briefs.Writer()
     w = TextPassWorker(
-        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), writer.gate(briefs.CONFIG),
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), batching(writer),
         nights_only=True,
     )  # fmt: skip
     with working(Work(again)):
@@ -604,7 +650,7 @@ async def test_the_worker_sends_a_batched_try_to_its_deadline_on_a_run_of_its_ow
     monkeypatch.setattr(fulltext, "wave", watched)
     writer = briefs.Writer()
     w = TextPassWorker(
-        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), writer.gate(briefs.CONFIG)
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), batching(writer)
     )
     taken = await take(WorkGate(db), ["fulltext"])
     assert taken is not None
@@ -1508,23 +1554,39 @@ async def test_the_share_counts_each_paper_as_its_latest_try_ended(
         assert await rows(conn, "SELECT 1 FROM digests") != []
 
 
+# A category harvested in part whose live feed was fetched and archived (`intake.collect`).
+LIVE: dict[str, Any] = {"complete": False, "source": "atom", "feed_archived": True}
+
+
+def test_a_weekend_day_has_no_listing_to_miss():
+    """arXiv lists nothing on a Saturday or a Sunday: no category's listing of one is missed,
+    whatever intake held (D8)."""
+    unavailable = {"categories": {"cs.CL": {"complete": False, "source": "unavailable"}}}
+    assert missed(unavailable, date(2026, 12, 12)) == []
+    assert missed(unavailable, date(2026, 12, 13)) == []
+    assert missed(unavailable, date(2026, 12, 11)) == ["cs.CL"]
+
+
 @pytest.mark.parametrize(
     ("category", "withheld"),
     [
         ({"complete": False, "source": "unavailable", "cached_feed_dates": []}, True),
         ({"complete": False, "source": "atom-cache", "cached_feed_dates": ["2026-12-07"]}, True),
         ({"complete": False, "source": "atom-cache", "cached_feed_dates": ["2026-12-08"]}, False),
-        ({"complete": False, "source": "atom", "cached_feed_dates": []}, False),
+        (LIVE | {"feed_dates": ["2026-12-07"], "cached_feed_dates": ["2026-12-07"]}, True),
+        (LIVE | {"feed_dates": ["2026-12-08"], "cached_feed_dates": ["2026-12-08"]}, False),
+        (LIVE | {"feed_dates": [], "cached_feed_dates": ["2026-12-07"]}, False),
         ({"complete": True}, False),
     ],
 )
 async def test_a_night_whose_intake_may_have_missed_the_listing_writes_no_digests(
     conn: Session, db, monkeypatch, category, withheld
 ):
-    """Intake harvested cs.CL only in part, and holds neither the live feed nor a cached one of
-    the night's day: what arrived is still judged, but the night writes no digest, its error
-    naming the day and the category. A cached feed of that day, the live feed or a complete
-    harvest covers it, and the digests are written (D8)."""
+    """Intake harvested cs.CL only in part, and holds no feed, live or cached, of the night's
+    day (none, a cache of the day before, a live feed fetched before the day's announcement):
+    what arrived is still judged, but the night writes no digest, its error naming the day and
+    the category. A feed of that day, cached or live, an empty live feed (a quiet day: arXiv
+    announced nothing) or a complete harvest covers it, and the digests are written (D8)."""
     from types import SimpleNamespace  # noqa: PLC0415
 
     await a_quiet_listing(conn)
@@ -1756,6 +1818,30 @@ async def test_an_upgraded_fire_the_image_before_attempted_is_not_dropped_as_too
         async with db.write("test: the fire's first claim") as unit:
             said.append(await check(unit, item))
     assert said[0] is None and said[1] == f"due more than {scheduler.CATCH_UP} ago"
+
+
+async def test_with_the_schedule_off_an_upgraded_fire_the_image_before_started_goes_on(
+    conn: Session, db
+):
+    """The schedule is off, and the image before P3 had taken a fire due an hour ago: made a
+    parent on upgrade, with its marker, neither the startup sweep ends it unrun nor its first
+    claim's check, as for a fire this image started (review round 2 of P3e, item 12)."""
+    fired = (datetime.now(UTC) - timedelta(hours=1)).replace(second=0, microsecond=0)
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, lasting, attempts, not_before) "
+        "VALUES ('nightly', %s, 'nightly', 'nightly', true, 1, %s)",
+        (fired.isoformat(), fired),
+    )
+    async with db.write("test: serve starts") as unit:
+        assert await queue.earlier_nightlies(unit) == 1
+        assert await queue.end_unstarted(unit, NIGHTLY.kind, [{"say": "not run"}]) == 0
+    (r,) = await rows(conn, "SELECT id, state FROM work_items")
+    assert r["state"] == "pending"
+    schedule = Schedule(enabled=False, timezone="UTC", nightly=f"{fired.minute} {fired.hour} * * *")
+    check = scheduler.unserved(CONFIG.model_copy(update={"schedule": schedule}))
+    item = await a_turn(db, cast(Any, SimpleNamespace(id=r["id"])))
+    async with db.write("test: the fire's first claim") as unit:
+        assert await check(unit, item) is None
 
 
 @pytest.mark.parametrize("later", ["past its catch-up", "after the schedule changed"])

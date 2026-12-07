@@ -1234,8 +1234,9 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
     """A nightly dies with its pass's call in a batch and is given up, ended as its cancel ends
     it; once the lease runs out the pass's own item takes it over, its lease still carrying the
     night's batch deadline, and is answered from that batch if it ended; if not, once that
-    deadline is past, it is cancelled and its unanswered call goes as a normal call. The try is
-    on a `fulltext` run of its own."""
+    deadline is past, it is cancelled, and the try, which may only batch, is put back to take the
+    lane's admission, its unanswered call then a normal call (review round 2 of P3e, item 10).
+    The try is on a `fulltext` run of its own."""
     await passing(conn)
     fake = ft.ready(FakeArchive())
     monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
@@ -1276,12 +1277,20 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
 
             await until(cancelled, 5)
             anthropic.end("msgbatch_1", set())
-            await asyncio.wait_for(worked, 5)
-            assert len(anthropic.calls) == 1
+            later = await asyncio.wait_for(worked, 5)
+            assert later is not None and anthropic.calls == []
         else:
             anthropic.end("msgbatch_1")
             await passes(item)
             assert anthropic.calls == []
+    if still_running:
+        async with db.write("test: the gate puts it back") as unit:
+            assert await queue.again(unit, item, later.at)
+        again = await take(WorkGate(db), ["fulltext"])
+        assert again is not None and again.id == item.id and again.batch_until is None
+        with working(Work(again)):
+            await passes(again)
+        assert len(anthropic.calls) == 1
     (row,) = await ft.passes(conn)
     found = await conn.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")
     written = [(r["counts"] or {}).get("briefs_written") for r in await found.fetchall()]

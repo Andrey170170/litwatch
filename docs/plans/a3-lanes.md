@@ -29,8 +29,9 @@ not how the system reaches them.
   arrived. A night whose judging went wrong writes no digests rather than misleading ones (D8).
 - **The owner's requests.** A paper the owner adds or asks for again (Process, Run now, a retry after a night's
   failure) starts at once and finishes about as fast as its model calls allow, night or day.
-- **Large background work.** A big re-run or regrade may take days; it never delays the nightly or changes what the
-  nightly produces.
+- **Large background work.** A big re-run or regrade may take days; it never delays or interrupts the nightly
+  (amended 2026-12-06). A re-run's verdict on a paper the night's digests take may appear in them: it is the newer
+  judgement the owner asked for.
 
 Order, timing, batching and which run counts what are internal, free to change wherever that makes the code
 simpler. A review finding about internal timing that leaves these outcomes intact is a nit.
@@ -200,10 +201,10 @@ Found in a survey of the code at 3a68a63e:
   - **The intake commands hold `nightly` exclusive,** as the parent does (`intake`, `intake --catalog-from`, a
     served `intake archive`), so none revises a paper while a night runs; the parent's intake step holds its own
     step.
-  - **A re-run leaves alone the papers the open night is still due to grade, or its digests could list:** the
-    night grades the first under the current topics, so the passes its grading queues are the night's, outside any
-    re-run's ceiling; a grade written beside the night would change what its digests list. The re-run keeps both
-    and grades them once the night has ended, unless the night gave them a verdict under the topic's version.
+  - **A re-run leaves alone the papers the open night is still due to grade:** the night grades them under the
+    current topics, so the passes its grading queues are the night's, outside any re-run's ceiling. The re-run keeps
+    them and grades them once the night's grade step has ended, unless the night gave them a verdict under the
+    topic's version. It may grade a paper the night's digests take; their newer verdict is the owner's to see.
   - **`admission` stays, still written, until P6:** the item's first exclusive hold, so the image before P7 runs on a
     rollback as it does now. P6 drops it with the other columns kept for rollback.
   - **Owner Deep requests need nothing at the Model gate:** their model calls are made by the deep service, and they
@@ -332,12 +333,15 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 
 - **D8. Digests are written unless the night's judging failed** (amended 2026-12-06). A failed step does not stop
   the night, but the digests step runs only when intake, classify, analyse and grade each ended done, intake may
-  have missed no category's listing of the night's day, and none failed for more than 10% of the papers it took on,
-  each paper once (a provider outage that fails every call is a failed step). Otherwise
+  have missed no category's listing of the night's day, and none failed for more than 10% of the papers it first
+  took on that night, each paper once (a provider outage that fails every call is a failed step; a paper an earlier
+  night failed on, tried again, counts neither way, so a quiet night retrying one stuck paper still writes its
+  digests). Otherwise
   the night writes no digests and records none, and ends done with failures naming the step and the share. Its
   papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
   whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
-  judging holds. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
+  judging holds. A topic's weekly waits while a re-run of that topic runs: the nightly skips it, and the first
+  night after the re-run ends writes it, as a missing weekly. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
   the owner's explicit request and writes from what exists, as today, whatever the last night's judging did. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
@@ -390,7 +394,7 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
 | **P1** | **Lanes and pool reserves.** The `lanes` table and the kind→lane map (D1). `take` admits by lane, with per-kind admissions inside. Text passes go from slots to a capacity of 4. The pool goes to 14, with its reserves. The run lock stays: behaviour is unchanged except that passes no longer collide. | V1, V8; CI; merge and deploy. |
 | **P2** | **Turns.** The `parent_id` index, `OrchestratorWorker`, `step` and `Wait`, fan-in in the end unit, recorded deadline releases, a parent-owned run with liveness from the parent. Built and tested with a test Orchestrator; nothing uses it yet. | V2; CI; merge (no behaviour change). |
 | **P7** | **Declared work** (amendment). <ul><li>The map in `core.work`: lane, level, holds and needs per work class; every submitter reads them from it, and a class without a declaration can't be submitted.</li><li>A `work_holds` table, shared and exclusive; holds taken all at once under one global claim lock, which replaces P1's lane-row lock; `admission` still written for the previous image.</li><li>`take` reads needs as named SQL predicates and orders a lane by the levels set from the map.</li><li>Built and tested with test classes and a test need. The run lock stays, so behaviour is unchanged.</li></ul> | V9; CI; merge (no behaviour change). |
-| **P3** | **The nightly as steps; the run lock goes.** <ul><li>The six step Services and the nightly Orchestrator.</li><li>The night's text passes as ordinary queue work, batched while the night batches, and the digests' wait checking the queue on a timer (D2); digests withheld when the night's judging failed (D8).</li><li>Background work during the night in its lane, with no barrier; the parent holding `nightly` and `digests` to its end, so other digest writers and the intake commands wait for it; the nightly lane over fires and CLI nightlies; a re-run leaving alone the papers the night is still due to grade or its digests could list.</li><li>Job chunks on the step Services, the re-run's grading merged into grade (D3); no job run evicted while a chunk is active.</li><li>Lanes routed by job subtype and Deep purpose; fires submitted ahead of time; record once; the CLI nightly with scheduling off; `digests write` and intake under their holds; every class declared.</li><li>Removed: the run lock, `nightly_waits`, `unpublished`, `wake`, the full-text owner-only rule; the held-across-calls list is empty.</li><li>The rollback step is written.</li></ul> | V3, V4; the rollback rehearsal; merge and deploy. |
+| **P3** | **The nightly as steps; the run lock goes.** <ul><li>The six step Services and the nightly Orchestrator.</li><li>The night's text passes as ordinary queue work, batched while the night batches, and the digests' wait checking the queue on a timer (D2); digests withheld when the night's judging failed (D8).</li><li>Background work during the night in its lane, with no barrier; the parent holding `nightly` and `digests` to its end, so other digest writers and the intake commands wait for it; the nightly lane over fires and CLI nightlies; a re-run leaving alone the papers the night is still due to grade.</li><li>Job chunks on the step Services, the re-run's grading merged into grade (D3); no job run evicted while a chunk is active.</li><li>Lanes routed by job subtype and Deep purpose; fires submitted ahead of time; record once; the CLI nightly with scheduling off; `digests write` and intake under their holds; every class declared.</li><li>Removed: the run lock, `nightly_waits`, `unpublished`, `wake`, the full-text owner-only rule; the held-across-calls list is empty.</li><li>The rollback step is written.</li></ul> | V3, V4; the rollback rehearsal; merge and deploy. |
 | **P4** | **Taxonomy edits commit, then settle.** The settle queue and its `settle` kind. `save_taxonomy`, reorder and the CLI import queue papers instead of settling inline. Save returns `Saved` and the count, and the API reports which classes are re-sorting; the client is regenerated and today's topic editor still works. The CLI import drains the queue itself. | V5; the rollback rehearsal; merge and deploy. |
 | **P5** | **The taxonomy write API.** <ul><li>Backend: class edit, YAML import, moving a topic, the class re-run.</li><li>Web: the class editor in place, Import YAML, the topic's Class field, the "Re-sorting N papers" line, the `.st` chip on the Taxonomy row and topic page, and the topic editor's "re-run not run ›".</li><li>The OpenAPI client regenerated.</li></ul> | V6; the rollback rehearsal; merge and deploy. |
 | **P6** | **Cleanup.** Columns and code kept for rollback dropped (`admission` among them, once holds replace it), with a rollback step that adds back what the previous image reads; the spec's status, the backlog, and pitfalls if any recurred. | CI; merge and deploy; then the night (V7). |
@@ -593,7 +597,8 @@ section 6's leases).
   such a pass (its process gone) is the pass's one item's, `store.fulltext.decide`'s `_TAKEABLE`.
 - The digests' wait is a timer (D2): before the digests step the parent reads `digests.waiting`: the open Focus
   Briefs and Area re-checks (`store.digests.waiting_passes`, whenever queued) of the papers each digest the night
-  writes (`digests.tonight`: failed ones again, the daily, a missing weekly) would take (`digests.selection`, the
+  writes (`digests.tonight`: failed ones again over their first window, the daily, a missing weekly recapping the
+  dailies up to the night's day, none of a topic a re-run of it is running, `store.jobs.rerunning`) would take (`digests.selection`, the
   writer's own, an Area's papers whose re-check is pending included), each look a turn raising `Wait` for
   `WAIT_TICK` (two minutes) on, never past the cutoff; past it, only those running under a claim made by the cutoff
   (`running_by`), up to the cutoff plus `DRAIN`. The parent's turns take the taxonomy lock shared, as the wait reads
@@ -603,28 +608,35 @@ section 6's leases).
   it, so a close by cancel, failure or rollback keeps it. `--no-digests` waits for nothing.
 - D8: once the passes step has ended, the parent fixes in its scope whether the digests are withheld
   (`jobs.nightly._withheld`): intake, classify, analyse or grade ended failed; intake may have missed a category's
-  listing of the night's day (its result's `coverage`, `intake.collect.missed`: not harvested in full, with neither
-  the live feed nor a cached one of that day); or a step failed on more than 10% of the papers it took on, each
-  paper once, as its latest try there ended (`judged`, a row per run, step, paper and topic written in the unit
-  that records the result, so a lost connection or a try again changes nothing; a paper graded on several topics
-  failed when any did; `store.runs.judged_shares`). The run's counts keep their per-topic tallies for Runs, and the
+  listing of the night's day (its result's `coverage`, `intake.collect.missed`: not harvested in full, and no feed
+  it holds, live or cached, lists that day; a Saturday, a Sunday, or a day whose live feed lists nothing is a quiet
+  day, with no listing to miss); or a step failed on more than 10% of the papers it first took on that night, each
+  paper once, as its latest try there ended (`judged`, a row per run, step, paper and topic the nightly's steps
+  write in the unit that records the result, a failure another try recorded first included, so a lost connection,
+  a race or a try again changes nothing; a paper graded on several topics failed when any did; one an earlier
+  night's failure stood on as the night took it on, `retried`, counts neither way; `store.runs.judged_shares`). The run's counts keep their per-topic tallies for Runs, and the
   status line names the last run's papers judging failed on (`judging_failed`). Withheld, the night runs no digests step and neither waits nor writes nor records a digest; the run's
   error names each step and its share and "no digests written". The papers stay due for the next night's dailies,
   and `digests.nightly` writes the last full week's weekly of every topic that has none yet on any day, not only a
   Monday, so a withheld weekly is written by the next night whose judging holds; `digests write` and the
   failed-digest retry are unchanged.
-- Re-runs leave alone the papers the open night could change or list: while a started nightly's grade step has not
-  ended (`store.work.night_grading`), a re-run's grading leaves the papers `grading.due` gives the night for its
-  topic (`night`), and keeps pending, cursor unmoved, those the night has yet to classify (`pending`,
-  `store.classifications.unclassified`), its chunk waiting until the night's classification places them; while a
-  started nightly has not ended (`store.work.nights_open`), it leaves too the papers the night's digests of its
-  topic could list (`listing`: listed within `DUE_WINDOW` up to the day of a digest `digests.tonight` plans,
-  whatever their grades, `digests.windows`, `store.digests.listable`). Decided as it reads them and again under
-  each paper's lock before it records (`jobs.steps._held_back`). The `night` and `listing` papers are kept on the
-  job (`jobs.deferred`) while its cursor moves on, so the rest of its scope goes on beside the night; once no
-  nightly is open, its next chunk takes them again: one the night gave a verdict under the topic's version is
-  done, the others graded, a failure failing the job for Try again. A scope otherwise graded waits for them; the
-  stale ones count `stale` (`jobs.reruns`).
+- Re-runs leave alone the papers the open night is still due to grade: while a started nightly's grade step has
+  not ended (`store.work.night_grading`), a re-run's grading leaves the papers `grading.due` gives the night for its
+  topic (`night`) and those the night has yet to classify (`pending`, `store.classifications.unclassified`).
+  Decided as it reads them and again under each paper's lock before it records (`jobs.steps._held_back`). They are
+  kept on the job (`jobs.deferred`) while its cursor moves on, so the rest of its scope goes on beside the night,
+  a paper it tried and failed on failing for Try again; once the night's grade step has ended, its next chunk
+  takes them again: one the night gave a verdict under the topic's version is done, the others graded, a failure
+  failing the job for Try again. A scope otherwise graded waits for them; a topic edited meanwhile fails the job,
+  as one edited before its cursor reached the end (`jobs.reruns.edited_since`); the stale ones count `stale`
+  (`jobs.reruns`). A re-run may grade a paper the night's digests take; a topic's weekly waits while a re-run of
+  it runs (D8).
+- A text pass's try sent in a night's batches makes no normal call outside the lane's capacity: one that would (a
+  fallback rung whose provider does not batch, a batch that would not take its request, the deadline past) raises
+  `llm.context.NeedsAdmission` before it is sent; the Worker gives the pass back and puts its item back marked
+  (`store.work.NORMAL_CALLS`), so its next take is the lane's ordinary admission.
+- A fire the image before P3 had taken (`EARLIER_ATTEMPT`) goes on with the schedule off: neither the startup sweep
+  (`store.work.end_unstarted`) nor its first claim's check (`jobs.scheduler.unserved`) ends it unrun.
 - A failed grading or analysis is recorded only while its ladder is as the try read it (`store.failures.moved`,
   under the paper's lock): two tries begun on one rung record one failure, so no fallback is skipped.
 - The passes step's retry sweep is the base's (`store.fulltext.retry_failed`), run once: a standalone failure
@@ -739,6 +751,12 @@ UPDATE work_items SET lane = 'owner' WHERE kind = 'deep' AND state <> 'ended';
 DELETE FROM work_holds h USING work_items w WHERE h.item_id = w.id AND w.kind = 'job' AND w.state <> 'ended';
 INSERT INTO work_holds (item_id, resource, exclusive)
 SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
+-- A re-run's papers P3 left to a night (`jobs.deferred`), which the image before does not read: its cursor goes
+-- back to the first of them and the list is cleared, so its re-run grades them from there, one graded since skipped.
+UPDATE jobs j SET deferred = '[]', done = least(j.done, (
+    SELECT min(e.n) - 1 FROM jsonb_array_elements_text(j.scope -> 'papers') WITH ORDINALITY e(id, n)
+    WHERE e.id IN (SELECT jsonb_array_elements_text(j.deferred))))
+WHERE j.deferred <> '[]';
 COMMIT;
 SQL
 ```

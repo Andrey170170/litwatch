@@ -19,6 +19,7 @@ from litwatch.core import FAILED_RUNS, Cause, Paper
 from litwatch.core.budget import CallStart
 from litwatch.gates.database import WriteUnit
 from litwatch.jobs import context as job_context
+from litwatch.jobs import steps
 from litwatch.jobs.context import model_run, run_record
 from litwatch.llm import ModelGate, ProviderError, Usage
 from litwatch.store import classifications as classifications_store
@@ -26,7 +27,7 @@ from litwatch.store import failures, runs
 from litwatch.store import papers as papers_store
 from litwatch.store import taxonomy as taxonomy_store
 from tests import settling
-from tests.conftest import TREE, AppClient
+from tests.conftest import TREE, AppClient, gate_on
 from tests.fakes import ScriptedProvider
 from tests.scripted import (
     ANALYSIS,
@@ -247,6 +248,57 @@ async def test_each_judging_step_records_what_it_took_on_with_its_results(conn: 
         ("classify", A.id), ("classify", B.id), ("analyse", A.id)
     }  # fmt: skip
     assert {(r["step"], r["paper_id"]) for r in found if r["failed"]} == {("analyse", A.id)}
+
+
+async def test_a_paper_an_earlier_night_failed_on_counts_neither_way_in_the_share(
+    conn: Session, models
+):
+    """A's analysis is unusable night after night: the first night's share counts it failed,
+    beside B analysed; the second, trying again a paper an earlier night failed on, counts it
+    neither way, so a quiet night retrying a stuck paper keeps its digests (owner decision 3 of
+    P3e's review round 2)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    await night(conn, models, LISTED)
+    await night(conn, models, LISTED)
+    first, second = [r["id"] for r in await rows(conn, "SELECT id FROM runs ORDER BY id")]
+    assert (await in_read(conn, runs.judged_shares, first))["analyse"] == (2, 1)
+    assert "analyse" not in await in_read(conn, runs.judged_shares, second)
+
+
+async def test_a_failure_another_try_recorded_first_still_counts_for_the_night(
+    conn: Session, models, monkeypatch
+):
+    """A's analysis is unusable, and another try's failure from the same rung is recorded just
+    before the night's: the ladder moves once and the run counts no failure of its own, but the
+    night's judging evidence has A failed (review round 2 of P3e, item 3)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    real = analysis.record
+
+    async def raced(unit: WriteUnit, a: analysis.Analysed) -> bool:
+        if a.paper.id == A.id:  # the other try's, recorded first
+            await failures.failed(unit, a.paper, "analysis", "invalid", counts=True)
+        return await real(unit, a)
+
+    monkeypatch.setattr(analysis, "record", raced)
+    counts = await night(conn, models, LISTED)
+    assert "analysis_failed" not in counts
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
+    found = await rows(conn, "SELECT paper_id, failed FROM judged WHERE step = 'analyse'")
+    assert {(r["paper_id"], r["failed"]) for r in found} == {(A.id, True), (B.id, False)}
+
+
+async def test_only_the_nightlys_judging_steps_record_judging_evidence(conn: Session, models):
+    """A Process job's classification and analysis of A, run by the same step Services, record
+    their results and no judging evidence: D8 reads the nightly's alone (review round 2 of
+    P3e, item 13)."""
+    async with gate_on(conn) as db, model_run(db, "job", models=models.gate(CONFIG)) as run:
+        await steps.classify(db, CONFIG, run, ids=[A.id])
+        await steps.analyse(db, CONFIG, run, ids=[A.id])
+    assert await rows(conn, "SELECT 1 FROM analyses WHERE paper_id = %s", A.id) != []
+    assert await rows(conn, "SELECT 1 FROM judged") == []
 
 
 async def test_an_answer_further_down_is_kept_and_the_paper_settled(conn: Session, models):
@@ -495,8 +547,9 @@ async def test_a_classifier_refusal_stops_at_once(conn: Session, models):
 
 async def test_a_paper_awaiting_classification_is_counted_and_listed(client):
     status = (await client.get("/api/summary")).json()["status"]
-    # Its last night classified nothing else: failing all it took on, the night failed (D8).
-    assert status["state"] == "failed" and status["awaiting_classification"] == 1
+    # Its last night tried again only A, which earlier nights failed on: it counts neither way,
+    # so that night's judging held, and A waits for the owner (D8, as amended).
+    assert status["state"] == "attention" and status["awaiting_classification"] == 1
     assert await awaiting(client) == [A.id]
     quality = (await client.get("/api/settings/quality")).json()
     assert quality["night"]["awaiting_classification"][0]["revision"] == 1

@@ -29,7 +29,7 @@ condition `take` reads (`NEEDS`). Claims run one at a time, under the claim lock
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, LiteralString
 from uuid import UUID
@@ -173,13 +173,20 @@ _WITH: LiteralString = (
 )
 
 
+# In the scope of a text pass's item whose try sent in batches would have made a normal call
+# (`fulltext.worker`): its later tries take the lane's admission, their calls normal (`_batched`).
+NORMAL_CALLS: LiteralString = "normal_calls"
+
+
 def _batched(w: LiteralString) -> LiteralString:
     """The batch deadline item `w` runs to, or would as it is taken, or NULL (D2): one its take
     gave it (`batch_until`, kept by an item taken back once its lease lapsed); else, a text
-    pass's try not the owner's while a nightly batches (`night`), that night's batch deadline."""
+    pass's try not the owner's while a nightly batches (`night`), that night's batch deadline,
+    unless an earlier try of it would have made a normal call (`NORMAL_CALLS`)."""
     return (
         f"coalesce({w}.batch_until, CASE WHEN {w}.kind = 'fulltext' "
-        f"AND {w}.priority >= {TEXT_PRIORITY} THEN (SELECT until FROM night) END)"
+        f"AND {w}.priority >= {TEXT_PRIORITY} AND NOT {w}.scope ? '{NORMAL_CALLS}' "
+        "THEN (SELECT until FROM night) END)"
     )
 
 
@@ -588,14 +595,15 @@ async def retire_steps(unit: WriteUnit, parent_id: int) -> int:
 
 async def end_unstarted(unit: WriteUnit, kind: str, result: Any) -> int:
     """End done, with `result`, the items of `kind` pending that were never taken: scheduled
-    fires whose schedule is off now, which run nothing. Each frees its lasting key (renamed by
-    its id), so the schedule turned on again before that fire's time submits it afresh rather
-    than find it ended. Returns how many."""
+    fires whose schedule is off now, which run nothing. One the image before had taken
+    (`EARLIER_ATTEMPT`) was started, and goes on. Each frees its lasting key (renamed by its
+    id), so the schedule turned on again before that fire's time submits it afresh rather than
+    find it ended. Returns how many."""
     found = await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = 'done', result = %s, ended_at = now(), "
         "resubmitted = false, key = key || ' (not run ' || id || ')' "
-        "WHERE kind = %s AND state = 'pending' AND attempts = 0",
-        (Jsonb(result), kind),
+        "WHERE kind = %s AND state = 'pending' AND attempts = 0 AND NOT scope ? %s",
+        (Jsonb(result), kind, EARLIER_ATTEMPT),
     )
     if found.rowcount:
         await notify(unit, kind)
@@ -614,8 +622,9 @@ async def earlier_nightlies(unit: WriteUnit) -> int:
     now if a stop left it running: it holds what it holds from its first claim, so two the image
     before left claimed under their own admissions never hold the shared one at once
     (`work_items_admitted`). One the image before had taken keeps that in its scope
-    (`EARLIER_ATTEMPT`), so a fire it started is not dropped as too late for its catch-up
-    (`jobs.scheduler.unserved`). Returns how many it changed."""
+    (`EARLIER_ATTEMPT`), so a fire it started is not dropped as too late for its catch-up, nor
+    for the schedule turned off since (`jobs.scheduler.unserved`, `end_unstarted`). Returns how
+    many it changed."""
     rows = await (
         await unit.execute(
             "UPDATE work_items SET turns = true, state = 'pending', attempts = 0, "
@@ -648,22 +657,6 @@ async def night_grading(unit: ReadUnit) -> bool:
     ).fetchone()
     assert row is not None  # a SELECT of a value has its row
     return row["grading"]
-
-
-async def nights_open(unit: ReadUnit) -> list[date | None]:
-    """The digest day (`inputs.today`) of each nightly started and not ended, none asked to
-    cancel: what its digests list, a re-run leaves alone till it ends (`jobs.steps.grade`); None
-    for one whose first turn has not fixed its inputs yet. Read by the started parents' index
-    (`work_items_turns`)."""
-    rows = await (
-        await unit.execute(
-            "SELECT n.scope -> 'inputs' ->> 'today' AS today FROM work_items n "
-            "WHERE n.kind = ANY(%s) AND n.turns AND n.state <> 'ended' AND n.attempts > 0 "
-            "AND n.cancel_asked IS NULL",
-            (list(NIGHTLIES),),
-        )
-    ).fetchall()
-    return [date.fromisoformat(r["today"]) if r["today"] else None for r in rows]
 
 
 async def forget_resubmission(unit: WriteUnit, item: WorkItem) -> None:

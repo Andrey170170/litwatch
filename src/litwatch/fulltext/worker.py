@@ -20,7 +20,10 @@ deadline, and the batches' drain, is past, and sends its calls in the batches fo
 `fulltext` run of its own as every try's. A claim that takes over a pass a try sent in batches
 left (its process gone) finds the batch the earlier try left. A try admitted so whose pass the
 owner asked for before it claimed it is admitted again at once, as the owner's: its gate puts it
-back, the deadline dropped and its class the owner's (`store.work.again`).
+back, the deadline dropped and its class the owner's (`store.work.again`). Such a try sends only
+batched calls: one that would go as a normal call (a fallback rung that does not batch, a batch
+that would not take it, the deadline past) gives its pass back unworked and is put back to take
+the lane's ordinary admission first (`llm.context.NeedsAdmission`, `store.work.NORMAL_CALLS`).
 
 A pass awaiting its text is tried again after `TEXT_WAIT`, and a Deep pass the service failed
 after its pause, as the same item. An item whose
@@ -45,9 +48,10 @@ from litwatch.gates.work import Later, database_lost
 from litwatch.integrations.deep import Deep
 from litwatch.llm import ModelGate
 from litwatch.llm.batches import DRAIN
-from litwatch.llm.context import spending
+from litwatch.llm.context import NeedsAdmission, spending
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
+from litwatch.store import work as queue
 from litwatch.store.fulltext import Claimed, Decision
 
 
@@ -79,7 +83,7 @@ async def _tried_again(db: DatabaseGate, item: WorkItem, c: Claimed) -> AsyncGen
     try:
         yield
     except Exception as exc:
-        if not database_lost(exc):
+        if not database_lost(exc) and not isinstance(exc, NeedsAdmission):
             async with db.write(f"{item.kind} pass: tried again") as unit:
                 await store_.submit(unit, c.id, c.lease_until)
         raise
@@ -119,16 +123,23 @@ class TextPassWorker:
             return Later(datetime.now(UTC))
         if (c := decision.claimed) is None:
             return _unclaimed(decision)
-        with spending(deadline=until) if until is not None else nullcontext():
-            async with _tried_again(self.db, item, c):
-                done = await fulltext.wave(
-                    self.db,
-                    self.config,
-                    self.archive,
-                    [c],
-                    models=self.models,
-                    batched=until is not None,
-                )
+        batched = spending(deadline=until, normal=False) if until is not None else nullcontext()
+        try:
+            with batched:
+                async with _tried_again(self.db, item, c):
+                    done = await fulltext.wave(
+                        self.db,
+                        self.config,
+                        self.archive,
+                        [c],
+                        models=self.models,
+                        batched=until is not None,
+                    )
+        except NeedsAdmission:  # its next take is admitted as the lane's, its calls normal
+            async with self.db.write("text pass: normal calls") as unit:
+                await store_.release(unit, c)
+                await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: True})
+            return Later(datetime.now(UTC))
         return _awaiting(done["awaiting_text"] > 0)
 
 

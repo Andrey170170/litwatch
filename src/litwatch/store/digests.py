@@ -727,30 +727,6 @@ async def get(unit: ReadUnit, digest_id: int, *, lock: bool = False) -> dict[str
     ).fetchone()
 
 
-async def listable(
-    unit: ReadUnit, paper_ids: Sequence[str], spans: Sequence[tuple[date, date]]
-) -> list[str]:
-    """Of `paper_ids`, those a digest taking papers listed within one of `spans` (its first and
-    last listing day) could list, whatever their grades now: announced within it, or back with
-    a newer version that lists within it (`listing_day`), shown by a digest already or not, as
-    a grade written meanwhile could put them in or take them out."""
-    if not paper_ids or not spans:
-        return []
-    rows = await (
-        await unit.execute(
-            f"SELECT p.id, p.announced, nv.submitted FROM papers p {_NEWEST} "
-            "WHERE p.id = ANY(%s) ORDER BY p.id",
-            (list(paper_ids),),
-        )
-    ).fetchall()
-    found = []
-    for r in rows:
-        days = [r["announced"], listing_day(r["submitted"]) if r["submitted"] else None]
-        if any(first <= d <= last for d in days if d for first, last in spans):
-            found.append(r["id"])
-    return found
-
-
 async def waiting_passes(
     unit: ReadUnit, paper_ids: Sequence[str], *, running_by: datetime | None = None
 ) -> int:

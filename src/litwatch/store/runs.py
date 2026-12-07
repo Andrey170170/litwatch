@@ -178,26 +178,38 @@ async def finish(unit: WriteUnit, run_id: int, **fields: Any) -> None:
 
 
 async def judged(
-    unit: WriteUnit, run_id: int, step: str, paper_id: str, *, failed: bool, topic: str = ""
+    unit: WriteUnit,
+    run_id: int,
+    step: str,
+    paper_id: str,
+    *,
+    failed: bool,
+    topic: str = "",
+    retried: bool = False,
 ) -> None:
     """Record that the run's judging `step` took on the paper (for grading, on `topic`), and
     whether it `failed` there, in the unit that records its result (D8): a try again of the step
-    replaces it, so each paper counts once, as its latest try ended."""
+    replaces it, so each paper counts once, as its latest try ended; `retried` when an earlier
+    night's failure stood as the night took it on (`store.failures.before_run`), kept across
+    the night's tries."""
     await unit.execute(
-        "INSERT INTO judged (run_id, step, paper_id, topic, failed) VALUES (%s, %s, %s, %s, %s) "
-        "ON CONFLICT (run_id, step, paper_id, topic) DO UPDATE SET failed = EXCLUDED.failed",
-        (run_id, step, paper_id, topic, failed),
+        "INSERT INTO judged (run_id, step, paper_id, topic, failed, retried) "
+        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (run_id, step, paper_id, topic) "
+        "DO UPDATE SET failed = EXCLUDED.failed, retried = judged.retried OR EXCLUDED.retried",
+        (run_id, step, paper_id, topic, failed, retried),
     )
 
 
 async def judged_shares(unit: ReadUnit, run_id: int) -> dict[str, tuple[int, int]]:
-    """For each judging step of the run, the papers it took on and those it failed on, each
-    once: a paper graded on several topics failed when any of its gradings did (`judged`)."""
+    """For each judging step of the run, the papers it first took on that night and those it
+    failed on, each once: a paper graded on several topics failed when any of its gradings did;
+    one an earlier night's failure stood on (`retried`, a stuck paper tried again) counts
+    neither way (`judged`)."""
     rows = await (
         await unit.execute(
             "SELECT step, count(*) AS taken, count(*) FILTER (WHERE failed) AS failed FROM ("
             "SELECT step, paper_id, bool_or(failed) AS failed FROM judged WHERE run_id = %s "
-            "GROUP BY step, paper_id) papers GROUP BY step",
+            "GROUP BY step, paper_id HAVING NOT bool_or(retried)) papers GROUP BY step",
             (run_id,),
         )
     ).fetchall()

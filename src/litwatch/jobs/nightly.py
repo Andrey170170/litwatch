@@ -443,12 +443,12 @@ class StepWorker:
                 since, today = datetime.fromisoformat(night["since"]), night["today"]
                 return await steps.collect(db, config, run, since, date.fromisoformat(today))
             case "classify":
-                await steps.classify(db, config, run, limit)
+                await steps.classify(db, config, run, limit, judging=True)
             case "analyse":
-                await steps.analyse(db, config, run, limit)
+                await steps.analyse(db, config, run, limit, judging=True)
                 await steps.retry_links(db, config)
             case "grade":
-                await steps.grade(db, config, run, limit)
+                await steps.grade(db, config, run, limit, judging=True)
             case "passes":
                 assert item.parent is not None  # a step is its nightly's child
                 await steps.text_passes(db, config, run, night=item.parent, archived=self.archived)

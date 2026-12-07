@@ -123,6 +123,17 @@ async def arrange(unit: WriteUnit, job_id: int) -> None:
     await _schedule(unit, row, "submit")
 
 
+async def rerunning(unit: ReadUnit) -> set[str]:
+    """The topics a re-run is running for: their weekly digests wait for it (digests.md)."""
+    rows = await (
+        await unit.execute(
+            "SELECT DISTINCT scope ->> 'topic' AS topic FROM jobs "
+            "WHERE kind = 'rerun' AND state = 'running'"
+        )
+    ).fetchall()
+    return {r["topic"] for r in rows}
+
+
 async def open_ids(unit: ReadUnit) -> list[int]:
     """The jobs that may run a chunk, in id order: those the startup sweep makes sure have
     their item."""

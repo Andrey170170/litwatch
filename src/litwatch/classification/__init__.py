@@ -87,6 +87,9 @@ class Classification:
     unusable: bool = False
     refused: bool = False  # the classifier refused: its role has no other model, so it stops
     failed_runs: int = 0  # its failed runs in a row as it was selected, which its failure follows
+    # Set by `record` when another try's failure from the same runs was recorded first: this
+    # failure stands, recorded once (the nightly's judging evidence still counts it, D8).
+    duplicate: bool = False
 
 
 async def _one(
@@ -168,7 +171,8 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
         return False
     if c.error is not None or c.classified is None or c.model is None:
         if await failures.moved(unit, c.paper, "classification", c.failed_runs):
-            return False  # another try's failure was recorded meanwhile, from the same runs
+            c.duplicate = True  # another try's failure was recorded meanwhile, from the same runs
+            return False
         error = c.error or "no answer"
         await failures.failed(
             unit,

@@ -63,9 +63,11 @@ pattern, built on the Work gate's own rows.
   until none is left or the deadline, passes already running at it finishing first. The 30-second polling loop inside the step goes.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
   nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
-  intake, classify, analyse and grade each ended done, none failing more than 10% of its papers (amended
-  2026-12-06); otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by the next night whose judging holds, since a digest from
-  incomplete judging can mislead.
+  intake, classify, analyse and grade each ended done, none failing more than 10% of the papers it first took on
+  that night (amended 2026-12-06: a stuck paper an earlier night failed on, tried again, counts neither way);
+  otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by
+  the next night whose judging holds, since a digest from incomplete judging can mislead. A topic's weekly waits
+  while a re-run of that topic runs, and the first night after it ends writes it.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
   waiting workflow as a live coroutine, closer to the long-held parent rejected here. This is today's preference,

@@ -550,6 +550,8 @@ class Gateway:
         it, with what it reserved, and `failed` told of each attempt that failed and is tried
         again, with what it was charged (`_failure_usage`), as the last one's `CallError`
         carries it."""
+        if not context.current().normal:
+            raise context.NeedsAdmission(f"a normal call for role {role_name!r}")
         provider = self._provider(role)
         bound = self.ceiling  # the work context's, for every attempt of this call
         role, limits = self._limits(bound, role, request)

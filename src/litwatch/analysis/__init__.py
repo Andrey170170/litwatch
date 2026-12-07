@@ -113,6 +113,9 @@ class Analysed:
     unusable: bool = False  # the model answered unusably: a failed run that counts
     refused: bool = False  # every model of the role refused: the step stops at once
     failed_runs: int = 0  # the failed runs it began from (D4), its rung
+    # Set by `record` when another try's failure from the same runs was recorded first: this
+    # failure stands, recorded once (the nightly's judging evidence still counts it, D8).
+    duplicate: bool = False
 
 
 async def _one(paper: Paper, area: TaxonomyClass, failed_runs: int, gateway: Gateway) -> Analysed:
@@ -155,6 +158,7 @@ async def record(unit: WriteUnit, a: Analysed) -> bool:
         return False
     if a.analysis is None or a.model is None:
         if await failures.moved(unit, a.paper, "analysis", a.failed_runs):
+            a.duplicate = True
             return False
         error = a.error or "no answer"
         refused = [ROLE] if a.refused else []

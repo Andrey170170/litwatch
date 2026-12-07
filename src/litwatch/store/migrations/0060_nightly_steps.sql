@@ -81,16 +81,19 @@ CREATE INDEX IF NOT EXISTS work_items_line ON work_items (level, priority, not_b
 -- What each run's judging steps took on, one row per paper (and topic, for grading), with how
 -- its latest try there ended (docs/plans/a3-lanes.md, D8): written in the unit that records the
 -- result, so a lost connection cannot drop it, and once per paper however often a step is tried
--- again. The nightly decides from it whether its judging held.
+-- again; `retried` when an earlier night's failure of the step on the paper's text stood as the
+-- night took it on, which the share leaves out. The nightly decides from it whether its judging
+-- held.
 CREATE TABLE IF NOT EXISTS judged (
     run_id    bigint NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
     step      text NOT NULL,
     paper_id  text NOT NULL,
     topic     text NOT NULL DEFAULT '',
     failed    boolean NOT NULL,
+    retried   boolean NOT NULL DEFAULT false,
     PRIMARY KEY (run_id, step, paper_id, topic)
 );
 
--- A re-run's papers it left alone beside a started night, a paper it grades or its digests could
--- list, which it grades once the night has ended (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
+-- A re-run's papers it left to a started night, still to grade or classify there, which it looks
+-- at again once the night's grade step has ended (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deferred jsonb NOT NULL DEFAULT '[]';

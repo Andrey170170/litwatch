@@ -8,14 +8,18 @@ counts; its caller reports them (a step's result: `timed`). Each recorded result
 paper (effective grades, rarity, the library, its full-text pass) as it is recorded, in a
 change of the paper, which rechecks under the paper's lock that the paper is still due for the
 step (record once: `classification.record`, `analysis.record`, `grading.record`): two jobs that
-take the same due paper (a Process job and the nightly) record one result, and one event."""
+take the same due paper (a Process job and the nightly) record one result, and one event.
+
+The nightly's judging steps (`judging`) also record, with each result, what they took on and
+how it ended (D8, `store.runs.judged`), a failure another try recorded first included; no
+other caller's do."""
 
 from __future__ import annotations
 
 import logging
 from collections import Counter
 from collections.abc import Awaitable
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from litwatch import analysis, classification, digests, fulltext, grading, intake, links
@@ -30,7 +34,7 @@ from litwatch.integrations import archive as archive_integration
 from litwatch.jobs.context import ModelRun
 from litwatch.store import analyses as analyses_store
 from litwatch.store import classifications as classifications_store
-from litwatch.store import digests as digests_store
+from litwatch.store import failures as failures_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import papers as papers_store
 from litwatch.store import runs
@@ -92,10 +96,13 @@ async def classify(
     run: ModelRun,
     limit: int | None = None,
     ids: list[str] | None = None,
+    *,
+    judging: bool = False,
 ) -> None:
     """Classify every paper whose current text has no classification, up to `limit`, of `ids`
     when given (a job's papers). A paper whose answers were unusable `FAILED_RUNS` runs in a row
-    is left for the owner (awaiting classification)."""
+    is left for the owner (awaiting classification). With `judging`, the nightly's: each
+    result also records the judging evidence (`_judged`)."""
     async with db.read("classify: due") as unit:
         tree = await taxonomy_store.load(unit)
         due = [] if tree is None else await classifications_store.due(unit, FAILED_RUNS, limit, ids)
@@ -112,11 +119,13 @@ async def classify(
             async with word.change(
                 db, c.paper.id, cause=Cause.VERDICT, rules=rules, name="record classification"
             ) as done:
+                retried = judging and await _retried(done.unit, run, c.paper, "classification")
                 recorded = await classification.record(done.unit, c)
-                if recorded:
+                if judging and (recorded or c.duplicate):
                     await runs.judged(
-                        done.unit, run.run_id, "classify", c.paper.id, failed=c.error is not None
-                    )
+                        done.unit, run.run_id, "classify", c.paper.id,
+                        failed=c.error is not None, retried=retried,
+                    )  # fmt: skip
             if recorded:
                 run.add("classified" if c.error is None else "classification_failed")
 
@@ -127,11 +136,14 @@ async def analyse(
     run: ModelRun,
     limit: int | None = None,
     ids: list[str] | None = None,
+    *,
+    judging: bool = False,
 ) -> None:
     """Analyse every paper whose current text is classified and not analysed, up to `limit`, of
     `ids` when given. A paper whose answers were unusable `FAILED_RUNS` runs in a row is left for
     the owner, who can have it tried again. A paper whose analysis says it releases code or
-    weights has its links found, once per arXiv version (`links.due`)."""
+    weights has its links found, once per arXiv version (`links.due`). With `judging`, the
+    nightly's (`classify`)."""
     async with db.read("analyse: due") as unit:
         papers = await analyses_store.due(unit, FAILED_RUNS, limit, ids)
     rules = word.rules(config)
@@ -140,11 +152,13 @@ async def analyse(
             async with word.change(
                 db, a.paper.id, cause=Cause.VERDICT, rules=rules, name="record analysis"
             ) as done:
+                retried = judging and await _retried(done.unit, run, a.paper, "analysis")
                 recorded = await analysis.record(done.unit, a)
-                if recorded:
+                if judging and (recorded or a.duplicate):
                     await runs.judged(
-                        done.unit, run.run_id, "analyse", a.paper.id, failed=a.error is not None
-                    )
+                        done.unit, run.run_id, "analyse", a.paper.id,
+                        failed=a.error is not None, retried=retried,
+                    )  # fmt: skip
                 if recorded and rules.find_links:
                     await links.due(done.unit, [a.paper.id])
             if recorded:
@@ -168,6 +182,7 @@ async def grade(
     topic: Topic | None = None,
     ladder: dict[str, Any] | None = None,
     job: int | None = None,
+    judging: bool = False,
 ) -> dict[str, Any]:
     """Grade every paper whose current text is due a grading for some topic, up to `limit`
     papers, of `ids` when given (`grading.due`). A grading whose answers were unusable
@@ -178,17 +193,15 @@ async def grade(
     says its earlier tries in job `job` reached on the same text (D4). Its recorded verdicts
     name the job, whose passes their settle queues; one recorded under that version meanwhile
     drops the result; a failure is not recorded but kept in the ladder for the next try. It
-    leaves alone the papers a started nightly could change or list (`_held_back`), decided as it
+    leaves alone the papers a started nightly is still to grade (`_held_back`), decided as it
     reads them and again under each paper's lock as it records: those the night grades for the
     topic (`night`), whose passes stay the night's, outside the re-run's ceiling and inside the
-    digests' wait; those the night has yet to classify (`pending`), which wait for that; and
-    those the night's digests of the topic could list (`listing`), so a grade written beside the
-    night does not change its digests. A grading recorded after the topic was edited (`stale`)
-    is dropped. Returns the ladder after it (empty for the nightly's) and those four lists of
-    papers."""
+    digests' wait, and those the night has yet to classify (`pending`), which classification may
+    yet give it. A grading recorded after the topic was edited (`stale`) is dropped. Returns the
+    ladder after it (empty for the nightly's) and those three lists of papers. With `judging`,
+    the nightly's (`classify`)."""
     ladder = dict(ladder or {})
-    held: dict[str, list[str]] = {"night": [], "pending": [], "listing": [], "stale": []}
-    zone = config.schedule.zone
+    held: dict[str, list[str]] = {"night": [], "pending": [], "stale": []}
     async with db.read("grade: due") as unit:
         tree = await taxonomy_store.load(unit)
         if tree is None:
@@ -197,7 +210,7 @@ async def grade(
             due, passes = await grading.due(unit, tree, FAILED_RUNS, limit, ids)
         else:
             todo = await verdicts_store.ungraded_under(unit, topic.slug, topic.version, ids or [])
-            for why, papers in (await _held_back(unit, tree, topic, todo, zone)).items():
+            for why, papers in (await _held_back(unit, tree, topic, todo)).items():
                 held[why] += papers
             todo = [p for p in todo if not any(p in papers for papers in held.values())]
             name = tree.get(topic.slug).name
@@ -220,16 +233,18 @@ async def grade(
                 db, paper_id, cause=Cause.VERDICT, rules=rules, job=job, name="record grading"
             ) as done:
                 if topic is not None and (
-                    why := await _held_back(done.unit, tree, topic, [paper_id], zone)
+                    why := await _held_back(done.unit, tree, topic, [paper_id])
                 ):
                     for reason in why:
                         held[reason].append(paper_id)
                     continue
+                slug = g.due.topic.slug
+                retried = judging and await _retried(done.unit, run, g.due.paper, "grading", slug)
                 recorded = await grading.record(done.unit, g, versioned=topic is not None)
-                if recorded:
+                if judging and (recorded or g.duplicate):
                     await runs.judged(
                         done.unit, run.run_id, "grade", paper_id, failed=g.verdict is None,
-                        topic=g.due.topic.slug,
+                        topic=slug, retried=retried,
                     )  # fmt: skip
             if recorded:
                 run.add("graded" if g.verdict is not None else "grading_failed")
@@ -240,41 +255,37 @@ async def grade(
     return {"ladder": ladder, **held}
 
 
+async def _retried(
+    unit: ReadUnit, run: ModelRun, paper: Paper, step: failures_store.Step, topic: str = ""
+) -> bool:
+    """Whether an earlier night's failure of `step` on the paper's text stood as this night
+    took it on: a stuck paper tried again, which D8's share leaves out. Read before the
+    result is recorded, which replaces that failure."""
+    return await failures_store.before_run(unit, paper, step, run.run_id, topic)
+
+
 async def _held_back(
-    unit: ReadUnit, tree: Taxonomy, topic: Topic, paper_ids: list[str], zone: tzinfo
+    unit: ReadUnit, tree: Taxonomy, topic: Topic, paper_ids: list[str]
 ) -> dict[str, list[str]]:
     """Of a re-run's papers for `topic`, those it leaves alone now, by why: `stale`, all of
     them, once the topic's live version is no longer the one it grades under (a Process
     grading under the new one must stand); else, while a started nightly has not ended its
     grade step (`store.work.night_grading`), `night`, those `grading.due` gives the night for
     the topic, and `pending`, those the night has yet to classify, which classification may
-    yet give it (`store.classifications.unclassified`); and, while a started nightly has not
-    ended (`store.work.nights_open`), `listing`, the others its digests of the topic could list
-    (`digests.windows`, `store.digests.listable`; its digest day today in `zone` until its first
-    turn fixes it). Read under the taxonomy's lock, and under the papers' as a grading is
-    recorded."""
+    yet give it (`store.classifications.unclassified`). Read under the taxonomy's lock, and
+    under the papers' as a grading is recorded."""
     if not paper_ids:
         return {}
     live = {t.slug: t.version for t in await taxonomy_store.topics(unit)}
     if live.get(topic.slug, topic.version) != topic.version:
         return {"stale": list(paper_ids)}
-    nights = await queue.nights_open(unit)
-    if not nights:
+    if not await queue.night_grading(unit):
         return {}
-    night: list[str] = []
-    pending: list[str] = []
-    if await queue.night_grading(unit):
-        tonight, _ = await grading.due(unit, tree, FAILED_RUNS, None, paper_ids)
-        night = sorted({d.paper.id for d in tonight if d.topic.slug == topic.slug})
-        pending = [p for p in await classifications_store.unclassified(unit, paper_ids)
-                   if p not in night]  # fmt: skip
-    spans = []
-    for day in nights:
-        spans += await digests.windows(unit, tree, topic.slug, day or datetime.now(zone).date())
-    rest = [p for p in paper_ids if p not in night and p not in pending]
-    listing = await digests_store.listable(unit, rest, spans)
-    found = (("night", night), ("pending", pending), ("listing", listing))
-    return {k: v for k, v in found if v}
+    tonight, _ = await grading.due(unit, tree, FAILED_RUNS, None, paper_ids)
+    night = sorted({d.paper.id for d in tonight if d.topic.slug == topic.slug})
+    pending = [p for p in await classifications_store.unclassified(unit, paper_ids)
+               if p not in night]  # fmt: skip
+    return {k: v for k, v in (("night", night), ("pending", pending)) if v}
 
 
 def _due(paper: Paper, topic: Topic, name: str, ladder: dict[str, Any] | None) -> grading.Due:

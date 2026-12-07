@@ -118,6 +118,9 @@ class Graded:
     # grading at once, ungraded (pipeline.md, section 4).
     refused: frozenset[str] = frozenset()
     stops: bool = False
+    # Set by `record` when another try's failure from the same runs was recorded first: this
+    # failure stands, recorded once (the nightly's judging evidence still counts it, D8).
+    duplicate: bool = False
 
 
 async def _fit(gateway: Gateway, role: str, d: Due, refused: set[str]) -> Opinion:
@@ -305,6 +308,7 @@ async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool
         if await failures.moved(
             unit, paper, "grading", g.due.failed_runs, topic=slug, refused=sorted(g.due.refused)
         ):
+            g.duplicate = True
             return False
         error = g.error or "no answer"
         await failures.failed(

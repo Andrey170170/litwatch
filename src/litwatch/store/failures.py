@@ -156,16 +156,18 @@ async def stopped_between(
     return {r["step"]: r["n"] for r in rows}
 
 
-async def stopped(unit: ReadUnit, paper: Paper, step: Step, runs: int, topic: str = "") -> bool:
-    """Whether `step` stopped on this revision of the paper: `runs` failed runs in a row, or a
-    refusal that stops it. Read under the paper's lock before a failure is recorded: a try
-    that raced the one that stopped it (two nightly steps and jobs no longer exclude each
-    other) adds nothing to a step already left for the owner, nor clears its refusal."""
+async def before_run(
+    unit: ReadUnit, paper: Paper, step: Step, run_id: int, topic: str = ""
+) -> bool:
+    """Whether `step` failed on this revision of the paper before run `run_id` began: a stuck
+    paper the night tries again, which D8's share leaves out (`store.runs.judged`). Read before
+    the run's own failure is recorded."""
     row = await (
         await unit.execute(
-            "SELECT 1 FROM step_failures WHERE paper_id = %s AND step = %s AND topic = %s "
-            "AND paper_revision = %s AND (failed_runs >= %s OR stopped_by_refusal)",
-            (paper.id, step, topic, paper.revision, runs),
+            "SELECT 1 FROM step_failures f, runs r WHERE f.paper_id = %s AND f.step = %s "
+            "AND f.topic = %s AND f.paper_revision = %s AND r.id = %s "
+            "AND f.failed_at < r.started_at",
+            (paper.id, step, topic, paper.revision, run_id),
         )
     ).fetchone()
     return row is not None

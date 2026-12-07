@@ -187,17 +187,17 @@ def unserved(config: Config) -> nightly.Check:
     every try (`jobs.nightly.NightlyWorker.admitted`): the schedule is off (every `serve`
     runs the fires, so one a killed `serve` left started goes on, and holds its admission no
     longer than it runs); a run served it meanwhile (under the `nightly` admission, which every
-    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`, unless the
-    image before had started it; or the schedule's expression no longer fires then."""
+    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`; or the
+    schedule's expression no longer fires then. One the image before had started
+    (`EARLIER_ATTEMPT`) is neither new to catch up nor stopped by the schedule turned off."""
 
     async def check(unit: WriteUnit, item: WorkItem) -> str | None:
-        if not config.schedule.enabled:
+        started = item.scope.get(work.EARLIER_ATTEMPT, False)
+        if not config.schedule.enabled and not started:
             return nightly.OFF
         fired = datetime.fromisoformat(item.key)
         if await runs.served(unit, NIGHTLY.kind, fired):
             return "a run served it"
-        # One the image before had started is not new to catch up (`EARLIER_ATTEMPT`).
-        started = item.scope.get(work.EARLIER_ATTEMPT, False)
         if datetime.now(UTC) - fired > CATCH_UP and not started:
             return f"due more than {CATCH_UP} ago"
         last = _last(config.schedule.nightly, fired.astimezone(config.schedule.zone))
