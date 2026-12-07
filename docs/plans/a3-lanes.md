@@ -707,7 +707,7 @@ section 6's leases).
   failures in the unit that settles it, and the stats report them only while papers are queued.
 - A paper still queued is no candidate for a digest written meanwhile, daily or weekly
   (`store.digests._RESORTING`, in the candidates' statement): it stays due, and the next digest takes it once
-  settled.
+  settled, within the digests' usual date window.
 - The re-run offer says when papers of the topic's subtree are still queued (`resorting`, read in the scopes'
   snapshot), and the re-run's POST is refused then (409); today's editor shows it, even with no paper counted yet,
   holds Run, turns Not now into Close (it keeps no re-run then), and reads the offer again every two seconds until

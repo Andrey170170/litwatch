@@ -41,7 +41,7 @@ export function RerunOffer({ slug, line, onDone }: { slug: string; line: string;
   // Run and Not now need a scope that names some paper (the counts read for the ticks shown, not ones cached
   // before the save while they are read again or after that read failed) and a ceiling; with none named, Not now
   // only puts the offer away. While the topic's papers re-sort, the counts are not final: Run waits for them, and Not
-  // now only puts the offer away.
+  // now reads Close and only puts the offer away.
   const resorting = !!o?.resorting;
   const read = !!o && offer.isSuccess && offer.fetchStatus === "idle" && !run.isPending && !resorting;
   const ready = read && o.papers > 0 && ceiling != null;
