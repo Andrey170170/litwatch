@@ -1553,7 +1553,7 @@
     "/api/settings/topics/{slug}": {
       "put": {
         "summary": "Save Topic",
-        "description": "Follow class `slug`, or edit its topic. The class takes the subject as its description.\nEdits apply forward; a change of depth or content queues the topic's papers to settle\nagain, which the `settle` item does after Save answers (see feedback.word.save_taxonomy).",
+        "description": "Follow class `slug`, or edit its topic; with `class` naming another class, move the\ntopic there: it follows that class instead, keeping its place in the owner's order, and\n`slug` is unfollowed (409 when `slug` is not followed or the other class is). The class\nfollowed takes the subject as its description. Edits apply forward; a change of depth or\ncontent, and a move (both classes' papers), queues the papers to settle again, which the\n`settle` item does after Save answers (see feedback.word.save_taxonomy).",
         "operationId": "save_topic_api_settings_topics__slug__put",
         "parameters": [
           {
@@ -1598,6 +1598,9 @@
           "404": {
             "description": "No such class"
           },
+          "409": {
+            "description": "Moving: the topic is not followed, or its new class is followed"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1607,6 +1610,103 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/settings/classes/{slug}": {
+      "put": {
+        "summary": "Save Class",
+        "description": "Edit class `slug`'s name, description and threshold, its place in the tree kept. A\nfollowed class's topic takes the description as its subject, a new version of it. As a\ntopic's Save: it applies forward, and the papers of the topics at or under the class are\nqueued to settle again (`feedback.word.save_taxonomy`).",
+        "operationId": "save_class_api_settings_classes__slug__put",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClassIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassSaved"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "404": {
+            "description": "No such class"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/taxonomy/import": {
+      "post": {
+        "summary": "Import Taxonomy",
+        "description": "Import YAML: make the file the taxonomy, as `litwatch taxonomy import` does. A changed\nclass or topic gets a new revision and applies forward; a class left out is retired, a topic\nleft out unfollowed. It answers once it has committed, the papers it reaches queued to\nsettle again by the `settle` item, where the CLI's import settles them itself. 422 with\nevery problem when the file is not a valid taxonomy.",
+        "operationId": "import_taxonomy_api_settings_taxonomy_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/YamlIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Imported"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "422": {
+            "description": "Not a valid taxonomy"
           }
         }
       }
@@ -2895,16 +2995,39 @@
     "/api/jobs/reruns/offer": {
       "get": {
         "summary": "Rerun Offer",
-        "description": "The re-run offer after an edit of the topic: each scope with its papers and estimate, and\nthe chosen `scopes` together (a date range from `since` to `until`, both included).",
+        "description": "The re-run offer after an edit of the topic, or of the class (`class`, one of the two):\neach scope with its papers and estimate, and the chosen `scopes` together (a date range\nfrom `since` to `until`, both included).",
         "operationId": "rerun_offer_api_jobs_reruns_offer_get",
         "parameters": [
           {
             "name": "topic",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": "string",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Topic"
+            }
+          },
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Class"
             }
           },
           {
@@ -2979,10 +3102,10 @@
             "description": "The read token, outside reading papers"
           },
           "404": {
-            "description": "No such topic"
+            "description": "No such topic, or class"
           },
           "409": {
-            "description": "The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
+            "description": "The topic is not active, its papers (a class's) are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
           },
           "422": {
             "description": "Validation Error",
@@ -3000,7 +3123,7 @@
     "/api/jobs/reruns": {
       "post": {
         "summary": "Rerun",
-        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now; it grades them under the topic's version now (D3),\nand fails should the topic be edited before its grading is done. The same re-run not ended\nyet is not made again: Run goes on with one not run, under the new ceiling; else the one\nfound answers only as asked, under its ceiling, queued or running for Run, not run for\nNot now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs\njobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as\nits scopes would read their old standing. Answers with the Jobs page's groups.",
+        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now. A topic re-run grades them under the topic's version\nnow (D3), and fails should the topic be edited before its grading is done; a class re-run\n(`class`) classifies them again under the tree's version now, then grades what that newly\nreaches, and fails should the tree be edited before it is done. The same re-run not ended\nyet is not made again: Run goes on with one not run, under the new ceiling; else the one\nfound answers only as asked, under its ceiling, queued or running for Run, not run for\nNot now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs\njobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit\n(409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs\npage's groups.",
         "operationId": "rerun_api_jobs_reruns_post",
         "requestBody": {
           "content": {
@@ -3030,10 +3153,10 @@
             "description": "The read token, outside reading papers"
           },
           "404": {
-            "description": "No such topic"
+            "description": "No such topic, or class"
           },
           "409": {
-            "description": "The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
+            "description": "The topic is not active, its papers (a class's) are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
           },
           "422": {
             "description": "Validation Error",
@@ -3767,6 +3890,54 @@
         ],
         "title": "CitedIn",
         "description": "A paper outside the collection, as a search hit gives it: enough for an arXiv entry."
+      },
+      "ClassIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "threshold": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Threshold"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "description"
+        ],
+        "title": "ClassIn",
+        "description": "A class's edit in place (DESIGN.md, \"Taxonomy\"): its name, its description (a followed\nclass's is its topic's subject) and its threshold, null for the configured default."
+      },
+      "ClassSaved": {
+        "properties": {
+          "taxonomy_class": {
+            "$ref": "#/components/schemas/TaxonomyClass"
+          },
+          "resorting": {
+            "type": "integer",
+            "title": "Resorting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "taxonomy_class",
+          "resorting"
+        ],
+        "title": "ClassSaved",
+        "description": "What a class's Save did: the class as saved, and how many papers it queued to re-sort."
       },
       "ClassSource": {
         "properties": {
@@ -5371,6 +5542,62 @@
         ],
         "title": "HistoryWeek"
       },
+      "Imported": {
+        "properties": {
+          "classes": {
+            "type": "integer",
+            "title": "Classes"
+          },
+          "topics": {
+            "type": "integer",
+            "title": "Topics"
+          },
+          "revised_classes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Revised Classes"
+          },
+          "retired_classes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Retired Classes"
+          },
+          "revised_topics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Revised Topics"
+          },
+          "unfollowed_topics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unfollowed Topics"
+          },
+          "resorting": {
+            "type": "integer",
+            "title": "Resorting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "classes",
+          "topics",
+          "revised_classes",
+          "retired_classes",
+          "revised_topics",
+          "unfollowed_topics",
+          "resorting"
+        ],
+        "title": "Imported",
+        "description": "What an import changed, by slug, and how many papers it queued to re-sort."
+      },
       "IntegrationCard": {
         "properties": {
           "name": {
@@ -5541,6 +5768,21 @@
               }
             ]
           },
+          "of": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "topic",
+                  "class"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Of"
+          },
           "digest": {
             "anyOf": [
               {
@@ -5658,7 +5900,7 @@
           "at"
         ],
         "title": "Job",
-        "description": "One row of the Jobs page (DESIGN.md, Jobs): a job (`id`), or a Deep card the owner asked\nfor (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready\nis queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);\n`cost` is what its runs spent so far, None before any and for a card, which runs on the\nsubscription. `at` is when it last changed state. A re-run has its topic, `scopes`, the\n`estimate` it was offered with and its `ceiling`, a replay its estimate and ceiling;\nstopped by the ceiling, `error` says where. A digest written again has its `digest` and\ntopic.\n`actions` are those its state allows: Run now, With tonight's run and Discard while it is\nnot run; Try again once it failed, for a card only once it waits for the owner (a card that\nfailed fewer runs is tried again by the next nightly run)."
+        "description": "One row of the Jobs page (DESIGN.md, Jobs): a job (`id`), or a Deep card the owner asked\nfor (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready\nis queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);\n`cost` is what its runs spent so far, None before any and for a card, which runs on the\nsubscription. `at` is when it last changed state. A re-run has its topic (`of` \"class\": a\nclass re-run, `topic` naming its class, `graded` how many it classified and graded),\n`scopes`, the `estimate` it was offered with and its `ceiling`, a replay its estimate and\nceiling;\nstopped by the ceiling, `error` says where. A digest written again has its `digest` and\ntopic.\n`actions` are those its state allows: Run now, With tonight's run and Discard while it is\nnot run; Try again once it failed, for a card only once it waits for the owner (a card that\nfailed fewer runs is tried again by the next nightly run)."
       },
       "JobDigest": {
         "properties": {
@@ -5788,7 +6030,7 @@
           "name"
         ],
         "title": "JobTopic",
-        "description": "A re-run's topic, and the revision of it the re-run was offered for."
+        "description": "A re-run's topic (a class re-run's class), and the revision of it the re-run was offered\nfor."
       },
       "Jobs": {
         "properties": {
@@ -7952,8 +8194,26 @@
       "RerunIn": {
         "properties": {
           "topic": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Topic"
+          },
+          "class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Class"
           },
           "scopes": {
             "items": {
@@ -8005,18 +8265,26 @@
         },
         "type": "object",
         "required": [
-          "topic",
           "scopes",
           "ceiling",
           "run"
         ],
         "title": "RerunIn",
-        "description": "A re-run to start (`run`) or to keep under Not run: its topic, its scopes (the date\nrange's days in the schedule's zone, both included) and its ceiling in USD."
+        "description": "A re-run to start (`run`) or to keep under Not run: its topic, or its class (`class`,\na class re-run), one of the two; its scopes (the date range's days in the schedule's zone,\nboth included) and its ceiling in USD."
       },
       "RerunOffer": {
         "properties": {
           "topic": {
             "$ref": "#/components/schemas/JobTopic"
+          },
+          "of": {
+            "type": "string",
+            "enum": [
+              "topic",
+              "class"
+            ],
+            "title": "Of",
+            "default": "topic"
           },
           "rows": {
             "items": {
@@ -8074,7 +8342,7 @@
           "ceiling"
         ],
         "title": "RerunOffer",
-        "description": "The re-run offer after a topic edit (DESIGN.md, the re-run offer): each scope with its\npaper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of\nthem counted once. `missing` are the roles with no calls to estimate by; `unpriced` the\nmodels (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`\nis the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle\nagain after a taxonomy edit, so the counts are not final and the re-run is refused until\nthey have."
+        "description": "The re-run offer after a topic edit, or a class edit (`of` \"class\", `topic` naming the\nclass) (DESIGN.md, the re-run offer): each scope with its paper count and estimate;\n`papers` and `estimate` for the scopes chosen, a paper in two of them counted once (a class\nre-run's estimate is of classifying them again; the gradings that brings are not\nestimated). `missing` are the roles with no calls to estimate by; `unpriced` the models\n(`role: model`) with no price bound, whose calls a re-run does not send. `ceiling` is the\none offered, in USD. `resorting`: papers of the topic's or class's subtree still wait to\nsettle again after a taxonomy edit, so the counts are not final and the re-run is refused\nuntil they have."
       },
       "RerunScopeRow": {
         "properties": {
@@ -10287,6 +10555,20 @@
         ],
         "title": "WordSource",
         "description": "What set the owner's word on a topic: a label, a word-carrying thumb, or a reported miss\n(a label the report wrote last, `set_by` miss)."
+      },
+      "YamlIn": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "YamlIn",
+        "description": "A taxonomy as YAML, in the format Export YAML writes and `litwatch taxonomy import`\nreads."
       }
     }
   }

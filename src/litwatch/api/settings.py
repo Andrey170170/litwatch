@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
 from fastapi import HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
@@ -18,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from litwatch import classification, grading, seeds
 from litwatch.api import schemas as s
 from litwatch.api.deps import Db, Rules, budget_lines, protected
-from litwatch.core import FAILED_RUNS, Cause, Fit, Paper, Status, Taxonomy, Topic
+from litwatch.core import FAILED_RUNS, Cause, Fit, Paper, Status, Taxonomy, TaxonomyClass, Topic
 from litwatch.core.budget import month_start
 from litwatch.core.classification import thresholds
 from litwatch.core.grading import GRADERS
@@ -133,25 +134,132 @@ class Saved(BaseModel):
     resorting: int
 
 
-@router.put("/topics/{slug}", responses={404: {"description": "No such class"}})
+def _invalid(exc: ValidationError) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail=exc.errors(include_url=False, include_context=False, include_input=False),
+    )
+
+
+# What the topic's Save answers besides success, for the API schema.
+TOPIC_REFUSED: dict[int | str, dict[str, Any]] = {
+    404: {"description": "No such class"},
+    409: {"description": "Moving: the topic is not followed, or its new class is followed"},
+}
+
+
+@router.put("/topics/{slug}", responses=TOPIC_REFUSED)
 async def save_topic(slug: str, body: dict[str, Any], db: Db) -> Saved:
-    """Follow class `slug`, or edit its topic. The class takes the subject as its description.
-    Edits apply forward; a change of depth or content queues the topic's papers to settle
-    again, which the `settle` item does after Save answers (see feedback.word.save_taxonomy)."""
+    """Follow class `slug`, or edit its topic; with `class` naming another class, move the
+    topic there: it follows that class instead, keeping its place in the owner's order, and
+    `slug` is unfollowed (409 when `slug` is not followed or the other class is). The class
+    followed takes the subject as its description. Edits apply forward; a change of depth or
+    content, and a move (both classes' papers), queues the papers to settle again, which the
+    `settle` item does after Save answers (see feedback.word.save_taxonomy)."""
+    to = body.get("class", slug)
     # The tree is read and saved under the taxonomy lock, held exclusively.
     async with db.write("save topic", taxonomy="exclusive") as unit:
+        tree = await taxonomy_store.load(unit)
+        classes = {cls.slug for cls in tree.classes} if tree else set()
+        if tree is None or slug not in classes or to not in classes:
+            raise HTTPException(status_code=404, detail="no such class")
+        if to != slug and tree.topic(slug) is None:
+            raise HTTPException(status_code=409, detail="only a followed topic moves")
+        if to != slug and tree.topic(to) is not None:
+            raise HTTPException(status_code=409, detail="a topic follows that class already")
+        try:
+            topic = Topic.model_validate(body | {"class": to})
+            changed = tree.following(topic) if to == slug else tree.moving(slug, topic)
+        except ValidationError as exc:
+            raise _invalid(exc) from exc
+        _, queued = await word.save_taxonomy(unit, changed)
+    return Saved(topic=topic, resorting=queued)
+
+
+NO_CLASS: dict[int | str, dict[str, Any]] = {404: {"description": "No such class"}}
+NOT_A_TAXONOMY: dict[int | str, dict[str, Any]] = {422: {"description": "Not a valid taxonomy"}}
+
+
+class ClassIn(BaseModel):
+    """A class's edit in place (DESIGN.md, "Taxonomy"): its name, its description (a followed
+    class's is its topic's subject) and its threshold, null for the configured default."""
+
+    name: str
+    description: str
+    threshold: float | None = None
+
+
+class ClassSaved(BaseModel):
+    """What a class's Save did: the class as saved, and how many papers it queued to re-sort."""
+
+    taxonomy_class: TaxonomyClass
+    resorting: int
+
+
+@router.put("/classes/{slug}", responses=NO_CLASS)
+async def save_class(slug: str, body: ClassIn, db: Db) -> ClassSaved:
+    """Edit class `slug`'s name, description and threshold, its place in the tree kept. A
+    followed class's topic takes the description as its subject, a new version of it. As a
+    topic's Save: it applies forward, and the papers of the topics at or under the class are
+    queued to settle again (`feedback.word.save_taxonomy`)."""
+    async with db.write("save class", taxonomy="exclusive") as unit:
         tree = await taxonomy_store.load(unit)
         if tree is None or slug not in {cls.slug for cls in tree.classes}:
             raise HTTPException(status_code=404, detail="no such class")
         try:
-            topic = Topic.model_validate(body | {"class": slug})
-            changed = tree.following(topic)
+            edited = TaxonomyClass.model_validate(
+                body.model_dump() | {"slug": slug, "parent": tree.get(slug).parent}
+            )
+            changed = tree.editing(edited)
         except ValidationError as exc:
-            raise HTTPException(
-                status_code=422, detail=exc.errors(include_url=False, include_context=False)
-            ) from exc
+            raise _invalid(exc) from exc
         _, queued = await word.save_taxonomy(unit, changed)
-    return Saved(topic=topic, resorting=queued)
+    return ClassSaved(taxonomy_class=changed.get(slug), resorting=queued)
+
+
+class YamlIn(BaseModel):
+    """A taxonomy as YAML, in the format Export YAML writes and `litwatch taxonomy import`
+    reads."""
+
+    text: str
+
+
+class Imported(BaseModel):
+    """What an import changed, by slug, and how many papers it queued to re-sort."""
+
+    classes: int
+    topics: int
+    revised_classes: list[str]
+    retired_classes: list[str]
+    revised_topics: list[str]
+    unfollowed_topics: list[str]
+    resorting: int
+
+
+@router.post("/taxonomy/import", responses=NOT_A_TAXONOMY)
+async def import_taxonomy(body: YamlIn, db: Db) -> Imported:
+    """Import YAML: make the file the taxonomy, as `litwatch taxonomy import` does. A changed
+    class or topic gets a new revision and applies forward; a class left out is retired, a topic
+    left out unfollowed. It answers once it has committed, the papers it reaches queued to
+    settle again by the `settle` item, where the CLI's import settles them itself. 422 with
+    every problem when the file is not a valid taxonomy."""
+    try:
+        tree = seeds.taxonomy_from_spec(yaml.safe_load(body.text) or {})
+    except ValidationError as exc:
+        raise _invalid(exc) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    async with db.write("import taxonomy", taxonomy="exclusive") as unit:
+        saved, queued = await word.save_taxonomy(unit, tree)
+    return Imported(
+        classes=len(tree.classes),
+        topics=len(tree.topics),
+        revised_classes=saved.revised_classes,
+        retired_classes=saved.retired_classes,
+        revised_topics=saved.revised_topics,
+        unfollowed_topics=saved.unfollowed_topics,
+        resorting=queued,
+    )
 
 
 class Order(BaseModel):

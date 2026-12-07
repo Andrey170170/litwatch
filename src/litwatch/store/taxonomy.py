@@ -15,6 +15,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from litwatch.core import Status, Taxonomy, TaxonomyClass, Topic
+from litwatch.core.taxonomy import classes_version as hashed
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
@@ -91,6 +92,29 @@ async def topic(unit: ReadUnit, slug: str) -> Topic | None:
     """The followed topic `slug`, read by its key; None when it is not followed."""
     row = await (await unit.execute("SELECT * FROM topics WHERE class = %s", (slug,))).fetchone()
     return _topic(row) if row else None
+
+
+async def classes_version(unit: ReadUnit) -> str | None:
+    """The live tree's `Taxonomy.classes_version`, from the classes' stored versions in tree
+    order, without loading the tree (a class re-run's check under each paper's lock); None before
+    a taxonomy is saved."""
+    require_lock(unit)
+    rows = await (
+        await unit.execute(
+            "SELECT slug, version FROM classes WHERE retired_at IS NULL ORDER BY position"
+        )
+    ).fetchall()
+    return hashed([(r["slug"], r["version"]) for r in rows]) if rows else None
+
+
+async def class_revision(unit: ReadUnit, slug: str) -> int | None:
+    """The class's current revision, by its key; None when it is not in the tree."""
+    row = await (
+        await unit.execute(
+            "SELECT revision FROM classes WHERE slug = %s AND retired_at IS NULL", (slug,)
+        )
+    ).fetchone()
+    return row["revision"] if row else None
 
 
 async def load(unit: ReadUnit) -> Taxonomy | None:

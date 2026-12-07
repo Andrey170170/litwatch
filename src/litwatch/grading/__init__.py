@@ -287,6 +287,19 @@ async def due(
     return due, passes
 
 
+async def reached(conn: ReadUnit, tree: Taxonomy, ids: list[str]) -> list[tuple[str, str]]:
+    """A class re-run's gradings (pipeline.md, section 10): for each of `ids`, in id order, the
+    active topics its memberships lead to now (`core.grading.grading_topics`), and those a miss
+    was reported for, that have no verdict on its current text, as (paper, topic). A verdict
+    stands whatever tree it was made under, so only a topic newly reached is graded."""
+    active = {t.slug for t in tree.topics if t.status == Status.ACTIVE}
+    found = []
+    for row in await store.reach(conn, ids):
+        should = grading_topics(tree, row["memberships"], row["held"]) | set(row["missed"])
+        found += [(row["paper_id"], s) for s in sorted(should & active - set(row["graded"]))]
+    return found
+
+
 async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool:
     """Store one grading with `verdict.recorded`, or record its failure, in the unit of a
     change of the paper (`word.change`), which settles it: its effective grade, rarity and

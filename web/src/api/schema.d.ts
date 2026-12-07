@@ -470,12 +470,62 @@ export interface paths {
         get?: never;
         /**
          * Save Topic
-         * @description Follow class `slug`, or edit its topic. The class takes the subject as its description.
-         *     Edits apply forward; a change of depth or content queues the topic's papers to settle
-         *     again, which the `settle` item does after Save answers (see feedback.word.save_taxonomy).
+         * @description Follow class `slug`, or edit its topic; with `class` naming another class, move the
+         *     topic there: it follows that class instead, keeping its place in the owner's order, and
+         *     `slug` is unfollowed (409 when `slug` is not followed or the other class is). The class
+         *     followed takes the subject as its description. Edits apply forward; a change of depth or
+         *     content, and a move (both classes' papers), queues the papers to settle again, which the
+         *     `settle` item does after Save answers (see feedback.word.save_taxonomy).
          */
         put: operations["save_topic_api_settings_topics__slug__put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/classes/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save Class
+         * @description Edit class `slug`'s name, description and threshold, its place in the tree kept. A
+         *     followed class's topic takes the description as its subject, a new version of it. As a
+         *     topic's Save: it applies forward, and the papers of the topics at or under the class are
+         *     queued to settle again (`feedback.word.save_taxonomy`).
+         */
+        put: operations["save_class_api_settings_classes__slug__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/taxonomy/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Taxonomy
+         * @description Import YAML: make the file the taxonomy, as `litwatch taxonomy import` does. A changed
+         *     class or topic gets a new revision and applies forward; a class left out is retired, a topic
+         *     left out unfollowed. It answers once it has committed, the papers it reaches queued to
+         *     settle again by the `settle` item, where the CLI's import settles them itself. 422 with
+         *     every problem when the file is not a valid taxonomy.
+         */
+        post: operations["import_taxonomy_api_settings_taxonomy_import_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1077,8 +1127,9 @@ export interface paths {
         };
         /**
          * Rerun Offer
-         * @description The re-run offer after an edit of the topic: each scope with its papers and estimate, and
-         *     the chosen `scopes` together (a date range from `since` to `until`, both included).
+         * @description The re-run offer after an edit of the topic, or of the class (`class`, one of the two):
+         *     each scope with its papers and estimate, and the chosen `scopes` together (a date range
+         *     from `since` to `until`, both included).
          */
         get: operations["rerun_offer_api_jobs_reruns_offer_get"];
         put?: never;
@@ -1101,13 +1152,16 @@ export interface paths {
         /**
          * Rerun
          * @description Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are
-         *     those of its scopes as they stand now; it grades them under the topic's version now (D3),
-         *     and fails should the topic be edited before its grading is done. The same re-run not ended
+         *     those of its scopes as they stand now. A topic re-run grades them under the topic's version
+         *     now (D3), and fails should the topic be edited before its grading is done; a class re-run
+         *     (`class`) classifies them again under the tree's version now, then grades what that newly
+         *     reaches, and fails should the tree be edited before it is done. The same re-run not ended
          *     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
          *     found answers only as asked, under its ceiling, queued or running for Run, not run for
          *     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-         *     jobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as
-         *     its scopes would read their old standing. Answers with the Jobs page's groups.
+         *     jobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit
+         *     (409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs
+         *     page's groups.
          */
         post: operations["rerun_api_jobs_reruns_post"];
         delete?: never;
@@ -1448,6 +1502,28 @@ export interface components {
             authors?: string[];
             /** Year */
             year?: number | null;
+        };
+        /**
+         * ClassIn
+         * @description A class's edit in place (DESIGN.md, "Taxonomy"): its name, its description (a followed
+         *     class's is its topic's subject) and its threshold, null for the configured default.
+         */
+        ClassIn: {
+            /** Name */
+            name: string;
+            /** Description */
+            description: string;
+            /** Threshold */
+            threshold?: number | null;
+        };
+        /**
+         * ClassSaved
+         * @description What a class's Save did: the class as saved, and how many papers it queued to re-sort.
+         */
+        ClassSaved: {
+            taxonomy_class: components["schemas"]["TaxonomyClass"];
+            /** Resorting */
+            resorting: number;
         };
         /** ClassSource */
         ClassSource: {
@@ -2105,6 +2181,26 @@ export interface components {
             marks: components["schemas"]["DigestMark"][];
         };
         /**
+         * Imported
+         * @description What an import changed, by slug, and how many papers it queued to re-sort.
+         */
+        Imported: {
+            /** Classes */
+            classes: number;
+            /** Topics */
+            topics: number;
+            /** Revised Classes */
+            revised_classes: string[];
+            /** Retired Classes */
+            retired_classes: string[];
+            /** Revised Topics */
+            revised_topics: string[];
+            /** Unfollowed Topics */
+            unfollowed_topics: string[];
+            /** Resorting */
+            resorting: number;
+        };
+        /**
          * IntegrationCard
          * @description One integration under Settings → Integrations.
          */
@@ -2144,8 +2240,10 @@ export interface components {
          *     for (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready
          *     is queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);
          *     `cost` is what its runs spent so far, None before any and for a card, which runs on the
-         *     subscription. `at` is when it last changed state. A re-run has its topic, `scopes`, the
-         *     `estimate` it was offered with and its `ceiling`, a replay its estimate and ceiling;
+         *     subscription. `at` is when it last changed state. A re-run has its topic (`of` "class": a
+         *     class re-run, `topic` naming its class, `graded` how many it classified and graded),
+         *     `scopes`, the `estimate` it was offered with and its `ceiling`, a replay its estimate and
+         *     ceiling;
          *     stopped by the ceiling, `error` says where. A digest written again has its `digest` and
          *     topic.
          *     `actions` are those its state allows: Run now, With tonight's run and Discard while it is
@@ -2171,6 +2269,8 @@ export interface components {
             state: "offered" | "stopped" | "tonight" | "queued" | "running" | "failed" | "done";
             paper?: components["schemas"]["JobPaper"] | null;
             topic?: components["schemas"]["JobTopic"] | null;
+            /** Of */
+            of?: ("topic" | "class") | null;
             digest?: components["schemas"]["JobDigest"] | null;
             /**
              * Scopes
@@ -2249,7 +2349,8 @@ export interface components {
         };
         /**
          * JobTopic
-         * @description A re-run's topic, and the revision of it the re-run was offered for.
+         * @description A re-run's topic (a class re-run's class), and the revision of it the re-run was offered
+         *     for.
          */
         JobTopic: {
             /** Slug */
@@ -3082,12 +3183,15 @@ export interface components {
         };
         /**
          * RerunIn
-         * @description A re-run to start (`run`) or to keep under Not run: its topic, its scopes (the date
-         *     range's days in the schedule's zone, both included) and its ceiling in USD.
+         * @description A re-run to start (`run`) or to keep under Not run: its topic, or its class (`class`,
+         *     a class re-run), one of the two; its scopes (the date range's days in the schedule's zone,
+         *     both included) and its ceiling in USD.
          */
         RerunIn: {
             /** Topic */
-            topic: string;
+            topic?: string | null;
+            /** Class */
+            class?: string | null;
             /** Scopes */
             scopes: ("labels" | "members" | "keywords" | "range")[];
             /** Since */
@@ -3101,16 +3205,24 @@ export interface components {
         };
         /**
          * RerunOffer
-         * @description The re-run offer after a topic edit (DESIGN.md, the re-run offer): each scope with its
-         *     paper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of
-         *     them counted once. `missing` are the roles with no calls to estimate by; `unpriced` the
-         *     models (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`
-         *     is the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle
-         *     again after a taxonomy edit, so the counts are not final and the re-run is refused until
-         *     they have.
+         * @description The re-run offer after a topic edit, or a class edit (`of` "class", `topic` naming the
+         *     class) (DESIGN.md, the re-run offer): each scope with its paper count and estimate;
+         *     `papers` and `estimate` for the scopes chosen, a paper in two of them counted once (a class
+         *     re-run's estimate is of classifying them again; the gradings that brings are not
+         *     estimated). `missing` are the roles with no calls to estimate by; `unpriced` the models
+         *     (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling` is the
+         *     one offered, in USD. `resorting`: papers of the topic's or class's subtree still wait to
+         *     settle again after a taxonomy edit, so the counts are not final and the re-run is refused
+         *     until they have.
          */
         RerunOffer: {
             topic: components["schemas"]["JobTopic"];
+            /**
+             * Of
+             * @default topic
+             * @enum {string}
+             */
+            of: "topic" | "class";
             /** Rows */
             rows: components["schemas"]["RerunScopeRow"][];
             /** Papers */
@@ -4012,6 +4124,15 @@ export interface components {
          * @enum {string}
          */
         WordSource: "label" | "reaction" | "miss";
+        /**
+         * YamlIn
+         * @description A taxonomy as YAML, in the format Export YAML writes and `litwatch taxonomy import`
+         *     reads.
+         */
+        YamlIn: {
+            /** Text */
+            text: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -5259,6 +5380,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Moving: the topic is not followed, or its new class is followed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -5267,6 +5395,107 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    save_class_api_settings_classes__slug__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClassIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassSaved"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such class */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_taxonomy_api_settings_taxonomy_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["YamlIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Imported"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a valid taxonomy */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -6702,8 +6931,9 @@ export interface operations {
     };
     rerun_offer_api_jobs_reruns_offer_get: {
         parameters: {
-            query: {
-                topic: string;
+            query?: {
+                topic?: string | null;
+                class?: string | null;
                 scopes?: ("labels" | "members" | "keywords" | "range")[];
                 since?: string | null;
                 until?: string | null;
@@ -6737,14 +6967,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description No such topic */
+            /** @description No such topic, or class */
             404: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers (a class's) are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6798,14 +7028,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description No such topic */
+            /** @description No such topic, or class */
             404: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers (a class's) are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;

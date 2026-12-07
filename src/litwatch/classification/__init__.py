@@ -152,13 +152,15 @@ async def _announce(unit: WriteUnit, paper: Paper, primary: str, by_owner: bool)
     )
 
 
-async def record(unit: WriteUnit, c: Classification) -> bool:
+async def record(unit: WriteUnit, c: Classification, *, versioned: bool = False) -> bool:
     """Store one paper's classification, or record its failure, in the unit of a change of the
     paper (`word.change`). Returns False when there was nothing to record: the paper's text
     changed meanwhile, it was dismissed, or another job's step classified it first (record
-    once: the answer is dropped, its call perhaps paid twice); or, for a failure, its failed
-    runs moved since it was selected (`failures.moved`: another try's failure recorded
-    meanwhile, so two tries begun on one count record one).
+    once: the answer is dropped, its call perhaps paid twice): one on the paper's text, or
+    `versioned`, a class re-run's, one under the tree it was asked under; or, for a failure,
+    its failed runs moved since it was selected (`failures.moved`: another try's failure
+    recorded meanwhile, so two tries begun on one count record one). A class re-run records no
+    failure: its failures are the job's.
 
     The classifier's memberships replace the paper's earlier ones; the owner's class labels
     stay and outrank them (`core.classification.standing`). The change settles the paper:
@@ -167,9 +169,12 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
     """
     if not await papers_store.still_current(unit, c.paper):
         return False
-    if await store.recorded(unit, c.paper.id, c.paper.revision):
+    version = c.taxonomy_revision if versioned else None
+    if await store.recorded(unit, c.paper.id, c.paper.revision, version):
         return False
     if c.error is not None or c.classified is None or c.model is None:
+        if versioned:
+            return False
         if await failures.moved(unit, c.paper, "classification", c.failed_runs):
             c.duplicate = True  # another try's failure was recorded meanwhile, from the same runs
             return False

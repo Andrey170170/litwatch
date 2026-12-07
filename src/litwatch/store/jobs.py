@@ -124,14 +124,36 @@ async def arrange(unit: WriteUnit, job_id: int) -> None:
 
 
 async def rerunning(unit: ReadUnit) -> set[str]:
-    """The topics a re-run is running for: their weekly digests wait for it (digests.md)."""
+    """The topics a re-run is running for: their weekly digests wait for it (digests.md). A
+    class re-run's are the topics at or under its class when it was made (`topics`)."""
     rows = await (
         await unit.execute(
-            "SELECT DISTINCT scope ->> 'topic' AS topic FROM jobs "
-            "WHERE kind = 'rerun' AND state = 'running'"
+            "SELECT DISTINCT t.topic FROM jobs j, LATERAL (SELECT j.scope ->> 'topic' AS topic "
+            "UNION SELECT jsonb_array_elements_text(coalesce(j.scope -> 'topics', '[]'))) t "
+            "WHERE j.kind = 'rerun' AND j.state = 'running' AND t.topic IS NOT NULL"
         )
     ).fetchall()
     return {r["topic"] for r in rows}
+
+
+# A rollback to the image before P5 holds every class re-run out of that image's sight, a topic
+# re-run's Worker and Jobs page reading their topic: discarded, the state it had kept in its
+# scope (docs/plans/a3-lanes.md, "Rolling back from P5"). `unhold` gives it back.
+HELD = "held"
+
+
+async def unhold(unit: WriteUnit) -> int:
+    """Give back the class re-runs a rollback held (`HELD`), as `serve` starts: each to the
+    state it had, one running to the queue, whose chunk the jobs Worker's sweep submits.
+    Returns how many."""
+    rows = await (
+        await unit.execute(
+            "UPDATE jobs SET state = CASE scope ->> 'held' WHEN 'running' THEN 'queued' "
+            "ELSE scope ->> 'held' END, scope = scope - 'held', changed_at = now() "
+            "WHERE state = 'discarded' AND scope ? 'held' RETURNING id"
+        )
+    ).fetchall()
+    return len(rows)
 
 
 async def open_ids(unit: ReadUnit) -> list[int]:
@@ -465,16 +487,17 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
     card with its pass's state, mapped onto a job's, failed once it waits on the owner (`stuck`,
     as Needs you lists it, after `runs` failed runs or a long wait for its text). A dropped
     paper's card is left out unless done or its attempt is open: nothing else runs it. Only the
-    newest `done_limit` of those done. A re-run comes with its topic, scopes, revision, ceiling
-    and estimate; a replay with its ceiling and estimate; a digest written again with the
-    digest's topic, period and day."""
+    newest `done_limit` of those done. A re-run comes with its topic (a class re-run with its
+    class, `of_class`), scopes, revision, ceiling and estimate; a replay with its ceiling and
+    estimate; a digest written again with the digest's topic, period and day."""
     return await (
         await unit.execute(
             f"""
             WITH found AS (
                 SELECT 'job' AS source, j.id, j.kind, j.state, j.papers, j.done, j.counts,
                        j.error, j.changed_at AS at, j.queued_at, j.ceiling, j.estimate,
-                       j.scope ->> 'topic' AS topic, j.scope -> 'scopes' AS scopes,
+                       coalesce(j.scope ->> 'topic', j.scope ->> 'class') AS topic,
+                       j.scope ? 'class' AS of_class, j.scope -> 'scopes' AS scopes,
                        j.scope ->> 'revision' AS revision,
                        CASE WHEN j.kind = 'process' THEN j.scope -> 'papers' ->> 0 END
                            AS paper_id,
@@ -493,7 +516,8 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
                             ELSE f.state END,
                        1, CASE WHEN f.state = 'done' THEN 1 ELSE 0 END, '{{}}'::jsonb,
                        f.last_error, coalesce(f.finished_at, f.tried_at, f.queued_at),
-                       f.queued_at, NULL, NULL, NULL, NULL, NULL, f.paper_id, NULL, {STUCK},
+                       f.queued_at, NULL, NULL, NULL, false, NULL, NULL, f.paper_id, NULL,
+                       {STUCK},
                        NULL
                 FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id
                 WHERE f.kind = 'deep' AND f.reason = %(requested)s
@@ -523,16 +547,18 @@ def _holds(unit: WriteUnit, lock: str | tuple[str, str]) -> None:
 
 async def open_rerun(unit: WriteUnit, scope: dict[str, Any]) -> dict[str, Any] | None:
     """The newest re-run not ended (not run, on tonight's run, queued or running) with the
-    same topic version, scopes and date range as `scope`, its row locked: one asked for again
-    after a lost reply. The version is the one it grades under; the revision beside it only
-    names it. The unit holds the topic's re-run lock (`("rerun", topic)`), so two asking at
-    once make one."""
-    _holds(unit, ("rerun", scope["topic"]))
-    same = {k: scope.get(k) for k in ("topic", "version", "scopes", "since", "until")}
+    same topic version (a class re-run: class and tree version), scopes and date range as
+    `scope`, its row locked: one asked for again after a lost reply. The version is the one it
+    judges under; the revision beside it only names it. The unit holds the topic's or class's
+    re-run lock (`("rerun", slug)`), so two asking at once make one."""
+    _holds(unit, ("rerun", scope.get("topic") or scope["class"]))
+    keys = ("topic", "version", "class", "taxonomy", "scopes", "since", "until")
+    same = {k: scope.get(k) for k in keys}
     return await (
         await unit.execute(
             "SELECT * FROM jobs WHERE kind = 'rerun' AND state = ANY(%s) "
             "AND jsonb_build_object('topic', scope -> 'topic', 'version', scope -> 'version', "
+            "'class', scope -> 'class', 'taxonomy', scope -> 'taxonomy', "
             "'scopes', scope -> 'scopes', 'since', scope -> 'since', 'until', scope -> 'until') "
             "= %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
             ([*NOT_RUN, *ACTIVE], Jsonb(same)),
@@ -605,14 +631,15 @@ async def settle_digest(unit: WriteUnit, digest_id: int) -> None:
 # -- a topic re-run's scopes (pipeline.md, section 10) ----------------------------------------
 
 
-async def labelled(unit: ReadUnit, topic: str) -> list[str]:
-    """The papers the owner labelled for the topic or reported missed there, not dropped."""
+async def labelled(unit: ReadUnit, topics: list[str]) -> list[str]:
+    """The papers the owner labelled for any of the topics or reported missed there, not
+    dropped: a topic re-run's own topic, a class re-run's topics at or under its class."""
     rows = await (
         await unit.execute(
             "SELECT id FROM papers WHERE NOT dropped AND id IN ("
-            "SELECT paper_id FROM labels WHERE topic = %(t)s "
-            "UNION SELECT paper_id FROM misses WHERE topic = %(t)s) ORDER BY id",
-            {"t": topic},
+            "SELECT paper_id FROM labels WHERE topic = ANY(%(t)s) "
+            "UNION SELECT paper_id FROM misses WHERE topic = ANY(%(t)s)) ORDER BY id",
+            {"t": topics},
         )
     ).fetchall()
     return [r["id"] for r in rows]

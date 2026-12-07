@@ -144,16 +144,37 @@ async def current(unit: ReadUnit, paper_id: str) -> dict[str, Any] | None:
     ).fetchone()
 
 
-async def recorded(unit: ReadUnit, paper_id: str, revision: int) -> bool:
-    """Whether the paper's text at `revision` has a classification: a step's write that finds
-    one, under the paper's lock, records nothing (another job's step recorded first)."""
+async def recorded(
+    unit: ReadUnit, paper_id: str, revision: int, taxonomy_revision: str | None = None
+) -> bool:
+    """Whether the paper's text at `revision` has a classification, under the tree's
+    `taxonomy_revision` when given (a class re-run's): a step's write that finds one, under the
+    paper's lock, records nothing (another job's step recorded first)."""
     row = await (
         await unit.execute(
-            "SELECT 1 FROM classifications WHERE paper_id = %s AND paper_revision = %s LIMIT 1",
-            (paper_id, revision),
+            "SELECT 1 FROM classifications WHERE paper_id = %s AND paper_revision = %s "
+            "AND (%s::text IS NULL OR taxonomy_revision = %s) LIMIT 1",
+            (paper_id, revision, taxonomy_revision, taxonomy_revision),
         )
     ).fetchone()
     return row is not None
+
+
+async def under(
+    unit: ReadUnit, paper_ids: list[str], taxonomy_revision: str, *, classified: bool = True
+) -> list[str]:
+    """The papers of `paper_ids`, not dropped, whose current text has a classification under
+    the tree's `taxonomy_revision` (`Taxonomy.classes_version`), in id order: those a class
+    re-run has classified; without `classified`, those it has not."""
+    rows = await (
+        await unit.execute(
+            "SELECT p.id FROM papers p WHERE p.id = ANY(%s) AND NOT p.dropped AND %s = EXISTS "
+            "(SELECT 1 FROM classifications c WHERE c.paper_id = p.id "
+            "AND c.paper_revision = p.revision AND c.taxonomy_revision = %s) ORDER BY p.id",
+            (paper_ids, classified, taxonomy_revision),
+        )
+    ).fetchall()
+    return [r["id"] for r in rows]
 
 
 async def unclassified(unit: ReadUnit, paper_ids: list[str]) -> list[str]:

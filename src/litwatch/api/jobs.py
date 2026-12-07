@@ -1,8 +1,8 @@
 """The jobs API (docs/plans/jobs.md; DESIGN.md, Jobs): the owner's queue in four groups, with
 the Deep cards they asked for read alongside from their passes; the actions on a job; Process,
 which fetches a paper and queues the job that processes it now (D1); the re-run offer after a
-topic edit, which starts a re-run or keeps it under Not run; and Overview's Run replay. A failed
-digest's Write again queues its job from the digests' routes."""
+topic or class edit, which starts a re-run or keeps it under Not run; and Overview's Run replay.
+A failed digest's Write again queues its job from the digests' routes."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from fastapi import HTTPException, Query, Request
 from litwatch.api import schemas as s
 from litwatch.api.deps import Db, Rules, protected
 from litwatch.config import Config
-from litwatch.core import FAILED_RUNS, Cause, Topic
+from litwatch.core import FAILED_RUNS, Cause, Taxonomy, Topic
 from litwatch.feedback import misses, word
 from litwatch.gates.database import DatabaseGate, ReadUnit, WriteUnit
 from litwatch.intake.search import NoAnswerError
@@ -94,6 +94,7 @@ def _job(row: dict[str, Any]) -> s.Job:
         else s.JobTopic(slug=row["digest_topic"], name=row["topic_name"] or row["digest_topic"])
         if row["digest_topic"] is not None
         else None,
+        of=("class" if row["of_class"] else "topic") if rerun else None,
         digest=s.JobDigest(id=row["digest_id"], period=row["period"], day=row["day"])
         if row["digest_topic"] is not None
         else None,
@@ -194,18 +195,27 @@ JOB_REFUSED = {
 # -- the re-run offer ---------------------------------------------------------------------------
 
 RERUN_REFUSED = {
-    404: {"description": "No such topic"},
+    404: {"description": "No such topic, or class"},
     409: {
-        "description": "The topic is not active, its papers are still re-sorting, the scopes "
-        "name no paper, the same re-run stands otherwise than asked, or no worker runs"
+        "description": "The topic is not active, its papers (a class's) are still re-sorting, "
+        "the scopes name no paper, the same re-run stands otherwise than asked, or no worker "
+        "runs"
     },
 }
 
 
-# Why a re-run is refused while its topic's papers re-sort: its scopes read their old standing.
-RESORTING = "the topic's papers are still re-sorting after its edit: try again once they are done"
+# Why a re-run is refused while its papers re-sort: its scopes read their old standing.
+RESORTING = "the papers are still re-sorting after the edit: try again once they are done"
 # Where a re-run found again stands, as a refusal names it.
 WHERE = {"offered": "under Not run", "tonight": "on tonight's run"}
+
+
+def _dates(
+    scopes: list[s.RerunScope], since: date | None, until: date | None
+) -> reruns.Range | None:
+    if "range" in scopes and not (since and until and since <= until < date.max):
+        raise HTTPException(status_code=422, detail="a date range needs its first and last day")
+    return reruns.Range(since, until) if since and until and until < date.max else None
 
 
 async def _offered(
@@ -223,14 +233,57 @@ async def _offered(
         raise HTTPException(status_code=404, detail="no such topic")
     if reruns.active_topic(tree, slug) is None:
         raise HTTPException(status_code=409, detail=f"the topic is {topic.status.value}")
-    if "range" in scopes and not (since and until and since <= until < date.max):
-        raise HTTPException(status_code=422, detail="a date range needs its first and last day")
-    dates = reruns.Range(since, until) if since and until and until < date.max else None
+    dates = _dates(scopes, since, until)
     found = {
         scope: await reruns.scope_papers(c, config, tree, topic, scope, dates)
         for scope in reruns.SCOPES
     }
     per_paper, missing = await reruns.per_paper(c, config, topic)
+    offer, chosen = await _offer_of(
+        c, config, tree, slug, scopes, found, per_paper, missing, reruns.roles(topic)
+    )
+    offer.topic.revision = (await quality.topic_revisions(c)).get(slug)
+    return topic, offer, chosen
+
+
+async def _class_offered(
+    c: ReadUnit,
+    config: Config,
+    slug: str,
+    scopes: list[s.RerunScope],
+    since: date | None,
+    until: date | None,
+) -> tuple[Taxonomy, s.RerunOffer, list[str]]:
+    """A class re-run's offer, and the papers of the chosen scopes, in id order."""
+    tree = await taxonomy_store.load(c)
+    if tree is None or slug not in {cls.slug for cls in tree.classes}:
+        raise HTTPException(status_code=404, detail="no such class")
+    dates = _dates(scopes, since, until)
+    found = {
+        scope: await reruns.class_scope_papers(c, config, tree, slug, scope, dates)
+        for scope in reruns.SCOPES
+    }
+    per_paper, missing = await reruns.class_per_paper(c, config)
+    offer, chosen = await _offer_of(
+        c, config, tree, slug, scopes, found, per_paper, missing, reruns.class_roles(tree)
+    )
+    offer.of = "class"
+    offer.topic.revision = await taxonomy_store.class_revision(c, slug)
+    return tree, offer, chosen
+
+
+async def _offer_of(
+    c: ReadUnit,
+    config: Config,
+    tree: Taxonomy,
+    slug: str,
+    scopes: list[s.RerunScope],
+    found: dict[s.RerunScope, list[str]],
+    per_paper: float | None,
+    missing: list[str],
+    roles: tuple[str, ...],
+) -> tuple[s.RerunOffer, list[str]]:
+    """The offer's rows from each scope's papers, and the chosen scopes' papers."""
     chosen = sorted({p for scope in scopes for p in found[scope]})
     # Read in the scopes' snapshot: a class of the subtree a queued paper names.
     resorting = not set(tree.subtree(slug)).isdisjoint(await settle_store.resorting(c))
@@ -239,11 +292,7 @@ async def _offered(
         return None if per_paper is None else n * per_paper
 
     offer = s.RerunOffer(
-        topic=s.JobTopic(
-            slug=slug,
-            name=tree.get(slug).name,
-            revision=(await quality.topic_revisions(c)).get(slug),
-        ),
+        topic=s.JobTopic(slug=slug, name=tree.get(slug).name),
         rows=[
             s.RerunScopeRow(scope=scope, papers=len(ids), estimate=cost(len(ids)))
             for scope, ids in found.items()
@@ -251,61 +300,88 @@ async def _offered(
         papers=len(chosen),
         estimate=cost(len(chosen)),
         missing=missing,
-        unpriced=await reruns.unpriced(c, config, reruns.roles(topic)),
+        unpriced=await reruns.unpriced(c, config, roles),
         ceiling=reruns.CEILING,
         resorting=resorting,
     )
-    return topic, offer, chosen
+    return offer, chosen
 
 
 @router.get("/reruns/offer", responses=RERUN_REFUSED)
 async def rerun_offer(
-    topic: str,
     request: Request,
     db: Db,
+    topic: str | None = None,
+    taxonomy_class: Annotated[str | None, Query(alias="class")] = None,
     scopes: Annotated[list[s.RerunScope], Query()] = [],  # noqa: B006 (FastAPI copies it)
     since: date | None = None,
     until: date | None = None,
 ) -> s.RerunOffer:
-    """The re-run offer after an edit of the topic: each scope with its papers and estimate, and
-    the chosen `scopes` together (a date range from `since` to `until`, both included)."""
+    """The re-run offer after an edit of the topic, or of the class (`class`, one of the two):
+    each scope with its papers and estimate, and the chosen `scopes` together (a date range
+    from `since` to `until`, both included)."""
+    config = request.app.state.config
     async with db.read("re-run offer") as unit:
-        _, offer, _ = await _offered(unit, request.app.state.config, topic, scopes, since, until)
+        if taxonomy_class is not None and topic is None:
+            _, offer, _ = await _class_offered(unit, config, taxonomy_class, scopes, since, until)
+        elif topic is not None and taxonomy_class is None:
+            _, offer, _ = await _offered(unit, config, topic, scopes, since, until)
+        else:
+            raise HTTPException(status_code=422, detail="name a topic or a class, one of the two")
     return offer
 
 
 @router.post("/reruns", status_code=201, responses=RERUN_REFUSED)
 async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
     """Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are
-    those of its scopes as they stand now; it grades them under the topic's version now (D3),
-    and fails should the topic be edited before its grading is done. The same re-run not ended
+    those of its scopes as they stand now. A topic re-run grades them under the topic's version
+    now (D3), and fails should the topic be edited before its grading is done; a class re-run
+    (`class`) classifies them again under the tree's version now, then grades what that newly
+    reaches, and fails should the tree be edited before it is done. The same re-run not ended
     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
     found answers only as asked, under its ceiling, queued or running for Run, not run for
     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-    jobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as
-    its scopes would read their old standing. Answers with the Jobs page's groups."""
+    jobs; neither runs while the papers of the topic's or class's subtree re-sort after an edit
+    (409, `RESORTING`), as its scopes would read their old standing. Answers with the Jobs
+    page's groups."""
     config = request.app.state.config
     if body.run and not config.schedule.enabled:
         raise HTTPException(status_code=409, detail="the schedule is off: no worker runs jobs")
+    scope: dict[str, Any]
     async with db.read("re-run: offer") as unit:
-        topic, offer, chosen = await _offered(
-            unit, config, body.topic, body.scopes, body.since, body.until
-        )
+        if body.taxonomy_class is not None:
+            tree, offer, chosen = await _class_offered(
+                unit, config, body.taxonomy_class, body.scopes, body.since, body.until
+            )
+            scope = {
+                "class": body.taxonomy_class,
+                "revision": offer.topic.revision,
+                "taxonomy": tree.classes_version,
+                # Its weekly digests wait for it (`store.jobs.rerunning`).
+                "topics": [t.slug for t in tree.under(body.taxonomy_class)],
+            }
+        else:
+            assert body.topic is not None  # one of the two (`RerunIn`)
+            topic, offer, chosen = await _offered(
+                unit, config, body.topic, body.scopes, body.since, body.until
+            )
+            scope = {
+                "topic": topic.slug,
+                "revision": offer.topic.revision,
+                "version": topic.version,
+            }
     if offer.resorting:
         raise HTTPException(status_code=409, detail=RESORTING)
     if not chosen:
         raise HTTPException(status_code=409, detail="the scopes name no paper")
-    scope = {
-        "topic": topic.slug,
-        "revision": offer.topic.revision,
-        "version": topic.version,
+    scope |= {
         "scopes": [k for k in reruns.SCOPES if k in body.scopes],  # one order, so one identity
         "since": body.since.isoformat() if body.since else None,
         "until": body.until.isoformat() if body.until else None,
         "papers": chosen,
     }
     state = "queued" if body.run else "offered"
-    async with db.write("re-run", locks=[("rerun", topic.slug)]) as c:
+    async with db.write("re-run", locks=[("rerun", offer.topic.slug)]) as c:
         # Asked again after a lost reply, the same re-run is found, not made twice; Run puts
         # one under Not run in the queue, under the ceiling given, as Run now on Jobs does.
         # Else the one found is adopted only when it already is what was asked, so the answer's

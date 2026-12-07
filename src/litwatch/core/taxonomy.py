@@ -25,6 +25,12 @@ def _digest(content: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def classes_version(classes: list[tuple[str, str]]) -> str:
+    """`Taxonomy.classes_version` from each class's slug and version, in tree order: what the
+    store reads by key, without loading the tree."""
+    return _digest({"classes": [[slug, version] for slug, version in classes]})
+
+
 class Depth(StrEnum):
     """How closely the owner follows a topic: the research question, the area, the wider field."""
 
@@ -156,7 +162,7 @@ class Taxonomy(BaseModel):
     def classes_version(self) -> str:
         """The taxonomy revision a classification records: the hash of every class's version in
         tree order, which is what the classifier's request is built from. Topics do not count."""
-        return _digest({"classes": [[c.slug, c.version] for c in self.classes]})
+        return classes_version([(c.slug, c.version) for c in self.classes])
 
     def get(self, slug: str) -> TaxonomyClass:
         return next(c for c in self.classes if c.slug == slug)
@@ -210,3 +216,38 @@ class Taxonomy(BaseModel):
         at = next((i for i, t in enumerate(self.topics) if t.slug == topic.slug), len(topics))
         topics.insert(at, topic)
         return Taxonomy(classes=classes, topics=topics)
+
+    def moving(self, slug: str, topic: Topic) -> Taxonomy:
+        """This taxonomy with the topic following class `slug` moved to follow `topic`'s class
+        instead, as `topic`: its place in the owner's order kept, its new class described by its
+        subject, and `slug` left unfollowed with the description it had. ValueError unless `slug`
+        is followed and the new class is in the tree and followed by no other topic; fails as
+        construction does."""
+        if self.topic(slug) is None:
+            raise ValueError(f"class {slug!r} is not followed")
+        if topic.slug not in {c.slug for c in self.classes}:
+            raise ValueError(f"no class {topic.slug!r}")
+        if topic.slug != slug and self.topic(topic.slug) is not None:
+            raise ValueError(f"class {topic.slug!r} is followed already")
+        classes = [
+            c.model_copy(update={"description": topic.subject}) if c.slug == topic.slug else c
+            for c in self.classes
+        ]
+        topics = [topic if t.slug == slug else t for t in self.topics]
+        return Taxonomy.model_validate({"classes": classes, "topics": topics})
+
+    def editing(self, edited: TaxonomyClass) -> Taxonomy:
+        """This taxonomy with class `edited.slug`'s name, description and threshold as
+        `edited` has them, its place and parent kept; a followed class's topic takes the new
+        description as its subject, since the two are one text. Fails as construction does."""
+        classes = [
+            c.model_copy(update=edited.model_dump(include={"name", "description", "threshold"}))
+            if c.slug == edited.slug
+            else c
+            for c in self.classes
+        ]
+        topics = [
+            t.model_copy(update={"subject": edited.description}) if t.slug == edited.slug else t
+            for t in self.topics
+        ]
+        return Taxonomy.model_validate({"classes": classes, "topics": topics})

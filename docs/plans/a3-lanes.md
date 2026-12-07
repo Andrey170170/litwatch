@@ -844,3 +844,30 @@ The last must print 0; otherwise run the three again. The table and migration 00
 `serve` submits a `settle` item as it starts if anything is queued. The rehearsal (on a sandbox) queues a
 Field-sized edit under P4, stops `serve` mid-drain, runs the three commands, starts the image before, and upgrades
 again.
+
+## Rolling back from P5
+
+The image before P5 knows only topic re-runs: its jobs Worker reads a re-run's topic, so it would fail a class re-run
+at its first chunk, and its Jobs page could not list one (a re-run row without a topic). Every class re-run not
+discarded, whatever its state, is held out of its sight: discarded, the state it had kept in its scope (`held`), and
+the open item of its chunk ended. Its text passes stay its own, which the image before's full-text worker leaves
+alone, so they wait. With `serve` stopped, in one transaction:
+
+```sh
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P5',
+  ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false
+WHERE kind = 'job' AND state <> 'ended' AND key IN (
+  SELECT id::text FROM jobs WHERE kind = 'rerun' AND scope ? 'class' AND state <> 'discarded');
+UPDATE jobs SET scope = scope || jsonb_build_object('held', state), state = 'discarded', changed_at = now()
+WHERE kind = 'rerun' AND scope ? 'class' AND state <> 'discarded';
+COMMIT;
+SQL
+```
+
+No migration needs undoing: P5 adds none. On an upgrade again, `serve` gives each held class re-run back as it starts,
+before its sweeps (`store.jobs.unhold`): to the state it had, one running to the queue, whose chunk the jobs Worker's
+sweep submits; it goes on from what it recorded. The rehearsal (on a sandbox) makes a class re-run and runs a chunk of
+it, stops `serve`, runs the statement, starts the image before and opens Jobs, then upgrades again and sees the re-run
+go on.
