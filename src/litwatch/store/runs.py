@@ -216,12 +216,20 @@ async def judged_shares(unit: ReadUnit, run_id: int) -> dict[str, tuple[int, int
     return {r["step"]: (r["taken"], r["failed"]) for r in rows}
 
 
-async def judging_failed(unit: ReadUnit, run_id: int) -> int:
-    """The papers the run's judging failed on, in any step, each once (`judged`)."""
+async def judging_failed(unit: ReadUnit, run_id: int, stopped_after: int) -> int:
+    """The papers the run's judging failed on, in any step, each once (`judged`), but for a
+    failure stopped since (failed `stopped_after` runs on the paper's current revision), which
+    is the owner's on Needs you, acknowledged or not: a paper counts while one of its failures
+    is still to be tried again."""
     row = await (
         await unit.execute(
-            "SELECT count(DISTINCT paper_id) AS n FROM judged WHERE run_id = %s AND failed",
-            (run_id,),
+            "SELECT count(DISTINCT j.paper_id) AS n FROM judged j WHERE j.run_id = %s "
+            "AND j.failed AND NOT EXISTS (SELECT 1 FROM step_failures f "
+            "JOIN papers p ON p.id = f.paper_id WHERE f.paper_id = j.paper_id "
+            "AND f.step = CASE j.step WHEN 'classify' THEN 'classification' "
+            "WHEN 'analyse' THEN 'analysis' ELSE 'grading' END AND f.topic = j.topic "
+            "AND f.paper_revision = p.revision AND f.failed_runs >= %s)",
+            (run_id, stopped_after),
         )
     ).fetchone()
     assert row is not None  # an aggregate has its row

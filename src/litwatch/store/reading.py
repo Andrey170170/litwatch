@@ -167,7 +167,8 @@ async def status(unit: ReadUnit) -> dict[str, Any]:
     or not a night ran (a digest written by hand can fail before the first), and only what the
     owner has not acknowledged. `papers` are those the run classified; while it runs, `waiting`
     are those still to classify; `judging_failed`, the papers its judging failed on, each once,
-    stopped or to be tried again (D8: shown even when too few to withhold the digests)."""
+    not stopped since (D8: shown even when too few to withhold the digests; a stopped one is
+    counted above, until acknowledged)."""
     counts = await stopped(unit, unacknowledged=True)
     run = await runs.latest(unit, "nightly")
     if run is None:
@@ -184,7 +185,7 @@ async def status(unit: ReadUnit) -> dict[str, Any]:
         "started_at": run["started_at"],
         "finished_at": run["finished_at"],
         "papers": papers["n"],
-        "judging_failed": await runs.judging_failed(unit, run["id"]),
+        "judging_failed": await runs.judging_failed(unit, run["id"], FAILED_RUNS),
         **counts,
     }
     if run["finished_at"] is None and run["alive"]:

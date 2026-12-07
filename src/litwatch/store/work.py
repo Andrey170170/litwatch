@@ -163,18 +163,21 @@ _ACTIVE: LiteralString = (
     "WHERE r.state = 'running' OR (r.turns AND r.state <> 'ended' AND r.attempts > 0))"
 )
 # What a query that admits reads (`WITH {_WITH} ...`): the holds in force, and the started
-# nightly while it batches the text passes (`night`, at most one: their batch deadline ahead,
-# fixed only when the Brief's route batches, `jobs.nightly`; its owner's cancel not asked),
+# nightly while it batches the text passes (`night`, at most one: their batch deadline ahead by
+# the clock, as a claim may have waited for the claim lock; fixed only when the Brief's route
+# batches, `jobs.nightly`; its owner's cancel not asked),
 # whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
 _WITH: LiteralString = (
     f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'passes_batch_until')"
     f"::timestamptz AS until FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
-    "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > now())"
+    "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > clock_timestamp())"
 )
 
 
 # In the scope of a text pass's item whose try sent in batches would have made a normal call
 # (`fulltext.worker`): its later tries take the lane's admission, their calls normal (`_batched`).
+# Its value is when that try claimed the pass (true when its claim was lost), which the digests'
+# drain reads (`store.digests.waiting_passes`).
 NORMAL_CALLS: LiteralString = "normal_calls"
 
 

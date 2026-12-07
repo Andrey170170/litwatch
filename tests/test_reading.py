@@ -10,7 +10,7 @@ import pytest
 
 from litwatch.api import create_app
 from litwatch.config import Config
-from litwatch.core import Status
+from litwatch.core import FAILED_RUNS, Status
 from litwatch.feedback import word
 from litwatch.store import failures
 from litwatch.store import papers as papers_store
@@ -599,6 +599,20 @@ async def test_the_status_line_follows_the_latest_nightly_run(client, conn: Sess
     )
     done = (await client.get("/api/summary")).json()["status"]
     assert (done["state"], done["judging_failed"], done["ungraded"]) == ("quiet", 1, 0)
+    # Its grading on `a` stopped since: P still counts for `b`, still to be tried again; once
+    # both stopped, and acknowledged too, it is the owner's on Needs you and counts no longer
+    # here (DESIGN.md, run status; PR #210, bot round 1).
+    stop = (
+        "INSERT INTO step_failures (paper_id, step, paper_revision, topic, failed_runs, "
+        "last_error) VALUES (%s, 'grading', %s, %s, %s, 'boom')"
+    )
+    await conn.execute(stop, (P.id, P.revision, "a", FAILED_RUNS))
+    assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 1
+    await conn.execute(stop, (P.id, P.revision, "b", FAILED_RUNS))
+    assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
+    await conn.execute("UPDATE step_failures SET acknowledged_at = now()")
+    assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
+    await conn.execute("DELETE FROM step_failures")
     await conn.execute("UPDATE runs SET error = 'boom'")
     status = (await client.get("/api/summary")).json()["status"]
     assert (status["state"], status["error"]) == ("failed", "boom")

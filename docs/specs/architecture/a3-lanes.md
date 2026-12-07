@@ -64,11 +64,13 @@ pattern, built on the Work gate's own rows.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
   nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
   intake, classify, analyse and grade each ended done, none failing more than 10% of the papers it first took on
-  that night (amended 2026-12-06: a stuck paper an earlier night failed on, tried again, counts neither way);
-  otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by
-  the next night whose judging holds, since a digest from incomplete judging can mislead. A topic's weekly waits
-  while a re-run of that topic runs, and a later night whose judging holds and on which no re-run of it runs
-  writes it.
+  that night (amended 2026-12-06: a stuck paper an earlier night failed on, tried again, counts neither way), and
+  intake missing no category's listing of the night's day (a weekend, or a day arXiv announces nothing, has none
+  to miss); otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is
+  written by the next night whose judging holds while it is still the last full week's, since a digest from
+  incomplete judging can mislead. A topic's weekly waits while a re-run of that topic runs, and a later night
+  whose judging holds and on which no re-run of it runs writes it, again only while it is the last full week's; a
+  failed weekly is written again.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
   waiting workflow as a live coroutine, closer to the long-held parent rejected here. This is today's preference,

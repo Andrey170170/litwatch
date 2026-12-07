@@ -883,6 +883,48 @@ async def test_past_the_cutoff_the_digests_wait_only_for_passes_already_running(
     assert run["counts"]["digest_wait_ended"] == 1
 
 
+@pytest.mark.parametrize("claimed", ["before the cutoff", "after it"])
+async def test_past_the_cutoff_the_wait_keeps_a_batched_pass_given_back_for_normal_calls(
+    conn: Session, db, claimed
+):
+    """P's automatic Brief, tried in the night's batches, would make a normal call, so its try
+    gives the pass back to take the lane's admission. Claimed before the cutoff, the parent
+    still waits for it past the cutoff, given back and claimed again alike, until it ends; one
+    first claimed after the cutoff it does not wait for (PR #210, bot round 1)."""
+    parent, run_id = await open_night(conn, db, batch_until=datetime.now(UTC) + timedelta(hours=2))
+    pid = await queued_brief(conn)
+    await due_tonight(conn)
+    early = datetime.now(UTC) - timedelta(seconds=1)
+    await lane_full(conn)
+    gate = WorkGate(db)
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None and taken.batch_until is not None
+    writer = briefs.Writer()
+    w = TextPassWorker(
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), writer.gate(briefs.CONFIG)
+    )
+    with working(Work(taken)):
+        later = await w(taken)
+    assert later is not None and writer.asked == []
+    async with db.write("test: the gate puts it back") as unit:
+        assert await queue.again(unit, taken, later.at)
+    cutoff = datetime.now(UTC) if claimed == "before the cutoff" else early
+    found = await looked(db, parent, run_id, cutoff)
+    if claimed == "after it":
+        assert isinstance(found, dict) and found["left"] == 1
+        return
+    assert isinstance(found, Wait)
+    await conn.execute(  # its next try, admitted as the lane's, claims it after the cutoff
+        "UPDATE fulltext_passes SET state = 'running', tried_at = now(), "
+        "lease_until = now() + interval '30 minutes' WHERE id = %s",
+        (pid,),
+    )
+    assert isinstance(await looked(db, parent, run_id, cutoff), Wait)
+    await conn.execute("UPDATE fulltext_passes SET state = 'done' WHERE id = %s", (pid,))
+    over = await looked(db, parent, run_id, cutoff)
+    assert isinstance(over, dict) and over["left"] == 0
+
+
 # -- V3: a mixed night, against the base's rules ---------------------------------------------------
 
 

@@ -33,8 +33,10 @@ from litwatch.core.rules import REACTION_WORDS
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import jobs, outbox
 from litwatch.store.analyses import CURRENT_GIST
+from litwatch.store.fulltext import TEXT_WORK
 from litwatch.store.reading import SCOPE, STANDING, _rank, _scope
 from litwatch.store.text import stored
+from litwatch.store.work import NORMAL_CALLS
 
 _PUBLISHED = "(" + ", ".join(f"'{s.value}'" for s in PUBLISHED) + ")"
 
@@ -733,8 +735,10 @@ async def waiting_passes(
     """The Briefs and Weight re-checks (by a Focus or an Area topic) of `paper_ids` that a digest
     waits for, whenever they were queued: still to run on their paper's current text (ready,
     running, or awaiting it short of the wait after which it is the owner's), the paper not
-    dismissed; with `running_by`, only those running under a claim made by then. One that
-    failed, or is terminal, waits no longer; nor does a re-run's, which only its job works."""
+    dismissed; with `running_by`, only those running under a claim made by then, or whose try
+    sent in batches under such a claim gave them back to make their calls normal (`NORMAL_CALLS`,
+    when that try claimed it), until they end. One that failed, or is terminal, waits no longer;
+    nor does a re-run's, which only its job works."""
     row = await (
         await unit.execute(
             "SELECT count(*) AS n FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
@@ -743,8 +747,18 @@ async def waiting_passes(
             "AND f.paper_revision = p.revision AND NOT p.dropped AND f.job_id IS NULL "
             "AND (f.state IN ('ready', 'running') "
             "OR (f.state = 'awaiting_text' AND f.queued_at >= now() - %(long)s)) "
-            "AND (%(by)s::timestamptz IS NULL OR (f.state = 'running' AND f.tried_at <= %(by)s))",
-            {"ids": list(paper_ids), "long": AWAITING_TOO_LONG, "by": running_by},
+            "AND (%(by)s::timestamptz IS NULL OR (f.state = 'running' AND f.tried_at <= %(by)s) "
+            "OR EXISTS (SELECT 1 FROM work_items w WHERE w.kind = %(kind)s "
+            "AND w.key = f.id::text AND w.state <> 'ended' AND CASE WHEN "
+            "jsonb_typeof(w.scope -> %(normal)s) = 'string' "
+            "THEN (w.scope ->> %(normal)s)::timestamptz <= %(by)s END))",
+            {
+                "ids": list(paper_ids),
+                "long": AWAITING_TOO_LONG,
+                "by": running_by,
+                "kind": TEXT_WORK,
+                "normal": NORMAL_CALLS,
+            },
         )
     ).fetchone()
     assert row is not None  # an aggregate has its row

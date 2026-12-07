@@ -332,7 +332,7 @@ async def tonight(
     none yet: on a Monday the week before's, and on a later day one a night whose judging
     failed withheld or that waited for a re-run (docs/plans/a3-lanes.md, D8). A topic's weekly
     waits while a re-run of the topic is running (`store.jobs.rerunning`): a later night
-    writes it, still missing."""
+    writes it, still missing, while it is still the last full week's."""
     monday = today - timedelta(days=today.weekday() + 7)
     failed = await store_.failed(unit)
     released = await store_.released(unit, today)

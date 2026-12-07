@@ -703,22 +703,23 @@ async def label_of(unit: ReadUnit, pass_id: int) -> tuple[PassKind, str] | None:
     return (PassKind(row["kind"]), row["reason"]) if row else None
 
 
-async def release(unit: WriteUnit, c: Claimed) -> None:
+async def release(unit: WriteUnit, c: Claimed) -> datetime | None:
     """Give a claimed pass back unworked: it awaits its next claim, behind those not tried. Its
     work item is submitted if the pass is the regular queue's now (here and below, by its job
     as it stands: the owner's Process may have taken it from a re-run since the claim). One
     whose paper is dropped has no work item until the paper comes back (`submit_restored`): no
-    claim takes it meanwhile."""
+    claim takes it meanwhile. Returns when the claim was made, None when it was no longer held."""
     row = await (
         await unit.execute(
             "UPDATE fulltext_passes f SET state = 'awaiting_text', lease_until = NULL "
             "FROM papers p WHERE f.id = %s AND f.state = 'running' AND f.lease_until = %s "
-            "AND p.id = f.paper_id RETURNING p.dropped, f.job_id",
+            "AND p.id = f.paper_id RETURNING p.dropped, f.job_id, f.tried_at",
             (c.id, c.lease_until),
         )
     ).fetchone()
     if row is not None and not row["dropped"] and row["job_id"] is None:
         await submit(unit, c.id)
+    return row["tried_at"] if row is not None else None
 
 
 async def let_go(unit: WriteUnit, c: Claimed, error: str, again: datetime) -> None:

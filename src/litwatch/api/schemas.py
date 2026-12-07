@@ -47,7 +47,7 @@ class RunStatus(BaseModel):
     error: str | None = None
     papers: int = 0  # classified by the run (so far, while it runs)
     waiting: int | None = None  # still to classify, while it runs
-    judging_failed: int = 0  # papers its judging failed on, stopped or to be tried again (D8)
+    judging_failed: int = 0  # papers its judging failed on, not stopped since (D8)
     awaiting_classification: int = 0  # papers whose classification failed three runs in a row
     analysis_failed: int = 0  # papers whose analysis failed three runs in a row, stopped
     ungraded: int = 0  # gradings that failed three runs in a row, stopped

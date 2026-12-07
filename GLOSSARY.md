@@ -200,7 +200,8 @@ how each wait was released is recorded, so the next turn decides the same way. F
 
 **Orchestrator**:
 A parent work item run in turns, which runs a flow of steps as its children and decides only from their records and
-its own inputs: the nightly, scheduled or the CLI's. It calls no model and holds nothing between turns. From A3.
+its own inputs: the nightly, scheduled or the CLI's. It calls no model and holds no lease between turns, but keeps
+its declared holds to its end. From A3.
 
 **Hold**:
 A named resource a class of work declares it holds while it runs, shared or exclusive: the Work gate never runs two
