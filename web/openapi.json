@@ -1617,7 +1617,7 @@
     "/api/settings/classes/{slug}": {
       "put": {
         "summary": "Save Class",
-        "description": "Edit class `slug`'s name, description and threshold, its place in the tree kept. A\nfollowed class's topic takes the description as its subject, a new version of it. As a\ntopic's Save: it applies forward, and the papers of the topics at or under the class are\nqueued to settle again (`feedback.word.save_taxonomy`).",
+        "description": "Edit class `slug`'s name, description and threshold, its place in the tree kept. A\nfollowed class's topic takes a new description as its subject, a new version of it, 422\nwhen it is no topic's subject (`Taxonomy.editing`); a rename or a new threshold leaves the\ntopic as it was. As a topic's Save: it applies forward, and the papers of the topics at or\nunder the class are queued to settle again (`feedback.word.save_taxonomy`).",
         "operationId": "save_class_api_settings_classes__slug__put",
         "parameters": [
           {

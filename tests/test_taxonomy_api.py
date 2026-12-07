@@ -91,6 +91,10 @@ async def test_a_class_edit_saves_at_once_and_queues_the_papers_it_reaches(clien
     assert (await client.put("/api/settings/classes/other", json=other)).json()["resorting"] == 0
     short = body | {"description": "short"}
     assert (await client.put(url, json=short)).status_code == 422
+    # Long enough for a class, too short for the topic whose subject it is: refused, nothing saved.
+    subject = await client.put(url, json=body | {"description": "A short subject."})
+    assert subject.status_code == 422
+    assert (await client.get("/api/settings/taxonomy")).status_code == 200
     assert (await client.put("/api/settings/classes/nowhere", json=body)).status_code == 404
 
 
@@ -171,3 +175,41 @@ async def test_an_api_import_commits_queues_and_answers_without_settling(client,
     doubled = dump_taxonomy(area) + "classes:\n  - {slug: a, name: Aa, description: A class.}\n"
     dup = await client.post("/api/settings/taxonomy/import", json={"text": doubled})
     assert dup.status_code == 422 and "the key 'classes' is given twice" in dup.json()["detail"]
+
+
+MULTILINE = "Whether a model's reasoning trace\nreflects the computation it performed."
+
+
+async def topic_row(conn: Session, slug: str) -> dict:
+    found = await (
+        await conn.execute("SELECT subject, revision FROM topics WHERE class = %s", (slug,))
+    ).fetchone()
+    assert found is not None
+    return found
+
+
+async def test_a_class_renamed_keeps_its_topic_as_it_was(client, conn: Session):
+    """A followed class's description and its topic's subject are one text: a rename, or a new
+    threshold, leaves the topic's subject, multiline as written, and its version as they were."""
+    topic = FAITH.model_dump(mode="json", exclude={"slug"}) | {"subject": MULTILINE}
+    saved = await client.put(f"/api/settings/topics/{FAITH.slug}", json=topic)
+    assert saved.status_code == 200, saved.text
+    before = await topic_row(conn, FAITH.slug)
+    tree = (await client.get("/api/settings/taxonomy")).json()
+    (cls,) = [c for c in tree["classes"] if c["slug"] == FAITH.slug]
+    edit = {"name": "Trace faithfulness", "description": cls["description"], "threshold": 0.4}
+    renamed = await client.put(f"/api/settings/classes/{FAITH.slug}", json=edit)
+    assert renamed.status_code == 200, renamed.text
+    assert await topic_row(conn, FAITH.slug) == before
+
+
+async def test_a_topic_with_a_multiline_subject_moves_with_it_intact(client, conn: Session):
+    """The destination class takes the subject as its description, whitespace collapsed as a
+    class's is; the topic keeps its subject as written."""
+    body = FAITH.model_dump(mode="json", exclude={"slug"}) | {"subject": MULTILINE}
+    moved = await client.put(f"/api/settings/topics/{FAITH.slug}", json=body | {"class": "other"})
+    assert moved.status_code == 200, moved.text
+    assert (await topic_row(conn, "other"))["subject"] == MULTILINE
+    tree = (await client.get("/api/settings/taxonomy")).json()
+    (other,) = [c for c in tree["classes"] if c["slug"] == "other"]
+    assert other["description"] == " ".join(MULTILINE.split())

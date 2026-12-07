@@ -725,13 +725,17 @@ section 6's leases).
   `ClassSaved`; `POST /settings/taxonomy/import` takes the file as JSON (`{text}`), queues and answers `Imported` (what
   changed, by slug, and whether the classes or the topics are in another order), leaving the settling to the
   `settle` item, where the CLI's import still drains it; a problem with the file is a 422 with it. Both read the
-  file through `seeds.taxonomy_from_text`, which refuses a key given twice in one mapping, naming it (YAML would keep
-  the last: a second `topics` would unfollow the first's). `PUT /settings/topics/{slug}` with a `class` other than the slug moves the topic
+  file through `seeds.taxonomy_from_text`, which refuses a key given twice in one mapping, or in a mapping merged
+  into one, naming it (YAML would keep the last: a second `topics` would unfollow the first's); merge keys
+  (`<<: *defaults`) load as before, the keys beside them overriding the merged ones. `PUT /settings/topics/{slug}` with a `class` other than the slug moves the topic
   (`Taxonomy.moving`): its place in the owner's order kept, the new class described by its subject, the old one
   keeping its description and left unfollowed; 404 for a class not in the tree, 409 unless the topic is followed and
   the new class followed by no other.
-- A followed class's description is its topic's subject, one text: editing it revises the topic too
-  (`Taxonomy.editing`).
+- A followed class's description is its topic's subject, one text: a new description revises the topic too, the
+  class and the topic each validated as they are (a description too short for a subject is a 422); a rename or a
+  new threshold leaves the topic and its version as they were (`Taxonomy.editing`). A move builds the destination
+  class through the class's validation, its description the subject with whitespace collapsed, and the topic keeps
+  its subject as written (`Taxonomy.moving`).
 - The class re-run is a `rerun` job whose scope names a `class` in place of a topic, with the tree's
   `classes_version` it was offered under (`taxonomy`), the active topics' `Taxonomy.grading_version` (`grading`:
   each active topic's slug and version), and the topics at or under the class then (`topics`, which `rerunning`

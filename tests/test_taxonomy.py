@@ -96,6 +96,33 @@ def test_a_broken_taxonomy_is_refused_with_its_problem(raw, problem):
         seeds.taxonomy_from_spec(raw)
 
 
+def test_a_taxonomy_may_merge_defaults_into_a_class_and_override_them():
+    """`<<: *base` merges a mapping in, the keys given beside it overriding its own, as YAML
+    has it (and as the CLI's import read it before the API's)."""
+    text = (
+        "classes:\n"
+        "  - &base {slug: a, name: Aa, description: A class of its own.}\n"
+        "  - {<<: *base, slug: b, name: Bb}\n"
+    )
+    tree = seeds.taxonomy_from_text(text)
+    assert [(c.slug, c.name, c.description) for c in tree.classes] == [
+        ("a", "Aa", "A class of its own."),
+        ("b", "Bb", "A class of its own."),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "classes: []\nclasses:\n  - {slug: a, name: Aa, description: A class of its own.}\n",
+        "classes:\n  - {<<: {slug: a, name: Aa, name: Ab, description: A class.}, slug: b}\n",
+    ],
+)
+def test_a_key_given_twice_is_refused_in_a_mapping_and_in_one_merged_in(text):
+    with pytest.raises(ValueError, match="is given twice"):
+        seeds.taxonomy_from_text(text)
+
+
 def test_a_followed_class_may_not_carry_its_own_description():
     raw = spec(topics=[topic(), topic(cls="b")])
     with pytest.raises(ValueError, match="its description is its topic's subject"):

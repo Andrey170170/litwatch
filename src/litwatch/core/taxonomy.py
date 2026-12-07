@@ -243,7 +243,10 @@ class Taxonomy(BaseModel):
         if topic.slug != slug and self.topic(topic.slug) is not None:
             raise ValueError(f"class {topic.slug!r} is followed already")
         classes = [
-            c.model_copy(update={"description": topic.subject}) if c.slug == topic.slug else c
+            # Validated as a class is: its description the subject, whitespace and all collapsed.
+            TaxonomyClass.model_validate(c.model_dump() | {"description": topic.subject})
+            if c.slug == topic.slug
+            else c
             for c in self.classes
         ]
         topics = [topic if t.slug == slug else t for t in self.topics]
@@ -251,16 +254,21 @@ class Taxonomy(BaseModel):
 
     def editing(self, edited: TaxonomyClass) -> Taxonomy:
         """This taxonomy with class `edited.slug`'s name, description and threshold as
-        `edited` has them, its place and parent kept; a followed class's topic takes the new
-        description as its subject, since the two are one text. Fails as construction does."""
+        `edited` has them, its place and parent kept. A followed class's description and its
+        topic's subject are one text: a new description is the topic's new subject, validated as
+        a topic's is; a rename or a new threshold leaves the topic as it was. Fails as
+        construction does (pydantic's ValidationError)."""
+        before = self.get(edited.slug)
+        changes = edited.model_dump(include={"name", "description", "threshold"})
         classes = [
-            c.model_copy(update=edited.model_dump(include={"name", "description", "threshold"}))
-            if c.slug == edited.slug
-            else c
+            TaxonomyClass.model_validate(c.model_dump() | changes) if c.slug == edited.slug else c
             for c in self.classes
         ]
+        described = edited.description != before.description
         topics = [
-            t.model_copy(update={"subject": edited.description}) if t.slug == edited.slug else t
+            Topic.model_validate(t.model_dump() | {"subject": edited.description})
+            if described and t.slug == edited.slug
+            else t
             for t in self.topics
         ]
         return Taxonomy.model_validate({"classes": classes, "topics": topics})

@@ -496,9 +496,10 @@ export interface paths {
         /**
          * Save Class
          * @description Edit class `slug`'s name, description and threshold, its place in the tree kept. A
-         *     followed class's topic takes the description as its subject, a new version of it. As a
-         *     topic's Save: it applies forward, and the papers of the topics at or under the class are
-         *     queued to settle again (`feedback.word.save_taxonomy`).
+         *     followed class's topic takes a new description as its subject, a new version of it, 422
+         *     when it is no topic's subject (`Taxonomy.editing`); a rename or a new threshold leaves the
+         *     topic as it was. As a topic's Save: it applies forward, and the papers of the topics at or
+         *     under the class are queued to settle again (`feedback.word.save_taxonomy`).
          */
         put: operations["save_class_api_settings_classes__slug__put"];
         post?: never;

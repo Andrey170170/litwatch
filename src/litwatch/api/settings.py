@@ -210,9 +210,10 @@ class ClassSaved(BaseModel):
 @router.put("/classes/{slug}", responses=NO_CLASS)
 async def save_class(slug: str, body: ClassIn, db: Db) -> ClassSaved:
     """Edit class `slug`'s name, description and threshold, its place in the tree kept. A
-    followed class's topic takes the description as its subject, a new version of it. As a
-    topic's Save: it applies forward, and the papers of the topics at or under the class are
-    queued to settle again (`feedback.word.save_taxonomy`)."""
+    followed class's topic takes a new description as its subject, a new version of it, 422
+    when it is no topic's subject (`Taxonomy.editing`); a rename or a new threshold leaves the
+    topic as it was. As a topic's Save: it applies forward, and the papers of the topics at or
+    under the class are queued to settle again (`feedback.word.save_taxonomy`)."""
     async with db.write("save class", taxonomy="exclusive") as unit:
         tree = await taxonomy_store.load(unit)
         if tree is None or slug not in {cls.slug for cls in tree.classes}:
