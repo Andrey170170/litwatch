@@ -471,8 +471,8 @@ export interface paths {
         /**
          * Save Topic
          * @description Follow class `slug`, or edit its topic. The class takes the subject as its description.
-         *     Edits apply forward; a change of depth or content settles the topic's papers again (see
-         *     feedback.word.save_taxonomy).
+         *     Edits apply forward; a change of depth or content queues the topic's papers to settle
+         *     again, which the `settle` item does after Save answers (see feedback.word.save_taxonomy).
          */
         put: operations["save_topic_api_settings_topics__slug__put"];
         post?: never;
@@ -493,7 +493,7 @@ export interface paths {
         /**
          * Order
          * @description The owner's order, which topic lists and cards follow. The list must name every topic
-         *     once.
+         *     once. The papers whose best topic it decides are queued to settle again.
          */
         put: operations["order_api_settings_topics_order_put"];
         post?: never;
@@ -1106,7 +1106,8 @@ export interface paths {
          *     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
          *     found answers only as asked, under its ceiling, queued or running for Run, not run for
          *     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-         *     jobs. Answers with the Jobs page's groups.
+         *     jobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as
+         *     its scopes would read their old standing. Answers with the Jobs page's groups.
          */
         post: operations["rerun_api_jobs_reruns_post"];
         delete?: never;
@@ -3104,7 +3105,9 @@ export interface components {
          *     paper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of
          *     them counted once. `missing` are the roles with no calls to estimate by; `unpriced` the
          *     models (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`
-         *     is the one offered, in USD.
+         *     is the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle
+         *     again after a taxonomy edit, so the counts are not final and the re-run is refused until
+         *     they have.
          */
         RerunOffer: {
             topic: components["schemas"]["JobTopic"];
@@ -3126,6 +3129,11 @@ export interface components {
             unpriced: string[];
             /** Ceiling */
             ceiling: number;
+            /**
+             * Resorting
+             * @default false
+             */
+            resorting: boolean;
         };
         /**
          * RerunScopeRow
@@ -3142,6 +3150,22 @@ export interface components {
             papers: number;
             /** Estimate */
             estimate?: number | null;
+        };
+        /**
+         * Resort
+         * @description The settling of what taxonomy edits queued once a chunk of it has failed
+         *     `feedback.resort.SHOWN` times in a row: it is tried again, its papers still re-sorting.
+         */
+        Resort: {
+            /** Failures */
+            failures: number;
+            /** Error */
+            error: string;
+            /**
+             * Failed At
+             * Format: date-time
+             */
+            failed_at: string;
         };
         /**
          * Row
@@ -3269,6 +3293,16 @@ export interface components {
         SaveIn: {
             /** Saved */
             saved: boolean;
+        };
+        /**
+         * Saved
+         * @description What a topic's Save did: the topic as saved, and how many papers it queued to re-sort
+         *     (DESIGN.md, "The re-run offer": "Saved. Re-sorting N papers").
+         */
+        Saved: {
+            topic: components["schemas"]["Topic"];
+            /** Resorting */
+            resorting: number;
         };
         /**
          * ScheduleOut
@@ -3623,7 +3657,9 @@ export interface components {
          * TaxonomyStats
          * @description What the Taxonomy and Topics pages show beside the tree: papers standing in each class or
          *     under it, the threshold each class is admitted at (its own, or the configured default for
-         *     its depth), and the current revision of each followed topic.
+         *     its depth), and the current revision of each followed topic; `resorting`, each class a
+         *     taxonomy edit reached whose papers are still to settle again, with how many, and
+         *     `resort_failing`, the settling's failures once it keeps failing, else null.
          */
         TaxonomyStats: {
             /** Members */
@@ -3638,6 +3674,11 @@ export interface components {
             topic_revisions: {
                 [key: string]: number;
             };
+            /** Resorting */
+            resorting: {
+                [key: string]: number;
+            };
+            resort_failing: components["schemas"]["Resort"] | null;
         };
         /**
          * TextPass
@@ -5194,7 +5235,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Topic"];
+                    "application/json": components["schemas"]["Saved"];
                 };
             };
             /** @description Missing or wrong token */
@@ -6703,7 +6744,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6764,7 +6805,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;

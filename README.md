@@ -56,6 +56,7 @@ litwatch eval report [7] --out evals/….md   # a replay's four recall numbers p
 litwatch serve                       # the API and web app; needs LITWATCH_API_TOKEN
 litwatch taxonomy check [PATH]       # validate a taxonomy file (default: the seed)
 litwatch taxonomy import | export    # the taxonomy in the database, as YAML in and out
+litwatch taxonomy settle             # settle the papers taxonomy edits queued, as serve does
 litwatch library sync                # settle effective grades, rarity and the library again
 litwatch publications                # look up published versions
 litwatch work follow 12              # follow item 12 again, after Ctrl-C left it running

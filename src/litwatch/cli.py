@@ -811,15 +811,17 @@ def taxonomy_import(
     config: ConfigPath = None,
 ) -> None:
     """Make the file the taxonomy. A changed class or topic gets a new revision and applies
-    forward; a class left out is retired, a topic left out unfollowed."""
+    forward; a class left out is retired, a topic left out unfollowed. The papers it reaches
+    settle again here, once it has committed, so no `serve` is needed."""
     rules = word.rules(configuration.load(config))  # its papers are settled by them
     tree = _taxonomy_file(path)
 
-    async def work(db: DatabaseGate) -> taxonomy_store.Saved:
+    async def work(db: DatabaseGate) -> tuple[taxonomy_store.Saved, int]:
         async with db.write("import taxonomy", taxonomy="exclusive") as unit:
-            return await word.save_taxonomy(unit, tree, rules=rules)
+            saved, _ = await word.save_taxonomy(unit, tree)
+        return saved, await word.drain(db, rules)
 
-    saved = _run(work, name="taxonomy import")
+    saved, settled = _run(work, name="taxonomy import")
     console.print(f"{len(tree.classes)} classes, {len(tree.topics)} topics")
     for what, slugs in (
         ("new revisions of classes", saved.revised_classes),
@@ -829,6 +831,17 @@ def taxonomy_import(
     ):
         if slugs:
             console.print(f"{what}: {', '.join(slugs)}")
+    if settled:
+        console.print(f"re-sorted {settled} papers")
+
+
+@taxonomy_app.command("settle")
+def taxonomy_settle(config: ConfigPath = None) -> None:
+    """Settle every paper taxonomy edits queued, as `serve` does as they are saved: for a
+    database no `serve` works from, or before rolling back to an image without the queue."""
+    rules = word.rules(configuration.load(config))
+    settled = _run(lambda db: word.drain(db, rules), name="taxonomy settle")
+    console.print(f"re-sorted {settled} papers")
 
 
 @taxonomy_app.command("export")

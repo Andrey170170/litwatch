@@ -306,7 +306,7 @@ describe("savedLine", () => {
     expect(savedLine(t, { ...t, keywords: [] }, 3)).toMatch(/version 3/);
   });
   it("says the shape changed on a change of depth, and only Saved for the look", () => {
-    expect(savedLine(t, { ...t, depth: "area" }, 3)).toMatch(/new depth now; the Fits already given stand/);
+    expect(savedLine(t, { ...t, depth: "area" }, 3)).toMatch(/new depth as its papers re-sort; the Fits already given stand/);
     expect(savedLine(t, { ...t, colour: "#fff" }, 3)).toBe("Saved.");
     expect(savedLine(null, t, 1)).toMatch(/Followed/);
   });

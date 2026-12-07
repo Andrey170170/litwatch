@@ -18,10 +18,12 @@ import pytest
 
 from litwatch import fulltext
 from litwatch.api import create_app
+from litwatch.api import jobs as jobs_api
 from litwatch.archive import ArchiveClient
 from litwatch.config import Models, RoleConfig, Schedule
 from litwatch.core import Cause, Depth, Fit, Label, LabelOrigin, LabelValue, Status, Verdict
 from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_REQUEST_PRIORITY
+from litwatch.feedback import word
 from litwatch.gates.database import LeaseLostError
 from litwatch.jobs import reruns, steps, worker
 from litwatch.llm import CallError, ProviderError, Request, Usage, prices
@@ -1352,6 +1354,38 @@ async def test_the_offer_estimates_from_the_roles_calls_and_names_unpriced_model
         offer = (await http.get("/api/jobs/reruns/offer", params=params)).json()
     assert offer["estimate"] == pytest.approx(0.004) and offer["missing"] == []
     assert offer["unpriced"] == ["brief: test-brief"]
+
+
+async def test_neither_the_offer_nor_a_rerun_reads_papers_still_re_sorting(conn: Session, models):
+    """While papers of the topic's subtree wait in the settle queue after an edit, the offer
+    says so, and Run and Not now are refused (409): their scopes would read the papers' old
+    standing. A paper queued under another topic holds nothing back; once settled, both go on."""
+    await conn.execute(
+        "INSERT INTO memberships (paper_id, class, source, probability, class_version, "
+        "paper_revision) VALUES (%s, %s, 'classifier', 0.9, 'v', 1)",
+        (A.id, AGENTS.slug),
+    )
+
+    async def queue(paper_id: str, topic: str) -> None:
+        async with Bridge(conn).write("test: an edit", taxonomy="exclusive") as unit:
+            await word.queue(unit, {paper_id: [topic]})
+
+    params = {"topic": AGENTS.slug, "scopes": ["members"]}
+    body = {"topic": AGENTS.slug, "scopes": ["members"], "ceiling": 2.5, "run": False}
+    async with api(conn) as http:
+
+        async def resorting() -> bool:
+            return (await http.get("/api/jobs/reruns/offer", params=params)).json()["resorting"]
+
+        await queue(C.id, FAITH.slug)
+        assert not await resorting()
+        await queue(A.id, AGENTS.slug)
+        assert await resorting()
+        refused = await http.post("/api/jobs/reruns", json=body)
+        assert refused.status_code == 409 and refused.json()["detail"] == jobs_api.RESORTING
+        await word.drain(Bridge(conn), settling.RULES)
+        assert not await resorting()
+        assert (await http.post("/api/jobs/reruns", json=body)).status_code == 201
 
 
 async def test_a_rerun_whose_papers_were_all_graded_counts_them_graded(conn: Session, db, models):

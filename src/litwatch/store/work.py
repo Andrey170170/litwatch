@@ -1118,6 +1118,17 @@ async def find(unit: ReadUnit, kind: str, key: str) -> WorkItem | None:
     return _item(row) if row else None
 
 
+async def open_item(unit: ReadUnit, kind: str, key: str) -> WorkItem | None:
+    """The open item of `kind` and `key`, if any, found by the key's index (`work_items_key`)."""
+    row = await (
+        await unit.execute(
+            f"SELECT {_COLUMNS} FROM work_items WHERE kind = %s AND key = %s AND state <> 'ended'",
+            (kind, key),
+        )
+    ).fetchone()
+    return _item(row) if row else None
+
+
 async def cancel(unit: WriteUnit, item_id: int) -> WorkItem | None:
     """The owner cancels the CLI command's item `item_id` (at Ctrl-C), or None when it is no
     command's. One pending ends failed at once (`CANCELLED`); one running keeps its lease and

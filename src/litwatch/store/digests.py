@@ -133,6 +133,11 @@ _GRADED = """
                       AND f.paper_revision = p.revision AND f.failed_runs < %(runs)s
                       AND f.topic = ANY(%(active)s))"""
 
+# Paper `p` waits in the settle queue (`store.settle`): a taxonomy edit reached it and its
+# standing is not settled again yet, so it is no candidate for a digest written now. It stays due,
+# and the next digest takes it once settled. Read in the candidates' own statement, one snapshot.
+_RESORTING = "EXISTS (SELECT 1 FROM settle_queue q WHERE q.paper_id = p.id)"
+
 _WRITER_READS = f"""
     {CURRENT_GIST} AS gist,
     (SELECT b.text FROM briefs b WHERE b.paper_id = p.id AND b.paper_revision = p.revision
@@ -286,8 +291,9 @@ async def due(
     Fit central or related; for Area and Field, the subtree's members that grading has finished
     for, and for Area not one graded must read from its abstract while its Weight re-check is
     still to finish (`_RECHECKING`), unless not `ready` (the digests' wait reads the papers
-    whose re-checks it waits for). `runs` is how many failed runs make a step terminal."""
-    which = f"p.announced BETWEEN %(first)s AND %(last)s AND NOT {_COVERED}"
+    whose re-checks it waits for). A paper still to settle again after a taxonomy edit waits
+    (`_RESORTING`). `runs` is how many failed runs make a step terminal."""
+    which = f"p.announced BETWEEN %(first)s AND %(last)s AND NOT {_COVERED} AND NOT {_RESORTING}"
     params = _params(tree, topic, runs) | {
         "period": period.value,
         "first": last - DUE_WINDOW,
@@ -310,10 +316,12 @@ async def of_week(
     announced by the week's Sunday that its published daily digests covered, up to the day it
     is written (`through`; the Monday after when not given, its daily written the same night,
     before the weekly; a later day for a weekly a withheld night left, D8), and no weekly digest
-    of it has, as they stand now and still eligible. A paper that became due late in the week
-    is in it; one whose daily digest failed until after it is in the next."""
+    of it has, as they stand now and still eligible, and none still to settle again after a
+    taxonomy edit (`_RESORTING`), whose standing is not final yet. A paper that became due late
+    in the week is in it; one whose daily digest failed until after it is in the next."""
     sunday = monday + timedelta(days=6)
-    which = f"""p.announced BETWEEN %(first)s AND %(sunday)s AND NOT {_COVERED} AND EXISTS (
+    which = f"""p.announced BETWEEN %(first)s AND %(sunday)s AND NOT {_COVERED}
+      AND NOT {_RESORTING} AND EXISTS (
         SELECT 1 FROM digest_papers dp JOIN digests d ON d.id = dp.digest_id
         WHERE dp.paper_id = p.id AND d.topic = %(topic)s AND d.period = 'day'
           AND d.state = 'written' AND d.day <= %(after)s AND dp.role <> 'updated')"""
@@ -346,19 +354,19 @@ async def due_updated(
     bar than a new paper (for Focus, effective Fit central or related; for Area and Field,
     graded must read, an Area's after its Weight re-check, as a pick, and by the pipeline on its
     current text, so neither an older text's grade nor the owner's word makes it due); never
-    shown as new by a published digest of the topic, nor as updated by one of `period`. A Focus
-    or Area weekly gives its `week`'s Monday: it takes the versions listed that week, and
-    recaps, at the version they listed, the papers its published dailies listed as updated, up
-    to the day it is written (`through`, as `of_week` reads it), still eligible, whatever version
-    has come since. Not `ready`: an Area's papers whose re-check is still to finish too, as
-    `due` gives them."""
+    shown as new by a published digest of the topic, nor as updated by one of `period`, nor still
+    to settle again after a taxonomy edit (`_RESORTING`). A Focus or Area weekly gives its
+    `week`'s Monday: it takes the versions listed that week, and recaps, at the version they
+    listed, the papers its published dailies listed as updated, up to the day it is written
+    (`through`, as `of_week` reads it), still eligible, whatever version has come since. Not
+    `ready`: an Area's papers whose re-check is still to finish too, as `due` gives them."""
     first = last - DUE_WINDOW
     recapped = {} if week is None else await _listed_updated(unit, topic.slug, week, through)
     # A listing day comes one to four days after its submission's US Eastern date
     # (`listing_day`): these bounds hold every submission that can list in the window.
     which = f"""((nv.submitted >= %(since)s AND nv.submitted < %(until)s
                   AND p.announced < %(old)s) OR p.id = ANY(%(recapped)s))
-        AND NOT {_SHOWN_NEW} AND NOT {_SHOWN_UPDATED}"""
+        AND NOT {_SHOWN_NEW} AND NOT {_SHOWN_UPDATED} AND NOT {_RESORTING}"""
     params = _params(tree, topic, runs) | {
         "period": period.value,
         "since": datetime.combine(first - timedelta(days=5), time(), UTC),

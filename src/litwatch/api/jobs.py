@@ -25,6 +25,7 @@ from litwatch.store import failures, quality
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
+from litwatch.store import settle as settle_store
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import word as word_store
 
@@ -195,12 +196,14 @@ JOB_REFUSED = {
 RERUN_REFUSED = {
     404: {"description": "No such topic"},
     409: {
-        "description": "The topic is not active, the scopes name no paper, the same re-run "
-        "stands otherwise than asked, or no worker runs"
+        "description": "The topic is not active, its papers are still re-sorting, the scopes "
+        "name no paper, the same re-run stands otherwise than asked, or no worker runs"
     },
 }
 
 
+# Why a re-run is refused while its topic's papers re-sort: its scopes read their old standing.
+RESORTING = "the topic's papers are still re-sorting after its edit: try again once they are done"
 # Where a re-run found again stands, as a refusal names it.
 WHERE = {"offered": "under Not run", "tonight": "on tonight's run"}
 
@@ -229,6 +232,8 @@ async def _offered(
     }
     per_paper, missing = await reruns.per_paper(c, config, topic)
     chosen = sorted({p for scope in scopes for p in found[scope]})
+    # Read in the scopes' snapshot: a class of the subtree a queued paper names.
+    resorting = not set(tree.subtree(slug)).isdisjoint(await settle_store.resorting(c))
 
     def cost(n: int) -> float | None:
         return None if per_paper is None else n * per_paper
@@ -248,6 +253,7 @@ async def _offered(
         missing=missing,
         unpriced=await reruns.unpriced(c, config, reruns.roles(topic)),
         ceiling=reruns.CEILING,
+        resorting=resorting,
     )
     return topic, offer, chosen
 
@@ -276,7 +282,8 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
     found answers only as asked, under its ceiling, queued or running for Run, not run for
     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-    jobs. Answers with the Jobs page's groups."""
+    jobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as
+    its scopes would read their old standing. Answers with the Jobs page's groups."""
     config = request.app.state.config
     if body.run and not config.schedule.enabled:
         raise HTTPException(status_code=409, detail="the schedule is off: no worker runs jobs")
@@ -284,6 +291,8 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
         topic, offer, chosen = await _offered(
             unit, config, body.topic, body.scopes, body.since, body.until
         )
+    if offer.resorting:
+        raise HTTPException(status_code=409, detail=RESORTING)
     if not chosen:
         raise HTTPException(status_code=409, detail="the scopes name no paper")
     scope = {

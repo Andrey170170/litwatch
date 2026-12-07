@@ -34,8 +34,10 @@ production since 2026-10-17, in place of release 0.14.
   then papers in id order, checks and writes under them, and settles each paper once before commit
   (`settle_many`). What runs inside takes its unit; a change never opens inside another. A request that may only
   answer opens the same unit itself and calls `settle_many` when it wrote. Taxonomy edits keep their own flow: a
-  unit with the taxonomy lock taken exclusively, which settles each paper the edit reaches once. Settling takes
-  its `Rules` from the configuration (`word.rules(config)`), never from module state.
+  unit with the taxonomy lock taken exclusively, which queues the papers the edit reaches (`word.queue`) and
+  commits; the `settle` item then settles them in chunks (`feedback.resort`), each a unit holding the taxonomy lock
+  shared and the chunk's paper locks. Settling takes its `Rules` from the configuration (`word.rules(config)`), never
+  from module state.
 - The Database gate (`gates/database.py`) owns the pool, the units and every advisory lock. A function that takes
   `db` opens its own units; one that takes a unit runs inside it and never commits; units do not nest, and no
   model call runs inside one (tests raise on it, `LITWATCH_STRICT_GATES=1`). No advisory-lock SQL outside the

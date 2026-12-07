@@ -18,10 +18,11 @@ from litwatch.api import summary as summary_api
 from litwatch.api.digests import today_run
 from litwatch.api.schemas import HISTORY_SPAN
 from litwatch.config import Config, Models, Schedule
-from litwatch.core import Label, LabelValue, Status
+from litwatch.core import Depth, Label, LabelValue, Reaction, ReactionReason, ReactionValue, Status
 from litwatch.core.classification import Source
 from litwatch.core.digests import DigestPeriod, listing_day, plain, voice_problems
 from litwatch.digests import writer
+from litwatch.feedback import word
 from litwatch.jobs import digests as digests_job
 from litwatch.jobs import nightly, scheduler, worker
 from litwatch.jobs.context import model_run
@@ -54,10 +55,11 @@ from tests.digesting import (
 )
 from tests.feeds import entry, feed
 from tests.seed import analyse, classify, grade
-from tests.sessions import Session, in_read, in_write
+from tests.sessions import Bridge, Session, in_read, in_write
 from tests.working import QUIET, nightly_run, served, step, until
 
 TOKEN = "t"
+AREA_FAITH = {"depth": Depth.AREA, "rubric": None}
 
 
 @pytest.fixture
@@ -146,6 +148,49 @@ async def test_the_owners_word_never_makes_a_paper_due(db: Session):
     await settling.label(db, label)
     await day(db, Writer(), TUE)
     assert await shown(db, FAITH.slug, "day", TUE) == ("nothing_new", [])
+
+
+async def test_a_paper_still_re_sorting_after_an_edit_is_not_due_until_settled(db: Session):
+    """A *Wrong topic* thumb keeps a Focus paper out; moved to Area and back, the restore
+    queued but not yet settled, the paper's standing is still the Area one: it waits, rather
+    than be listed by it, and once settled the thumb applies again."""
+    await focus(db, P, "related")
+    thumb = Reaction(
+        paper_id=P.id,
+        topic=FAITH.slug,
+        value=ReactionValue.DOWN,
+        reason=ReactionReason.WRONG_TOPIC,
+    )
+    await settling.react(db, thumb)
+    await settling.save_taxonomy(db, TREE.following(FAITH.model_copy(update=AREA_FAITH)))
+    async with Bridge(db).write("test: the restore", taxonomy="exclusive") as unit:
+        await word.save_taxonomy(unit, TREE)  # queued, not yet settled
+    await listed(db, TUE, P)
+    await day(db, Writer(), TUE)
+    assert await shown(db, FAITH.slug, "day", TUE) == ("nothing_new", [])
+
+
+async def test_a_weekly_written_while_its_daily_paper_re_sorts_leaves_it_out(db: Session):
+    """A Focus daily lists the paper; the topic moved to Area, a *Wrong topic* thumb given
+    there (which only a Focus topic heeds), and back to Focus, the restore not yet settled: the
+    weekly written meanwhile reads no stale standing, and leaves the paper out."""
+    w = Writer()
+    await focus(db, P, "related")
+    await listed(db, TUE, P)
+    await day(db, w, TUE)
+    assert (await shown(db, FAITH.slug, "day", TUE))[1] == [(P.id, "listed")]
+    await settling.save_taxonomy(db, TREE.following(FAITH.model_copy(update=AREA_FAITH)))
+    thumb = Reaction(
+        paper_id=P.id,
+        topic=FAITH.slug,
+        value=ReactionValue.DOWN,
+        reason=ReactionReason.WRONG_TOPIC,
+    )
+    await settling.react(db, thumb)
+    async with Bridge(db).write("test: the restore", taxonomy="exclusive") as unit:
+        await word.save_taxonomy(unit, TREE)  # queued, not yet settled
+    await week(db, w, MON)
+    assert P.id not in [p for p, _ in (await shown(db, FAITH.slug, "week", MON))[1]]
 
 
 async def test_a_late_paper_is_in_the_next_daily_with_its_own_listing_day(db: Session):

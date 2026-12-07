@@ -268,7 +268,9 @@ def test_deep_s_automatic_switch_is_true_or_false(tmp_path):
         settling.configured(config.load(path))
 
 
-@pytest.mark.parametrize("command", [["taxonomy", "import"], ["library", "sync"]])
+@pytest.mark.parametrize(
+    "command", [["taxonomy", "import"], ["taxonomy", "settle"], ["library", "sync"]]
+)
 def test_the_cli_commands_that_settle_take_their_rules_from_the_configuration(
     tmp_path, monkeypatch, command
 ):

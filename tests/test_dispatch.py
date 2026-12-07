@@ -14,10 +14,11 @@ from litwatch import events
 from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.config import Models
-from litwatch.core.work import DELIVERY, NIGHTLY, NIGHTLY_COMMAND, STEPS, step
+from litwatch.core.work import DELIVERY, NIGHTLY, NIGHTLY_COMMAND, SETTLE, STEPS, step
 from litwatch.events import dispatch
 from litwatch.events import worker as delivery_worker
 from litwatch.events.worker import DeliveryWorker
+from litwatch.feedback.resort import SettleWorker
 from litwatch.gates.database import outside_unit
 from litwatch.gates.work import WorkGate
 from litwatch.integrations.deep import Deep, DeepClient
@@ -779,6 +780,12 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
 
     monkeypatch.setattr(WorkGate, "run", run)
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    settle_swept = []
+
+    async def settle_sweep(worker):
+        settle_swept.append(worker)  # no database here
+
+    monkeypatch.setattr(SettleWorker, "sweep", settle_sweep)
     monkeypatch.setattr(app_module, "_relevel", sweep)  # no database here either
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.
@@ -787,13 +794,15 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
     app.state.db = contextlib.nullcontext()  # no database: the gate the lifespan opens
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
-    # Deliveries, and what every `serve` runs: the commands, the nightly's parents and steps.
-    nightlies = {NIGHTLY.kind, NIGHTLY_COMMAND.kind, *(step(s).kind for s in STEPS)}
+    # Deliveries, and what every `serve` runs: the commands, the nightly's parents and steps,
+    # and the settling after taxonomy edits.
+    nightlies = {NIGHTLY.kind, NIGHTLY_COMMAND.kind, SETTLE.kind, *(step(s).kind for s in STEPS)}
     assert [k for k in served if not k.startswith("command:") and k not in nightlies] == [
         outbox.DELIVERY
     ]
     assert list(served[outbox.DELIVERY].loaded.values()) == [recorder]
     assert given == {outbox.DELIVERY: [recorder.name]}  # its own integrations' turns alone
+    assert settle_swept == [served[SETTLE.kind]]  # an item for what is queued, before the gate
     assert deep.client.http.is_closed and closed == ["recorder"]
 
 
@@ -820,6 +829,7 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
         pass  # no database here
 
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(SettleWorker, "sweep", relevel)  # no database here
     monkeypatch.setattr(app_module, "_relevel", relevel)
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.

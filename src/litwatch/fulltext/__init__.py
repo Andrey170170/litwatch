@@ -50,6 +50,7 @@ from litwatch.llm.batches import DRAIN
 from litwatch.store import fulltext as store_
 from litwatch.store import outbox
 from litwatch.store import papers as papers_store
+from litwatch.store import settle as settle_store
 from litwatch.store.fulltext import Claimed
 
 log = logging.getLogger(__name__)
@@ -247,8 +248,10 @@ async def judged(done: word.Change, c: Claimed, rules: word.Rules) -> str | None
     if await papers_store.dropped(unit, c.paper.id):  # a settle leaves its pass alone
         await store_.release(unit, c)
         return "fulltext_dismissed"
+    # A paper a taxonomy edit queued settles for the taxonomy (its chunk then finds it settled).
+    cause = Cause.TAXONOMY if await settle_store.queued(unit, c.paper.id) else Cause.VERDICT
     done.settled |= await word.settle_many(
-        unit, [c.paper.id], cause=Cause.VERDICT, rules=rules, claimed=c.id, job=c.job
+        unit, [c.paper.id], cause=cause, rules=rules, claimed=c.id, job=c.job
     )
     label = await store_.label_of(unit, c.id)
     if label is None:

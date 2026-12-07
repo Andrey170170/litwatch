@@ -990,7 +990,9 @@ class RerunOffer(BaseModel):
     paper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of
     them counted once. `missing` are the roles with no calls to estimate by; `unpriced` the
     models (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`
-    is the one offered, in USD."""
+    is the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle
+    again after a taxonomy edit, so the counts are not final and the re-run is refused until
+    they have."""
 
     topic: JobTopic
     rows: list[RerunScopeRow]
@@ -999,6 +1001,7 @@ class RerunOffer(BaseModel):
     missing: list[str] = []
     unpriced: list[str] = []
     ceiling: float
+    resorting: bool = False
 
 
 class RerunIn(BaseModel):

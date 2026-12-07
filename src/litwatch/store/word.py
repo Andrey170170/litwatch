@@ -171,33 +171,37 @@ async def rarities_of(
     }
 
 
-async def topic_papers(unit: ReadUnit, slugs: list[str]) -> list[str]:
+async def papers_of_topics(unit: ReadUnit, slugs: list[str]) -> dict[str, set[str]]:
     """The papers any of the topics has a grade, verdict, label, reaction or grading failure
-    for, each once, in id order."""
+    for, each with those of the topics it has one for."""
     rows = await (
         await unit.execute(
-            "SELECT paper_id FROM effective_grades WHERE topic = ANY(%(t)s) "
-            "UNION SELECT paper_id FROM verdicts WHERE topic = ANY(%(t)s) "
-            "UNION SELECT paper_id FROM labels WHERE topic = ANY(%(t)s) "
-            "UNION SELECT paper_id FROM reactions WHERE topic = ANY(%(t)s) "
-            "UNION SELECT paper_id FROM step_failures "
-            "WHERE step = 'grading' AND topic = ANY(%(t)s) "
-            "ORDER BY 1",
+            "SELECT paper_id, topic FROM effective_grades WHERE topic = ANY(%(t)s) "
+            "UNION SELECT paper_id, topic FROM verdicts WHERE topic = ANY(%(t)s) "
+            "UNION SELECT paper_id, topic FROM labels WHERE topic = ANY(%(t)s) "
+            "UNION SELECT paper_id, topic FROM reactions WHERE topic = ANY(%(t)s) "
+            "UNION SELECT paper_id, topic FROM step_failures "
+            "WHERE step = 'grading' AND topic = ANY(%(t)s)",
             {"t": slugs},
         )
     ).fetchall()
-    return [r["paper_id"] for r in rows]
+    found: dict[str, set[str]] = {}
+    for r in rows:
+        found.setdefault(r["paper_id"], set()).add(r["topic"])
+    return found
 
 
-async def tied(unit: ReadUnit) -> list[str]:
-    """Papers whose highest level in a mixed list comes from two or more followed topics: the
-    owner's order picks their best topic (`core.mixed_rarity`), so a new order can change it."""
+async def tied(unit: ReadUnit) -> dict[str, list[str]]:
+    """Papers whose highest level in a mixed list comes from two or more followed topics, each
+    with those topics: the owner's order picks their best topic (`core.mixed_rarity`), so a new
+    order can change it."""
     rows = await (
         await unit.execute(
             """
-            SELECT paper_id FROM (
-                SELECT paper_id, level, max(level) OVER (PARTITION BY paper_id) AS top FROM (
-                    SELECT g.paper_id,
+            SELECT paper_id, array_agg(topic ORDER BY topic) AS topics FROM (
+                SELECT paper_id, topic, level, max(level) OVER (PARTITION BY paper_id) AS top
+                FROM (
+                    SELECT g.paper_id, g.topic,
                            greatest(array_position(%(levels)s::text[], g.rarity) - 1
                                     - (%(offsets)s::jsonb ->> t.depth)::int, 0) AS level
                     FROM effective_grades g
@@ -212,7 +216,7 @@ async def tied(unit: ReadUnit) -> list[str]:
             },
         )
     ).fetchall()
-    return [r["paper_id"] for r in rows]
+    return {r["paper_id"]: r["topics"] for r in rows}
 
 
 async def in_collection(unit: ReadUnit, paper_id: str) -> bool:
