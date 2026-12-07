@@ -45,6 +45,7 @@ from litwatch.llm.context import spending
 from litwatch.llm.decisions import Decision
 from litwatch.llm.openai import OpenAIProvider
 from litwatch.llm.openrouter import OpenRouterProvider
+from litwatch.store import calls as calls_store
 from litwatch.store import classifications as classifications_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
@@ -933,6 +934,44 @@ async def test_an_openrouter_route_is_bound_by_what_its_calls_were_charged(conn:
     assert (
         await in_read(conn, reruns.bound, RoleConfig(provider="openrouter", model="m/none")) is None
     )
+
+
+async def test_a_routes_bound_leaves_out_evaluation_calls_and_reads_the_runs_once(conn: Session):
+    """An evaluation run's calls say nothing of the price. The statement reads the evaluation
+    runs once (an InitPlan), not once per call: over a model's every call the planner guesses
+    one call and walked `runs` for each (~2 s for `classify`'s 39k calls on production's data,
+    A3 P5's V6)."""
+    await charged(conn, "m/x", cost=0.0004, tokens_in=1000, tokens_out=1000, by="P")
+    found = await conn.execute(
+        "INSERT INTO runs (kind, started_at) VALUES ('eval', now()) RETURNING id"
+    )
+    (row,) = await found.fetchall()
+    usage: dict[str, object] = {"model": "m/x", "via": "openrouter", "prompt_tokens": 1000}
+    usage |= {"completion_tokens": 1000, "cost": 0.009, "provider": "P"}
+    await conn.execute(
+        "INSERT INTO inference_calls (run_id, operation, usage) VALUES (%s, 'check', %s)",
+        (row["id"], json.dumps(usage)),
+    )
+    chat = await in_read(conn, reruns.bound, RoleConfig(provider="openrouter", model="m/x"))
+    assert chat is not None
+    assert chat.max_price == pytest.approx({"prompt": 0.4, "completion": 0.4})  # not 9
+
+    class Recorded:
+        asked: list = []
+
+        async def execute(self, query, params=None):
+            self.asked.append((query, params))
+            return self
+
+        async def fetchone(self):
+            return {"p_in": None, "p_out": None}
+
+    await calls_store.charged_prices(Recorded(), "openrouter", "m/x")  # ty: ignore[invalid-argument-type]
+    ((query, params),) = Recorded.asked
+    plan = "\n".join(
+        r["QUERY PLAN"] for r in await (await conn.execute(f"EXPLAIN {query}", params)).fetchall()
+    )
+    assert "InitPlan" in plan and "Anti Join" not in plan, plan
 
 
 # -- V4b: its passes, in the job, under the ceiling, never while a nightly waits -----------------

@@ -777,6 +777,10 @@ section 6's leases).
   re-run.
 - The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
   `topic` names its class, and the page calls it a Class re-run.
+- A class re-run prices `classify`'s routes too, whose calls are many: the price bound's statement
+  (`store.calls.charged_prices`) reads the evaluation runs once (an InitPlan) rather than once per call, which the
+  planner's guess of one call made a nested loop over `runs` (~2 s on production's data, V6; the class offer 6.5 s
+  to 4.3 s).
 - The web: a Taxonomy row is, beside its caret, one button that opens the class's editor in place under it (Save
   once something changed and the API would take it, then the class's offer in Save's place, `RerunOffer` with
   `of`); Import YAML as a file picked in the head, its result in the
