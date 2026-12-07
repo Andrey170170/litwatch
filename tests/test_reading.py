@@ -590,27 +590,34 @@ async def test_the_status_line_follows_the_latest_nightly_run(client, conn: Sess
     await conn.execute("UPDATE runs SET finished_at = now()")
     done = (await client.get("/api/summary")).json()["status"]
     assert (done["state"], done["papers"], done["waiting"]) == ("quiet", 1, None)
-    # Its judging failed on P under the bar, P not stopped: quiet, the failure named apart
-    # (review round 1 of P3e, item 13).
+    # Its judging failed on P under the bar, its gradings on Faith and Interp to be tried
+    # again: quiet, the failure named apart (review round 1 of P3e, item 13).
     await conn.execute(
         "INSERT INTO judged (run_id, step, paper_id, topic, failed) SELECT id, 'grade', %s, t, "
-        "true FROM runs, unnest(ARRAY['a', 'b']) t",
-        (P.id,),
+        "true FROM runs, unnest(%s::text[]) t",
+        (P.id, [FAITH.slug, INTERP.slug]),
     )
+    failed = (
+        "INSERT INTO step_failures (paper_id, step, paper_revision, topic, failed_runs, "
+        "last_error) VALUES (%s, 'grading', %s, %s, 1, 'boom')"
+    )
+    for topic in (FAITH.slug, INTERP.slug):
+        await conn.execute(failed, (P.id, P.revision, topic))
     done = (await client.get("/api/summary")).json()["status"]
     assert (done["state"], done["judging_failed"], done["ungraded"]) == ("quiet", 1, 0)
-    # Its grading on `a` stopped since: P still counts for `b`, still to be tried again; once
-    # both stopped, and acknowledged too, it is the owner's on Needs you and counts no longer
-    # here (DESIGN.md, run status; PR #210, bot round 1).
-    stop = (
-        "INSERT INTO step_failures (paper_id, step, paper_revision, topic, failed_runs, "
-        "last_error) VALUES (%s, 'grading', %s, %s, %s, 'boom')"
+    # Faith's stopped since: P still counts for Interp, still to be tried again. Interp graded
+    # since (its failure gone), and Faith's acknowledged and then graded with Grade it now, P is
+    # no longer one to try again and counts no longer here (DESIGN.md, run status; PR #210, bot
+    # round 1 and the review after it, item 4).
+    await conn.execute(
+        "UPDATE step_failures SET failed_runs = %s WHERE topic = %s", (FAILED_RUNS, FAITH.slug)
     )
-    await conn.execute(stop, (P.id, P.revision, "a", FAILED_RUNS))
     assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 1
-    await conn.execute(stop, (P.id, P.revision, "b", FAILED_RUNS))
+    await conn.execute("DELETE FROM step_failures WHERE topic = %s", (INTERP.slug,))
     assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
     await conn.execute("UPDATE step_failures SET acknowledged_at = now()")
+    assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
+    await conn.execute("DELETE FROM step_failures")  # Grade it now: graded, its failure gone
     assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
     await conn.execute("DELETE FROM step_failures")
     await conn.execute("UPDATE runs SET error = 'boom'")

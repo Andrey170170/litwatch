@@ -492,7 +492,8 @@ async def claim(
     dismissal says, as following its job spends nothing new and ends its attempt. Text passes
     a re-run works only for that `job`, and none of them without it. With `pass_id`, that pass
     alone, and with `wide`, one running under a claim longer than that too: its item's claim
-    (`decide`)."""
+    (`decide`). A running pass taken over goes on with the same attempt, which keeps when it
+    began (`tried_at`), as the digests' drain reads it (`store.digests.waiting_passes`)."""
     rows = await (
         await unit.execute(
             f"""
@@ -504,7 +505,8 @@ async def claim(
                 ORDER BY f.priority, f.tried_at NULLS FIRST, f.id
                 LIMIT %(limit)s FOR UPDATE OF f SKIP LOCKED
             ), claimed AS (
-                UPDATE fulltext_passes f SET state = 'running', tried_at = now(),
+                UPDATE fulltext_passes f SET state = 'running',
+                    tried_at = CASE WHEN f.state = 'running' THEN f.tried_at ELSE now() END,
                     lease_until = now() + %(lease)s
                 FROM taken WHERE f.id = taken.id
                 RETURNING f.id, f.kind, f.reason, f.paper_revision, f.lease_until, f.paper_id,
@@ -703,18 +705,19 @@ async def label_of(unit: ReadUnit, pass_id: int) -> tuple[PassKind, str] | None:
     return (PassKind(row["kind"]), row["reason"]) if row else None
 
 
-async def release(unit: WriteUnit, c: Claimed) -> datetime | None:
-    """Give a claimed pass back unworked: it awaits its next claim, behind those not tried. Its
+async def release(unit: WriteUnit, c: Claimed, *, ready: bool = False) -> datetime | None:
+    """Give a claimed pass back unworked: it awaits its next claim, behind those not tried, its
+    text (`ready`: the archive gave it, as to a try given back for normal calls). Its
     work item is submitted if the pass is the regular queue's now (here and below, by its job
     as it stands: the owner's Process may have taken it from a re-run since the claim). One
     whose paper is dropped has no work item until the paper comes back (`submit_restored`): no
     claim takes it meanwhile. Returns when the claim was made, None when it was no longer held."""
     row = await (
         await unit.execute(
-            "UPDATE fulltext_passes f SET state = 'awaiting_text', lease_until = NULL "
+            "UPDATE fulltext_passes f SET state = %s, lease_until = NULL "
             "FROM papers p WHERE f.id = %s AND f.state = 'running' AND f.lease_until = %s "
             "AND p.id = f.paper_id RETURNING p.dropped, f.job_id, f.tried_at",
-            (c.id, c.lease_until),
+            ("ready" if ready else "awaiting_text", c.id, c.lease_until),
         )
     ).fetchone()
     if row is not None and not row["dropped"] and row["job_id"] is None:

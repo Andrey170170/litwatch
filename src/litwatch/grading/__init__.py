@@ -299,7 +299,8 @@ async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool
     paper, slug = g.due.paper, g.due.topic.slug
     if not await papers_store.still_current(unit, paper):
         return False
-    if slug not in {t.slug for t in await taxonomy_store.topics(unit, Status.ACTIVE)}:
+    live = await taxonomy_store.topic(unit, slug)
+    if live is None or live.status != Status.ACTIVE:
         return False
     version = g.due.topic.version if versioned else None
     if await store.recorded(unit, paper.id, slug, paper.revision, version):

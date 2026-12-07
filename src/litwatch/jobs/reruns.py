@@ -174,8 +174,8 @@ class Chunk:
 
 def edited_since(job: dict[str, Any], topic: Topic) -> bool:
     """Whether the topic was edited since the re-run was made, its grading not done (papers past
-    its cursor, or left to a night, `deferred`): its verdicts would be under two versions. The
-    editor offers a re-run of the new one."""
+    its cursor, or kept, `deferred`: left to a night, or their grading made stale by the edit):
+    its verdicts would be under two versions. The editor offers a re-run of the new one."""
     made = job["scope"].get("version")
     left = job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
     return left and made is not None and made != topic.version
@@ -231,6 +231,7 @@ async def work(
         # locks: a revision intake commits meanwhile is either seen here (its paper ungraded on
         # its current text) or settles after the cursor moved.
         async with db.write("re-run: graded", taxonomy="shared", papers=ids) as unit:
+            stale_left: list[str] = []
             if not reached:  # a grading the ceiling cut short is done on
                 # What the chunk leaves without a verdict under the version on its current text
                 # (a grading that failed, or one whose text changed meanwhile) fails, for Try
@@ -238,11 +239,14 @@ async def work(
                 # whose grading the topic's edit made stale.
                 ungraded = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
                 stale = set(graded_now["stale"])
+                # A stale one stays outstanding (`deferred`): the edit fails the job before its
+                # next chunk (`edited_since`), and the topic edited back, that chunk grades it.
+                stale_left = [p for p in ungraded if p in stale]
                 left = {
                     "grading_failed": len(
                         [p for p in ungraded if p not in stale and p not in held]
                     ),
-                    "stale": len([p for p in ungraded if p in stale]),
+                    "stale": len(stale_left),
                 }
                 for name, n in left.items():
                     if n or name == "grading_failed":  # the others named once they occur
@@ -254,9 +258,8 @@ async def work(
             moved = not (resuming or reached)
             done_n = job["done"] + (len(ids) if moved else 0)
             merged = _merged(job, counts, graded)
-            after = await jobs_store.progress(
-                unit, job["id"], done_n, merged, ladder, deferred_after
-            )
+            outstanding = list(dict.fromkeys([*deferred_after, *stale_left]))
+            after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder, outstanding)
         if after is None:
             return Chunk("gone")
         if reached:

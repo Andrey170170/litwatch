@@ -276,8 +276,8 @@ async def _held_back(
     under the papers' as a grading is recorded."""
     if not paper_ids:
         return {}
-    live = {t.slug: t.version for t in await taxonomy_store.topics(unit)}
-    if live.get(topic.slug, topic.version) != topic.version:
+    live = await taxonomy_store.topic(unit, topic.slug)
+    if live is not None and live.version != topic.version:
         return {"stale": list(paper_ids)}
     if not await queue.night_grading(unit):
         return {}

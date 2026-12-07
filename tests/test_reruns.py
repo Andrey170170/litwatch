@@ -9,6 +9,7 @@ Models are scripted, with known costs."""
 import asyncio
 import json
 import re
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -74,9 +75,16 @@ async def models(conn: Session, monkeypatch):
 
 
 async def rerun(
-    conn: Session, topic: str, ids: list[str], ceiling: float, state: str = "queued"
+    conn: Session,
+    topic: str,
+    ids: list[str],
+    ceiling: float,
+    state: str = "queued",
+    version: str | None = None,
 ) -> int:
     scope = {"topic": topic, "revision": 1, "scopes": ["members"], "papers": ids}
+    if version is not None:  # the version it was made under, as the editor's offer records
+        scope["version"] = version
     return await in_write(conn, jobs_store.create, "rerun", scope, len(ids), state, ceiling=ceiling)
 
 
@@ -425,24 +433,67 @@ async def test_a_paper_the_night_takes_on_as_the_rerun_grades_it_is_left_to_the_
     assert kept["counts"].get("grading_failed", 0) == 0
 
 
+@pytest.mark.parametrize("then", ["left edited", "edited back"])
 async def test_a_reruns_grading_back_after_its_topic_was_edited_is_dropped_as_stale(
-    conn: Session, db, models, monkeypatch
+    conn: Session, db, models, monkeypatch, then
 ):
     """The owner edits Agents while the re-run's grading of A is out: under the taxonomy's lock
     the re-run finds the topic's live version moved on and records nothing, A counted stale,
     not failed, so a Process grading under the new version is never replaced by this one
-    (review round 1, item 9)."""
+    (review round 1, item 9). A stays outstanding: the job, made under the version before,
+    fails as edited since; with the topic edited back to that version, its next chunk grades A
+    again (PR #210, the review after bot round 1, item 3)."""
+    edits: list[str] = []
 
     async def edit() -> None:
-        await edited(conn, AGENTS, depth=Depth.AREA)
+        if not edits:  # the first grading back only
+            edits.append(await edited(conn, AGENTS, depth=Depth.AREA))
 
     meanwhile(monkeypatch, edit)
-    job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
-    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
-    assert models.sent("field_grade") == [A.title]
-    assert await rows(conn, "SELECT 1 FROM verdicts") == []
+    job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0, version=AGENTS.version)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await step(w)
+    if then == "edited back":
+        assert await edited(conn, AGENTS, depth=AGENTS.depth) == AGENTS.version
+    await work_out(w)
     done = await job_of(conn, job)
     assert (done["counts"]["stale"], done["counts"].get("grading_failed", 0)) == (1, 0)
+    if then == "left edited":
+        assert (done["state"], done["error"]) == (
+            "failed",
+            "the topic was edited since; re-run it from there",
+        )
+        assert models.sent("field_grade") == [A.title]
+        assert await rows(conn, "SELECT 1 FROM verdicts") == []
+        return
+    assert (done["state"], done["counts"]["graded"], done["deferred"]) == ("done", 1, [])
+    (verdict,) = await rows(conn, "SELECT topic_version FROM verdicts")
+    assert verdict["topic_version"] == AGENTS.version
+
+
+async def test_a_reruns_gradings_read_their_topic_by_its_key(
+    conn: Session, db, models, monkeypatch
+):
+    """Each grading a re-run records reads its topic's row by its key, as it checks the topic's
+    version and that it is active, not every topic: the list is read only as the taxonomy
+    loads (PR #210, the review after bot round 1, item 5)."""
+    calls: Counter[str] = Counter()
+    real_topics, real_load = taxonomy_store.topics, taxonomy_store.load
+
+    async def topics(unit, status=None):
+        calls["topics"] += 1
+        return await real_topics(unit, status)
+
+    async def load(unit):
+        calls["load"] += 1
+        return await real_load(unit)
+
+    monkeypatch.setattr(taxonomy_store, "topics", topics)
+    monkeypatch.setattr(taxonomy_store, "load", load)
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert (await job_of(conn, job))["counts"]["graded"] == 2
+    assert calls["topics"] == calls["load"] > 0
 
 
 async def test_a_paper_dismissed_before_its_rerun_is_not_counted_as_graded(

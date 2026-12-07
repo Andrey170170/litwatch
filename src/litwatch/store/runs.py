@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
+from litwatch.store.failures import ACTIONABLE
 from litwatch.store.text import stored, stored_json
 
 _JSON = {"counts", "intake"}
@@ -217,18 +218,18 @@ async def judged_shares(unit: ReadUnit, run_id: int) -> dict[str, tuple[int, int
 
 
 async def judging_failed(unit: ReadUnit, run_id: int, stopped_after: int) -> int:
-    """The papers the run's judging failed on, in any step, each once (`judged`), but for a
-    failure stopped since (failed `stopped_after` runs on the paper's current revision), which
-    is the owner's on Needs you, acknowledged or not: a paper counts while one of its failures
-    is still to be tried again."""
+    """The papers the run's judging failed on (`judged`), each once, while one of those
+    failures still stands to be tried again: on the paper's current text, short of
+    `stopped_after` runs, and actionable (`store.failures.ACTIONABLE`). One stopped since is the
+    owner's on Needs you, acknowledged or not, and one graded since (Grade it now) is gone."""
     row = await (
         await unit.execute(
             "SELECT count(DISTINCT j.paper_id) AS n FROM judged j WHERE j.run_id = %s "
-            "AND j.failed AND NOT EXISTS (SELECT 1 FROM step_failures f "
+            "AND j.failed AND EXISTS (SELECT 1 FROM step_failures f "
             "JOIN papers p ON p.id = f.paper_id WHERE f.paper_id = j.paper_id "
             "AND f.step = CASE j.step WHEN 'classify' THEN 'classification' "
             "WHEN 'analyse' THEN 'analysis' ELSE 'grading' END AND f.topic = j.topic "
-            "AND f.paper_revision = p.revision AND f.failed_runs >= %s)",
+            f"AND f.failed_runs < %s AND {ACTIONABLE})",
             (run_id, stopped_after),
         )
     ).fetchone()

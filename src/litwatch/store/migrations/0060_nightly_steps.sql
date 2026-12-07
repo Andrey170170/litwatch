@@ -95,5 +95,6 @@ CREATE TABLE IF NOT EXISTS judged (
 );
 
 -- A re-run's papers it left to a started night, still to grade or classify there, which it looks
--- at again once the night's grade step has ended (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
+-- at again once the night's grade step has ended, and those whose grading a topic edit made stale
+-- (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deferred jsonb NOT NULL DEFAULT '[]';

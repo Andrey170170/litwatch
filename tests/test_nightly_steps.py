@@ -883,17 +883,24 @@ async def test_past_the_cutoff_the_digests_wait_only_for_passes_already_running(
     assert run["counts"]["digest_wait_ended"] == 1
 
 
-@pytest.mark.parametrize("claimed", ["before the cutoff", "after it"])
+@pytest.mark.parametrize(
+    "claimed", ["before the cutoff", "before it, queued 8 days ago", "after it"]
+)
 async def test_past_the_cutoff_the_wait_keeps_a_batched_pass_given_back_for_normal_calls(
     conn: Session, db, claimed
 ):
     """P's automatic Brief, tried in the night's batches, would make a normal call, so its try
-    gives the pass back to take the lane's admission. Claimed before the cutoff, the parent
-    still waits for it past the cutoff, given back and claimed again alike, until it ends; one
-    first claimed after the cutoff it does not wait for (PR #210, bot round 1)."""
+    gives the pass back, ready, its text read, to take the lane's admission. Claimed before the
+    cutoff, the parent still waits for it past the cutoff, given back and claimed again alike,
+    until it ends, however long ago it was queued; one first claimed after the cutoff it does
+    not wait for (PR #210, bot round 1, and the review after it, item 2)."""
     parent, run_id = await open_night(conn, db, batch_until=datetime.now(UTC) + timedelta(hours=2))
     pid = await queued_brief(conn)
     await due_tonight(conn)
+    if claimed == "before it, queued 8 days ago":
+        await conn.execute(
+            "UPDATE fulltext_passes SET queued_at = now() - interval '8 days' WHERE id = %s", (pid,)
+        )
     early = datetime.now(UTC) - timedelta(seconds=1)
     await lane_full(conn)
     gate = WorkGate(db)
@@ -908,7 +915,9 @@ async def test_past_the_cutoff_the_wait_keeps_a_batched_pass_given_back_for_norm
     assert later is not None and writer.asked == []
     async with db.write("test: the gate puts it back") as unit:
         assert await queue.again(unit, taken, later.at)
-    cutoff = datetime.now(UTC) if claimed == "before the cutoff" else early
+    (given,) = await rows(conn, "SELECT state FROM fulltext_passes WHERE id = %s", pid)
+    assert given["state"] == "ready"
+    cutoff = early if claimed == "after it" else datetime.now(UTC)
     found = await looked(db, parent, run_id, cutoff)
     if claimed == "after it":
         assert isinstance(found, dict) and found["left"] == 1
@@ -923,6 +932,24 @@ async def test_past_the_cutoff_the_wait_keeps_a_batched_pass_given_back_for_norm
     await conn.execute("UPDATE fulltext_passes SET state = 'done' WHERE id = %s", (pid,))
     over = await looked(db, parent, run_id, cutoff)
     assert isinstance(over, dict) and over["left"] == 0
+
+
+async def test_past_the_cutoff_the_wait_keeps_a_pass_taken_over_from_a_try_begun_before_it(
+    conn: Session, db
+):
+    """P's Brief claimed before the cutoff by a try whose `serve` then died: taken over after
+    the cutoff once its claim lapsed, the try goes on as the same attempt, begun before the
+    cutoff, so the parent still waits for it (PR #210, the review after bot round 1, item 1)."""
+    parent, run_id = await open_night(conn, db)
+    pid = await queued_brief(conn)
+    await due_tonight(conn)
+    assert (await decided(db, pid)).claimed is not None
+    cutoff = datetime.now(UTC)
+    await conn.execute(
+        "UPDATE fulltext_passes SET lease_until = now() - interval '1 second' WHERE id = %s", (pid,)
+    )
+    assert (await decided(db, pid)).claimed is not None  # taken over after the cutoff
+    assert isinstance(await looked(db, parent, run_id, cutoff), Wait)
 
 
 # -- V3: a mixed night, against the base's rules ---------------------------------------------------

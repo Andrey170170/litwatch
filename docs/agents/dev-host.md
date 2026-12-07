@@ -68,7 +68,8 @@ env -u ANTHROPIC_BASE_URL uv run litwatch …
   waits for the first to end, as do `digests write` and the intake commands. `--limit` caps each of its judging
   steps, not the text passes, which are queue work; a step tried again (its try failed, or `serve` stopped
   during it) counts afresh. A `serve` killed outright leaves its `workers` row until the next `serve` replaces
-  every earlier row (D4: one `serve`), or for up to a lease (3 minutes); its item ends the same way once its lease runs out. Ctrl-C
+  every earlier row (D4: one `serve`), or for up to a lease (3 minutes); a one-attempt command's item ends the same way
+  once its lease runs out, while a nightly's expired lease lets the next `serve` take it back, and it goes on. Ctrl-C
   asks whether to cancel the item or leave it running: cancelled, `serve` stops it, lets it close its run, and the
   command says how it ended; `litwatch work follow ID` picks one left running back up, its output shown from the
   start and an evaluation's lines written once each. Run again, an evaluation first writes in what

@@ -634,7 +634,8 @@ section 6's leases).
   takes them again: one the night gave a verdict under the topic's version is done, the others graded, a failure
   failing the job for Try again. A scope otherwise graded waits for them; a topic edited meanwhile fails the job,
   as one edited before its cursor reached the end (`jobs.reruns.edited_since`); the stale ones count `stale`
-  (`jobs.reruns`). A re-run may grade a paper the night's digests take; a topic's weekly waits while a re-run of
+  and stay on the job (`jobs.deferred`), so the edit fails it, or, the topic edited back, its next chunk grades
+  them (`jobs.reruns`). A re-run may grade a paper the night's digests take; a topic's weekly waits while a re-run of
   it runs (D8).
 - A text pass's try sent in a night's batches makes no normal call outside the lane's capacity: one that would (a
   fallback rung whose provider does not batch, a batch that would not take its request, the deadline past) raises
@@ -757,7 +758,7 @@ UPDATE work_items SET lane = 'owner' WHERE kind = 'deep' AND state <> 'ended';
 DELETE FROM work_holds h USING work_items w WHERE h.item_id = w.id AND w.kind = 'job' AND w.state <> 'ended';
 INSERT INTO work_holds (item_id, resource, exclusive)
 SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
--- A re-run with papers P3 left to a night (`jobs.deferred`), which the image before does not read: its cursor goes
+-- A re-run with papers P3 left to a night or found stale (`jobs.deferred`), which the image before does not read: its cursor goes
 -- back to the start of its scope and the list and its failure total are cleared, so its re-run grades again what has
 -- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh.
 UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed' WHERE deferred <> '[]';
