@@ -866,7 +866,11 @@ async def add(
     model: str,
 ) -> Written:
     """Store what the pass wrote, labelled with the revision it was queued for and the version
-    it read, and mark it done. Call it in a transaction that `held` the pass."""
+    it read, and mark it done. Call it in a transaction that `held` the pass. Its Weight was
+    judged against the area of the classification its claim read (`Claimed.area`): it is
+    stored only while that is still the primary class of the newest classification of the
+    pass's revision (none, for a paper never classified), so a revision classified after the
+    claim under another class, or not yet, keeps the Weight its abstract gave."""
     pass_row = (c.paper.id, c.revision, text.version)
     brief_row = await (
         await unit.execute(
@@ -878,8 +882,19 @@ async def add(
     ).fetchone()
     await unit.execute(
         "INSERT INTO weights (paper_id, paper_revision, weight, source, reason, model, pass_id) "
-        "VALUES (%s, %s, %s, 'full_text', %s, %s, %s)",
-        (c.paper.id, c.revision, weight.value, weight_reason, model, c.id),
+        "SELECT %(paper)s, %(revision)s, %(weight)s, 'full_text', %(reason)s, %(model)s, %(id)s "
+        "WHERE (SELECT primary_class FROM classifications WHERE paper_id = %(paper)s "
+        "AND paper_revision = %(revision)s ORDER BY id DESC LIMIT 1) "
+        "IS NOT DISTINCT FROM %(area)s::text",
+        {
+            "paper": c.paper.id,
+            "revision": c.revision,
+            "weight": weight.value,
+            "reason": weight_reason,
+            "model": model,
+            "id": c.id,
+            "area": c.area.slug if c.area else None,
+        },
     )
     gist_row = await (
         await unit.execute(

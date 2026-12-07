@@ -15,7 +15,7 @@ import pytest
 
 from litwatch import fulltext
 from litwatch.api import create_app
-from litwatch.archive import URGENT, PaperText, PdfText
+from litwatch.archive import URGENT, ArchiveClient, PaperText, PdfText
 from litwatch.config import Config, Models, RoleConfig
 from litwatch.core import (
     FAILED_RUNS,
@@ -81,7 +81,7 @@ from tests.briefs import (
 from tests.conftest import FAITH, INTERP, TREE, gate_on, paper
 from tests.deep_service import DONE, make
 from tests.fakes import scripted_gate
-from tests.fakes_http import FakeArchive, FakeDeep
+from tests.fakes_http import FakeArchive, FakeDeep, mock
 from tests.scripted import refusal
 from tests.sessions import Bridge, Session, in_read, in_write
 from tests.working import QUIET, WAIT, items_of, nightly_run, serving, until
@@ -284,6 +284,41 @@ async def test_a_pass_awaits_its_text_then_writes_brief_gist_and_weight(db: Sess
     assert written[1]["source"] == "full_text"
     run = await (await db.execute("SELECT * FROM runs WHERE kind = 'fulltext'")).fetchone()
     assert run["counts"]["briefs_written"] == 1 and run["finished_at"] is not None
+
+
+@pytest.mark.parametrize("meanwhile", ["classified again", "no longer classified"])
+async def test_a_weight_judged_against_an_area_the_revision_no_longer_has_is_not_stored(
+    db: Session, meanwhile
+):
+    """P's pass claimed with Interpretability its area; while it reads the text, its revision
+    is classified again under Agents, or its classification is gone (a revision not
+    classified yet). The Brief and the Gist are stored, but not the Weight, judged against an
+    area that is not the revision's (PR #210, round 2 after bot round 1, item 1)."""
+    await graded(db, "related")  # no Weight yet
+    fake, writer, changed = ready(FakeArchive()), Writer(), []
+
+    async def reading(request: httpx.Request) -> httpx.Response:
+        if not changed:  # claimed, not recorded yet
+            if meanwhile == "classified again":
+                await db.execute(
+                    "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+                    "primary_class, model) VALUES (%s, 1, 'y', 'agents', 'm')",
+                    (P.id,),
+                )
+            else:
+                await db.execute("DELETE FROM classifications")
+            changed.append(True)
+        return fake.handle(request)
+
+    texts = ArchiveClient("http://archive.test", "archive-token", http=mock(reading))
+    async with gate_on(db) as gate:
+        done = await fulltext.work(gate, CONFIG, texts, models=writer.gate(CONFIG))
+    assert done == {"briefs_written": 1} and changed == [True]
+    (asked,) = writer.asked
+    assert "Area: Interpretability" in asked
+    (b,) = await (await db.execute("SELECT text FROM briefs")).fetchall()
+    assert b["text"] == BRIEF and await current_gist(db) == GIST
+    assert await (await db.execute("SELECT * FROM weights")).fetchall() == []
 
 
 async def test_an_abstract_gist_written_later_does_not_replace_the_full_texts(db: Session):

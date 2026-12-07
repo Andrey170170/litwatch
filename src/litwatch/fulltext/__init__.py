@@ -186,7 +186,8 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
 
 
 async def _add(unit: WriteUnit, c: Claimed, a: Attempt, read: TextRead) -> None:
-    """The Brief, the Weight and the Gist from the full text, with their events."""
+    """The Brief, the Weight and the Gist from the full text, with their events: the Weight
+    only while the area it was judged against is the pass's revision's (`store.fulltext.add`)."""
     assert a.output is not None and a.model is not None
     queued_for = c.paper.model_copy(update={"revision": c.revision})
     current = await papers_store.still_current(unit, queued_for)

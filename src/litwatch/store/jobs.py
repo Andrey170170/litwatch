@@ -282,9 +282,10 @@ async def move(
 ) -> dict[str, Any] | None:
     """Move the job from one of `sources` to `to`; None when it is in none of them. Put in the
     queue or on tonight's run, it waits from now, under `ceiling` when given; a failed job put
-    back starts over, its steps taking only what is still due; a stopped one goes on from
-    where it stopped. Put in the queue, its chunk is submitted (`submit`). Put on tonight's
-    run, under the `tonight` lock, stamped by the clock after it (`release`)."""
+    back starts over, its steps taking only what is still due (a re-run's papers left to a
+    night, `deferred`, cleared with its cursor); a stopped one goes on from where it stopped.
+    Put in the queue, its chunk is submitted (`submit`). Put on tonight's run, under the
+    `tonight` lock, stamped by the clock after it (`release`)."""
     if to == "tonight":
         _holds(unit, "tonight")
     moved = await (
@@ -296,6 +297,7 @@ async def move(
                    ceiling = coalesce(%(ceiling)s, ceiling),
                    done = CASE WHEN state = 'failed' THEN 0 ELSE done END,
                    counts = CASE WHEN state = 'failed' THEN '{}' ELSE counts END,
+                   deferred = CASE WHEN state = 'failed' THEN '[]' ELSE deferred END,
                    error = CASE WHEN state IN ('failed', 'stopped') AND %(to)s <> 'discarded'
                                 THEN NULL ELSE error END
             WHERE id = %(id)s AND state = ANY(%(sources)s) RETURNING *

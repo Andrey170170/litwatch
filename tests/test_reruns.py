@@ -352,6 +352,56 @@ async def test_a_topic_edited_while_a_paper_waits_for_the_night_fails_the_rerun(
     assert models.sent("field_grade") == [B.title]
 
 
+async def test_try_again_after_an_edit_undone_grades_the_scope_from_its_start_once(
+    conn: Session, db, models
+):
+    """The re-run above failed as its topic was edited while C waited for the night; the edit
+    is undone and the owner tries it again. The job starts over from the start of its scope,
+    its list of papers left to the night cleared with its cursor, so each paper is asked once
+    a try: C's grading failing once fails that try on C alone, and the next Try again grades it
+    and ends done, every paper with its verdict (PR #210, round 2 after bot round 1, item 5)."""
+    await classified(conn, B, "interpretability")
+    await night_started(conn)
+    scope = {
+        "topic": AGENTS.slug, "revision": 1, "scopes": ["members"], "papers": [B.id, C.id],
+        "version": AGENTS.version,
+    }  # fmt: skip
+    job = await in_write(conn, jobs_store.create, "rerun", scope, 2, "queued", ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    await edited(conn, AGENTS, keywords=["tool use"])
+    await classified(conn, C, "interpretability")
+    await night_ended(conn)
+    await work_out(w)
+    assert (await job_of(conn, job))["state"] == "failed"
+    assert await edited(conn, AGENTS, keywords=AGENTS.keywords) == AGENTS.version
+
+    async def graded() -> list[str]:
+        found = await rows(
+            conn,
+            "SELECT paper_id FROM verdicts WHERE topic = %s AND topic_version = %s "
+            "ORDER BY paper_id",
+            AGENTS.slug,
+            AGENTS.version,
+        )
+        return [r["paper_id"] for r in found]
+
+    tried = await in_write(conn, jobs_store.move, job, ("failed",), "queued")
+    assert tried is not None and (tried["done"], tried["deferred"]) == (0, [])
+    models.scripted.fits[("field_grade", C.title)] = {"fit": "nowhere"}
+    await step(w)  # its first chunk, C's grading failing
+    del models.scripted.fits[("field_grade", C.title)]
+    await work_out(w)
+    failed = await job_of(conn, job)
+    assert (failed["state"], failed["error"]) == ("failed", "grading failed on 1")
+    assert failed["counts"]["graded"] == 1 and await graded() == [B.id]
+    await in_write(conn, jobs_store.move, job, ("failed",), "queued")
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["graded"]) == ("done", None, 2)
+    assert done["counts"].get("grading_failed", 0) == 0 and await graded() == [B.id, C.id]
+
+
 def rollback_of_deferred() -> str:
     """The plan's rollback statement for the papers a re-run left to a night (`Rolling back
     from P3`), as written there."""
