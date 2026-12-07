@@ -22,7 +22,8 @@ from litwatch.core import FAILED_RUNS, Cause, Fit, Paper, Status, Taxonomy, Topi
 from litwatch.core.budget import month_start
 from litwatch.core.classification import thresholds
 from litwatch.core.grading import GRADERS
-from litwatch.feedback import calibrate, word
+from litwatch.core.work import SETTLE, SETTLE_KEY
+from litwatch.feedback import calibrate, resort, word
 from litwatch.gates.database import DatabaseGate, ReadUnit, WriteUnit
 from litwatch.jobs import scheduler
 from litwatch.jobs.context import model_run
@@ -31,8 +32,10 @@ from litwatch.store import failures, quality
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import integrations as integrations_store
 from litwatch.store import papers as papers_store
+from litwatch.store import settle as settle_store
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
+from litwatch.store import work as work_store
 
 router = protected("/api/settings")
 
@@ -63,14 +66,27 @@ async def taxonomy_yaml(db: Db) -> str:
     return seeds.dump_taxonomy(tree)
 
 
+class Resort(BaseModel):
+    """The settling of what taxonomy edits queued once a chunk of it has failed
+    `feedback.resort.SHOWN` times in a row: it is tried again, its papers still re-sorting."""
+
+    failures: int
+    error: str
+    failed_at: datetime
+
+
 class TaxonomyStats(BaseModel):
     """What the Taxonomy and Topics pages show beside the tree: papers standing in each class or
     under it, the threshold each class is admitted at (its own, or the configured default for
-    its depth), and the current revision of each followed topic."""
+    its depth), and the current revision of each followed topic; `resorting`, each class a
+    taxonomy edit reached whose papers are still to settle again, with how many, and
+    `resort_failing`, the settling's failures once it keeps failing, else null."""
 
     members: dict[str, int]
     thresholds: dict[str, float]
     topic_revisions: dict[str, int]
+    resorting: dict[str, int]
+    resort_failing: Resort | None
 
 
 def _thresholds(request: Request, tree: Taxonomy | None) -> dict[str, float]:
@@ -84,8 +100,15 @@ async def taxonomy_stats(request: Request, db: Db) -> TaxonomyStats:
         tree = await taxonomy_store.load(unit)
         members = await quality.class_members(unit, tree) if tree else {}
         revisions = await quality.topic_revisions(unit)
+        resorting = await settle_store.resorting(unit)
+        settling = await work_store.open_item(unit, SETTLE.kind, SETTLE_KEY)
+    failing = resort.failing(settling)
     return TaxonomyStats(
-        members=members, thresholds=_thresholds(request, tree), topic_revisions=revisions
+        members=members,
+        thresholds=_thresholds(request, tree),
+        topic_revisions=revisions,
+        resorting=resorting,
+        resort_failing=None if failing is None else Resort.model_validate(failing),
     )
 
 
@@ -100,11 +123,19 @@ async def keyword_matches(slug: str, db: Db) -> dict[str, int]:
         return await quality.keyword_matches(unit, topic.keywords)
 
 
+class Saved(BaseModel):
+    """What a topic's Save did: the topic as saved, and how many papers it queued to re-sort
+    (DESIGN.md, "The re-run offer": "Saved. Re-sorting N papers")."""
+
+    topic: Topic
+    resorting: int
+
+
 @router.put("/topics/{slug}", responses={404: {"description": "No such class"}})
-async def save_topic(slug: str, body: dict[str, Any], db: Db, rules: Rules) -> Topic:
+async def save_topic(slug: str, body: dict[str, Any], db: Db) -> Saved:
     """Follow class `slug`, or edit its topic. The class takes the subject as its description.
-    Edits apply forward; a change of depth or content settles the topic's papers again (see
-    feedback.word.save_taxonomy)."""
+    Edits apply forward; a change of depth or content queues the topic's papers to settle
+    again, which the `settle` item does after Save answers (see feedback.word.save_taxonomy)."""
     # The tree is read and saved under the taxonomy lock, held exclusively.
     async with db.write("save topic", taxonomy="exclusive") as unit:
         tree = await taxonomy_store.load(unit)
@@ -117,8 +148,8 @@ async def save_topic(slug: str, body: dict[str, Any], db: Db, rules: Rules) -> T
             raise HTTPException(
                 status_code=422, detail=exc.errors(include_url=False, include_context=False)
             ) from exc
-        await word.save_taxonomy(unit, changed, rules=rules)
-    return topic
+        _, queued = await word.save_taxonomy(unit, changed)
+    return Saved(topic=topic, resorting=queued)
 
 
 class Order(BaseModel):
@@ -126,12 +157,12 @@ class Order(BaseModel):
 
 
 @router.put("/topics-order", status_code=204)
-async def order(body: Order, db: Db, rules: Rules) -> None:
+async def order(body: Order, db: Db) -> None:
     """The owner's order, which topic lists and cards follow. The list must name every topic
-    once."""
+    once. The papers whose best topic it decides are queued to settle again."""
     try:
         async with db.write("reorder topics", taxonomy="exclusive") as unit:
-            await word.reorder(unit, body.slugs, rules=rules)
+            await word.reorder(unit, body.slugs)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

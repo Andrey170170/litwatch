@@ -24,9 +24,11 @@ from litwatch.config import Config
 from litwatch.core import (
     SEARCH_TIMEOUT_SECONDS,
 )
-from litwatch.core.work import NIGHTLY, NIGHTLY_COMMAND
+from litwatch.core.work import NIGHTLY, NIGHTLY_COMMAND, SETTLE
 from litwatch.events import Integration
 from litwatch.events.worker import DeliveryWorker
+from litwatch.feedback import word
+from litwatch.feedback.resort import SettleWorker
 from litwatch.fulltext.worker import DeepPassWorker, TextPassWorker
 from litwatch.gates.context import Attribution, attributed, bookkeeping
 from litwatch.gates.database import DatabaseGate
@@ -91,9 +93,10 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     of release links when a card provider is loaded as well; whatever the schedule, the
     nightly's parents and steps (a fire the schedule off does not run, but one started goes
     on), and with an archive the text passes, an automatic one started with the schedule off
-    only while a nightly runs, one started going on (`store.fulltext.decide`);
-    and deliveries when any integration that reacts to events is loaded. Each kind is swept for
-    what waits before the gate starts; the gate serves no other integration's deliveries, and
+    only while a nightly runs, one started going on (`store.fulltext.decide`), and the settling
+    of what taxonomy edits queued (`feedback.resort`); and deliveries when any integration that
+    reacts to events is loaded. Each kind is swept for what waits before the gate starts; the
+    gate serves no other integration's deliveries, and
     ends their turns as it takes back (`store.work.UNSERVED`). And the MCP server (its session
     manager and PDF executor) while `/mcp` is served. Once the gate has stopped, the jobs' open
     runs are closed, then every integration, also when a sweep failed.
@@ -126,6 +129,8 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     workers |= nightly.step_workers(db, config, models, archived=archived)
     workers[NIGHTLY_COMMAND.kind] = nightly.worker(db, config, models, archived=archived)
     workers[NIGHTLY.kind] = scheduler.nightly_worker(db, config, models, archived=archived)
+    # Settling what taxonomy edits queued, whatever the schedule: an edit is the owner's.
+    workers[SETTLE.kind] = SettleWorker(db, word.rules(config))
     if enabled:
         schedule = scheduler.ScheduleWorker(db, config)
         job_worker = JobWorker(db, config, models, archive)

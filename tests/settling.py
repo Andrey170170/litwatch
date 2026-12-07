@@ -164,7 +164,7 @@ async def store(
 
 async def save_tree(conn: Connection, tree: Taxonomy) -> taxonomy_store.Saved:
     """Save the tree as it is, settling no paper: a test's seed, or a test of the store's save
-    alone. `save_taxonomy` is the owner's edit, which settles what it reaches."""
+    alone. `save_taxonomy` is the owner's edit, whose papers settle after it."""
     async with Bridge(conn).write("save tree", taxonomy="exclusive") as unit:
         return await taxonomy_store.save(unit, tree)
 
@@ -178,10 +178,16 @@ async def set_order(conn: Connection, slugs: list[str]) -> None:
 async def save_taxonomy(
     conn: Connection, tree: Taxonomy, rules: word.Rules = RULES
 ) -> taxonomy_store.Saved:
+    """The owner's edit (`word.save_taxonomy`), and then the settling of what it queued, as the
+    `settle` item does (`word.drain`)."""
     async with Bridge(conn).write("save taxonomy", taxonomy="exclusive") as unit:
-        return await word.save_taxonomy(unit, tree, rules=rules)
+        saved, _ = await word.save_taxonomy(unit, tree)
+    await word.drain(Bridge(conn), rules)
+    return saved
 
 
 async def reorder(conn: Connection, slugs: list[str], rules: word.Rules = RULES) -> None:
+    """The owner's order (`word.reorder`), and then the settling of what it queued."""
     async with Bridge(conn).write("reorder topics", taxonomy="exclusive") as unit:
-        await word.reorder(unit, slugs, rules=rules)
+        await word.reorder(unit, slugs)
+    await word.drain(Bridge(conn), rules)

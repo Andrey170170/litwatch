@@ -168,6 +168,10 @@ DEEP_REQUEST = WorkClass("deep", "request")
 DEEP_AUTOMATIC = WorkClass("deep", "automatic")
 DEEP_BACKGROUND = WorkClass("deep", "background")
 PUBLICATIONS_OF_ONE = WorkClass(_PREFIX + "publications", "paper")  # `publications --paper`
+# Settling the papers taxonomy edits queued (`feedback.resort`): one key, so one item is open at
+# a time, whatever the edits.
+SETTLE = WorkClass("settle")
+SETTLE_KEY = "queue"
 
 # The nightly's parents, a scheduled fire and the CLI's, each run in turns (`jobs.nightly`),
 # and its steps, each a child of its parent keyed by it and the step's name.
@@ -209,6 +213,8 @@ def _night(*holds: Hold) -> Declaration:
 #   capacity, `store.work._admitted`); Deep passes in the lane and level of who
 #   asked, all holding `deep`, as the deep service runs one read at a time: a freed read goes
 #   to the highest level waiting.
+# - Settling after a taxonomy edit in the owner lane, holding its own resource; inside its units
+#   it takes the taxonomy lock shared and its papers' locks, as every settle does.
 # - A CLI command's item holds nothing unless it waits for other work (one Deep job at a time;
 #   a publication lookup never beside the scheduled one).
 DECLARED: dict[WorkClass, Declaration] = {
@@ -220,6 +226,7 @@ DECLARED: dict[WorkClass, Declaration] = {
     PUBLICATIONS: _owner(Hold("publications")),
     DELIVERY: _at(Lane.DELIVERIES, Level.NIGHTLY, Hold("deliver:{key}")),
     RECHECK: _owner(Hold("link check")),
+    SETTLE: _owner(Hold("settle")),
     # Owner before automatic finds, within the owner's level.
     FIND_BY_OWNER: _owner(Hold("links")),
     FIND: _owner(Hold("links"), priority=1),

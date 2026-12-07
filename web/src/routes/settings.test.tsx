@@ -9,7 +9,7 @@ const status = { state: "quiet", papers: 2, awaiting_classification: 0, analysis
 const cls = { slug: "mi", name: "Mech interp", description: "Circuits and features.", parent: null, threshold: null };
 const topic = { class: "mi", depth: "focus", monogram: "MI", colour: "#f3e600", status: "active", subject: "Circuits and features.", rubric: "central: it studies circuits", interests: "", keywords: ["circuit"] };
 const tree = { classes: [cls], topics: [topic] };
-const stats = { members: { mi: 3 }, thresholds: { mi: 0.5 }, topic_revisions: { mi: 2 } };
+const stats = { members: { mi: 3 }, thresholds: { mi: 0.5 }, topic_revisions: { mi: 2 }, resorting: {}, resort_failing: null };
 const split = {
   paper_id: "2610.00001",
   revision: 1,
@@ -733,7 +733,7 @@ describe("Settings", () => {
       ...common,
       "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { ...tree, topics: [after] } : tree),
       "GET /api/settings/topics/mi/keywords": { circuit: 4 },
-      "PUT /api/settings/topics/mi": after,
+      "PUT /api/settings/topics/mi": { topic: after, resorting: 0 },
     });
     renderApp("/settings/topics/mi");
     const save = await screen.findByRole("button", { name: "Save" });
@@ -766,7 +766,7 @@ describe("Settings", () => {
       "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { ...tree, topics: [after] } : tree),
       "GET /api/settings/topics/mi/keywords": { circuit: 4 },
       "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
-      "PUT /api/settings/topics/mi": after,
+      "PUT /api/settings/topics/mi": { topic: after, resorting: 0 },
       "GET /api/jobs/reruns/offer": (c) => {
         const scopes = new URL(`http://t${c.url}`).searchParams.getAll("scopes").join(",");
         const papers = union[scopes] ?? 0;
@@ -811,7 +811,7 @@ describe("Settings", () => {
       "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { ...tree, topics: [after] } : tree),
       "GET /api/settings/topics/mi/keywords": { circuit: 4 },
       "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
-      "PUT /api/settings/topics/mi": after,
+      "PUT /api/settings/topics/mi": { topic: after, resorting: 0 },
       "GET /api/jobs/reruns/offer": () =>
         ++reads === 1 ? { topic: { slug: "mi", name: "Mech interp", revision: 2 }, rows: [], papers: 12, estimate: null, missing: [], unpriced: [], ceiling: 5 } : json({ detail: "down" }, 500),
     });
@@ -836,7 +836,7 @@ describe("Settings", () => {
       "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { ...tree, topics: [after] } : tree),
       "GET /api/settings/topics/mi/keywords": { circuit: 4 },
       "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
-      "PUT /api/settings/topics/mi": after,
+      "PUT /api/settings/topics/mi": { topic: after, resorting: 0 },
       "GET /api/jobs/reruns/offer": { topic: { slug: "mi", name: "Mech interp", revision: 2 }, rows: [], papers: 12, estimate: null, missing: ["judge"], unpriced: [], ceiling: 5 },
       "POST /api/jobs/reruns": { not_run: [], running: [], failed: [], done: [] },
     });
@@ -1413,7 +1413,7 @@ describe("Settings", () => {
 
   it("shows a draft topic as one, activated only by an explicit choice", async () => {
     viewport(true);
-    const calls = scriptFetch({ ...common, "GET /api/settings/taxonomy": { ...tree, topics: [{ ...topic, status: "draft" }] }, "GET /api/settings/topics/mi/keywords": {}, "PUT /api/settings/topics/mi": { ...topic, status: "active" } });
+    const calls = scriptFetch({ ...common, "GET /api/settings/taxonomy": { ...tree, topics: [{ ...topic, status: "draft" }] }, "GET /api/settings/topics/mi/keywords": {}, "PUT /api/settings/topics/mi": { topic: { ...topic, status: "active" }, resorting: 0 } });
     renderApp("/settings/topics/mi");
     const status = await screen.findByRole("group", { name: "Status" });
     expect(within(status).getByRole("button", { name: "draft" })).toHaveAttribute("aria-pressed", "true");

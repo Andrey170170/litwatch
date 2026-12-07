@@ -2,10 +2,12 @@
 
 import httpx
 import pytest
+from psycopg.types.json import Jsonb
 
 from litwatch.api import create_app
 from litwatch.config import Config
 from litwatch.core import Cause, Fit, Opinion, Verdict
+from litwatch.feedback import word
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
 from litwatch.store import verdicts
@@ -51,7 +53,8 @@ async def test_a_topic_edit_applies_forward_and_a_depth_change_settles_its_paper
     body = _body(FAITH)
     url = f"/api/settings/topics/{FAITH.slug}"
     saved = await client.put(url, json=body | {"colour": "#000000"})
-    assert saved.json()["colour"] == "#000000" and await revision() == 1  # nothing graded changed
+    assert saved.json()["topic"]["colour"] == "#000000" and await revision() == 1
+    assert saved.json()["resorting"] == 0  # nothing graded changed
     body["subject"] = "A subject reworded: the class's description follows it."
     assert (await client.put(f"/api/settings/topics/{FAITH.slug}", json=body)).status_code == 200
     assert await revision() == 2
@@ -71,9 +74,40 @@ async def test_a_topic_edit_applies_forward_and_a_depth_change_settles_its_paper
     )  # fmt: skip
     assert (await settling.settle(conn, P.id, cause=Cause.VERDICT)).saved
     area = body | {"depth": "area", "rubric": None}
-    assert (await client.put(f"/api/settings/topics/{FAITH.slug}", json=area)).status_code == 200
-    row = await (await conn.execute("SELECT saved FROM library")).fetchone()
-    assert row["saved"] is False
+    saved = await client.put(f"/api/settings/topics/{FAITH.slug}", json=area)
+    # Saved at once, its paper queued to re-sort: still in the library until it settles.
+    assert saved.status_code == 200 and saved.json()["resorting"] == 1
+
+    async def in_library() -> bool:
+        return (await (await conn.execute("SELECT saved FROM library")).fetchone())["saved"]
+
+    async def resorting() -> dict:
+        return (await client.get("/api/settings/taxonomy/stats")).json()["resorting"]
+
+    assert await in_library() and await resorting() == {FAITH.slug: 1}
+    await word.drain(Bridge(conn), settling.RULES)
+    assert not await in_library() and await resorting() == {}
+
+
+async def test_the_taxonomy_stats_show_a_settling_that_keeps_failing(client, conn: Session):
+    """From its fifth failure in a row, the settling of what edits queued is shown to the owner
+    with its error; before, nothing is."""
+
+    async def failing() -> dict | None:
+        return (await client.get("/api/settings/taxonomy/stats")).json()["resort_failing"]
+
+    async with Bridge(conn).write("test: an edit", taxonomy="exclusive") as unit:
+        await word.queue(unit, {P.id: [FAITH.slug]})
+    for failures, shown in ((4, False), (5, True)):
+        scope = {"failures": failures, "error": "ValueError: no", "failed_at": "2026-12-07T10:00Z"}
+        await conn.execute(
+            "UPDATE work_items SET scope = %s WHERE kind = 'settle'", (Jsonb(scope),)
+        )
+        assert await failing() == (
+            {"failures": 5, "error": "ValueError: no", "failed_at": "2026-12-07T10:00:00Z"}
+            if shown
+            else None
+        )
 
 
 async def test_a_class_not_followed_can_be_followed(client):

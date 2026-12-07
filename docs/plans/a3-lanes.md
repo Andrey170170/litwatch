@@ -678,6 +678,31 @@ section 6's leases).
   Nightly rows and levels are left to `serve`'s startup (`earlier_nightlies`, `relevel`), which an upgrade after a
   rollback reaches too.
 
+**P4, as built** (where it differs from the choices above or adds to them):
+- `settle_queue(paper_id, classes, queued_at)` (migration 0061); a row's `classes` are the changed topics and classes
+  the edit reached the paper through (a topic's papers under each changed topic or class it is at or under), a tie
+  a new order decides by its tied topics; a second edit merges its classes in (`store.settle.queue`).
+- `word.save_taxonomy` and `word.reorder` queue and submit in the edit's unit (`word.queue`), and settle nothing;
+  `save_taxonomy` returns the store's `Saved` with the count queued. The `settle` class (`core.work.SETTLE`, one
+  key) is the owner lane's, holding `settle`; `serve` runs its Worker whatever the schedule.
+- The edit's insert and the item's end serialize on the item's row: an edit's `submit` locks it, so one committing
+  while the item runs marks it resubmitted (it runs again, or a fresh item takes the key as it ends), and one
+  committing after the end submits a fresh item. No lock of its own.
+- A try settles one chunk (`word.settle_queued`, `CHUNK` = 500, in a unit holding the taxonomy lock shared and the
+  chunk's paper locks, its rows deleted in it), and asks to run again at once (`Later`) while the chunk was full,
+  so other owner work takes its turn between chunks.
+- A failing chunk, whatever the error, is tried again after `gates.work.backoff` of its failures in a row (2 s
+  doubling, at most 5 minutes), and is never ended failed, so its papers stay queued and re-sorting; the count, the
+  error and when are kept on the item's `scope`, so they outlast a restart, and a chunk that settles clears them.
+  From the fifth, it is shown: `GET /settings/taxonomy/stats` gains `resort_failing` (and the log an error); the
+  web shows it with the chip, in P5.
+- The API: `PUT /settings/topics/{slug}` answers `Saved` (`topic`, `resorting`: the papers queued);
+  `GET /settings/taxonomy/stats` gains `resorting` (each class a queued row names, with its count). The reorder
+  still answers 204.
+- `litwatch taxonomy settle` drains the queue in the command (`word.drain`), as the import does after it commits:
+  for V5's copy, and for the rollback below.
+- Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
+
 ## Rolling back from P3
 
 The image before P3 runs no parent turns: its nightly is one item under the run lock, its job chunks one admission
@@ -783,3 +808,19 @@ As `serve` starts, it also makes the image before's open nightly items parents, 
 anything is taken (`store.work.earlier_nightlies`), and re-levels every open row (`store.work.relevel`). The
 rehearsal (V3's sandbox) runs a P3 night killed mid-step, this rollback, the image before's night for the same fire,
 and the upgrade again with a re-run queued.
+
+## Rolling back from P4
+
+The image before P4 has no settle queue and does not serve `settle` items: its taxonomy edits settle inline. Papers
+P4 left queued would stay unsettled, so the queue is drained before switching. With P4's `serve` stopped (so no
+edit commits after), drain it with a one-off container of P4's image, which settles what is left and prints how
+many it re-sorted; then check it is empty:
+
+```sh
+dc run --rm --no-deps litwatch taxonomy settle
+dc exec -T litwatch-db psql -U litwatch -d litwatch -Atc "SELECT count(*) FROM settle_queue"
+```
+
+The table and migration 0061 stay; an open `settle` item the image before leaves alone, and on an upgrade again it
+runs, finds the queue empty and ends. The rehearsal (on a sandbox) queues a Field-sized edit under P4, stops `serve`
+mid-drain, runs the two commands, starts the image before, and upgrades again.

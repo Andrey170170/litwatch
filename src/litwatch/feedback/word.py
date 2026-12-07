@@ -19,7 +19,7 @@ What runs inside a change takes its unit; changes do not nest.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -61,6 +61,7 @@ from litwatch.core.fulltext import (
     to_relabel,
     wanted,
 )
+from litwatch.core.work import SETTLE, SETTLE_KEY
 from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.integrations import IntegrationError, enabled_using
 from litwatch.store import analyses as analyses_store
@@ -68,9 +69,11 @@ from litwatch.store import feedback as feedback_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import outbox
+from litwatch.store import settle as settle_store
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
 from litwatch.store import word as word_store
+from litwatch.store import work as work_store
 
 log = logging.getLogger(__name__)
 SYNC_PROGRESS = 2000  # `sync` logs its progress every this many papers
@@ -211,10 +214,9 @@ async def settle_many(
     steps as they were (a Deep request), so a running Process job of theirs is not asked again
     (`store.jobs.settle_process`).
 
-    The unit holds the papers' locks, or the taxonomy lock exclusively (a taxonomy edit, which
-    no other settle runs beside): settles of one paper are serialized, so the last to run sees
-    every committed change and leaves the stored state right. The taxonomy is read once, when
-    settling starts, so a unit that edited it settles against its edit; the papers' inputs
+    The unit holds the papers' locks, or the taxonomy lock exclusively: settles of one paper
+    are serialized, so the last to run sees every committed change and leaves the stored state
+    right. The taxonomy is read once, when settling starts; the papers' inputs
     (labels, thumbs, current verdicts, Weights, what is stored, their passes) are read a query
     each for `CHUNK` papers at a time. The rule itself is per paper.
     """
@@ -451,50 +453,81 @@ async def toggle(unit: WriteUnit, paper_id: str, hand: Hand) -> None:
 
 
 # A taxonomy edit runs in a write unit holding the taxonomy lock exclusively, which its caller
-# opens (`db.write(..., taxonomy="exclusive")`): no settle runs beside it, so it settles the
-# papers it reaches without their locks.
+# opens (`db.write(..., taxonomy="exclusive")`). It settles no paper itself: it queues the papers
+# it reaches (`store.settle`) and submits the `settle` item in the same unit, so it commits at
+# once; the item settles them later, in chunks (`feedback.resort`), each against the tree as it
+# is then (docs/specs/architecture/a3-lanes.md, "Taxonomy edits").
 
 
-async def save_taxonomy(unit: WriteUnit, tree: Taxonomy, *, rules: Rules) -> taxonomy_store.Saved:
-    """Save the taxonomy and, in the same unit, settle the papers of every topic it changed, or
-    under a topic or class it changed, each once: a topic no longer followed takes its grades
-    with it, a new depth moves its papers' rarity, one no longer at Focus its papers' place in
-    the library, and an Area's standing follows the topics under it. A new order of the topics
-    settles the papers whose best topic it decides too."""
+async def save_taxonomy(unit: WriteUnit, tree: Taxonomy) -> tuple[taxonomy_store.Saved, int]:
+    """Save the taxonomy and, in the same unit, queue the papers of every topic it changed, or
+    under a topic or class it changed, each once, to be settled again (`queue`): a topic no
+    longer followed takes its grades with it, a new depth moves its papers' rarity, one no
+    longer at Focus its papers' place in the library, and an Area's standing follows the
+    topics under it. A new order of the topics queues the papers whose best topic it decides
+    too. Each paper is queued with the changed topics and classes it was reached through.
+    Returns what the save changed and how many papers it queued."""
     saved = await taxonomy_store.save(unit, tree)
-    # And those of the topics under each, and under a class revised (moved, say): an Area's
-    # standing comes from the topics under it too.
-    roots = [*saved.changed_topics, *saved.revised_classes]
-    below = {t.slug for slug in roots for t in tree.under(slug)}
-    papers = set(await word_store.topic_papers(unit, sorted(set(saved.changed_topics) | below)))
+    # Each topic whose papers are reached, with the changed topics and classes it is at or
+    # under: an Area's standing comes from the topics under it too.
+    through: dict[str, set[str]] = {slug: {slug} for slug in saved.changed_topics}
+    for root in [*saved.changed_topics, *saved.revised_classes]:
+        for t in tree.under(root):
+            through.setdefault(t.slug, set()).add(root)
+    reached: dict[str, set[str]] = {}
+    for paper, topics in (await word_store.papers_of_topics(unit, sorted(through))).items():
+        reached[paper] = {root for t in topics for root in through[t]}
     if saved.reordered:
-        # A tie the edit made or broke is on a paper of a changed topic, settled above anyway.
-        papers |= set(await word_store.tied(unit))
-    await settle_many(unit, papers, cause=Cause.TAXONOMY, rules=rules)
-    return saved
+        # A tie the edit made or broke: the tied topics' papers.
+        for paper, topics in (await word_store.tied(unit)).items():
+            reached.setdefault(paper, set()).update(topics)
+    return saved, await queue(unit, reached)
 
 
-async def reorder(unit: WriteUnit, slugs: list[str], *, rules: Rules) -> None:
+async def reorder(unit: WriteUnit, slugs: list[str]) -> int:
     """Store the owner's order of the topics (`taxonomy.set_order`; ValueError unless it names
-    every topic once) and, in the same unit, settle the papers whose best topic it decides."""
+    every topic once) and, in the same unit, queue the papers whose best topic it decides
+    (`word.tied`), each with its tied topics. Returns how many it queued."""
     await taxonomy_store.set_order(unit, slugs)
-    await settle_ties(unit, rules=rules)
+    return await queue(unit, await word_store.tied(unit))
 
 
-async def settle_ties(unit: WriteUnit, *, rules: Rules) -> int:
-    """Settle the papers whose best topic the owner's order breaks a tie for (`word.tied`):
-    the only papers a new order changes. Returns how many."""
-    papers = await word_store.tied(unit)
-    await settle_many(unit, papers, cause=Cause.TAXONOMY, rules=rules)
-    return len(papers)
+async def queue(unit: WriteUnit, reached: Mapping[str, Collection[str]]) -> int:
+    """Queue the papers a taxonomy edit reached, each with the classes it reached it through,
+    to be settled again (`store.settle.queue`), and submit the `settle` item when any was, in
+    the edit's unit. The item's row serializes the edit with the item's end: an edit that
+    commits while the item runs marks it resubmitted, so it runs again or hands over to a
+    fresh item as it ends (`store.work.submit`, `end`); one that commits after the end finds
+    no open item and submits one. No queued paper is left without an open item. Returns how
+    many papers it queued."""
+    queued = await settle_store.queue(unit, reached)
+    if queued:
+        await work_store.submit(unit, SETTLE, SETTLE_KEY)
+    return queued
 
 
-async def settle_topic(unit: WriteUnit, slug: str, *, rules: Rules) -> int:
-    """Settle every paper the topic has a grade, verdict, word or grading failure for
-    (`word.topic_papers`), in the unit that changed the topic. Returns how many."""
-    papers = await word_store.topic_papers(unit, [slug])
-    await settle_many(unit, papers, cause=Cause.TAXONOMY, rules=rules)
-    return len(papers)
+async def settle_queued(db: DatabaseGate, rules: Rules) -> int:
+    """Settle the first `CHUNK` queued papers (`store.settle`) for the taxonomy, in a write
+    unit of their own holding the taxonomy lock shared and their locks, deleting their rows in
+    it: the tree read is the newest, as no edit commits beside the unit. Returns how many it
+    found queued: `CHUNK` when more may wait."""
+    async with db.read("settle queue: next") as unit:
+        found = await settle_store.first(unit, CHUNK)
+    if found:
+        async with db.write("settle queue", taxonomy="shared", papers=found) as unit:
+            taken = await settle_store.take(unit, found)
+            await settle_many(unit, taken, cause=Cause.TAXONOMY, rules=rules)
+    return len(found)
+
+
+async def drain(db: DatabaseGate, rules: Rules) -> int:
+    """Settle every queued paper, `CHUNK` to a unit (`settle_queued`), until none waits: for a
+    database no `serve` works from (the CLI's import, `taxonomy settle`). Returns how many it
+    found queued."""
+    settled = 0
+    while (found := await settle_queued(db, rules)) == CHUNK:
+        settled += found
+    return settled + found
 
 
 async def _settled(
