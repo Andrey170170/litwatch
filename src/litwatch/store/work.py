@@ -176,8 +176,6 @@ _WITH: LiteralString = (
 
 # In the scope of a text pass's item whose try sent in batches would have made a normal call
 # (`fulltext.worker`): its later tries take the lane's admission, their calls normal (`_batched`).
-# Its value is when that try claimed the pass (true when its claim was lost), which the digests'
-# drain reads (`store.digests.waiting_passes`).
 NORMAL_CALLS: LiteralString = "normal_calls"
 
 

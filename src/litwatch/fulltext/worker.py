@@ -137,10 +137,8 @@ class TextPassWorker:
                     )
         except NeedsAdmission:  # its next take is admitted as the lane's, its calls normal
             async with self.db.write("text pass: normal calls") as unit:
-                claimed = await store_.release(unit, c, ready=True)  # it had its text
-                # When this try claimed the pass, for the digests' drain (true: no longer held).
-                mark = claimed.isoformat() if claimed is not None else True
-                await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: mark})
+                await store_.release(unit, c, ready=True)  # it had its text; it goes on
+                await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: True})
             return Later(datetime.now(UTC))
         return _awaiting(done["awaiting_text"] > 0)
 

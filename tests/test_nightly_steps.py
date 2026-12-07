@@ -952,6 +952,56 @@ async def test_past_the_cutoff_the_wait_keeps_a_pass_taken_over_from_a_try_begun
     assert isinstance(await looked(db, parent, run_id, cutoff), Wait)
 
 
+async def test_past_the_cutoff_the_wait_leaves_a_pass_whose_new_attempt_began_after_it(
+    conn: Session, db
+):
+    """P's Brief, tried before the cutoff, found no text and waits for it: that attempt ended.
+    Claimed again after the cutoff, its new attempt began after it, so the parent does not
+    wait for it (PR #210, the fix check after the review after bot round 1)."""
+    parent, run_id = await open_night(conn, db)
+    pid = await queued_brief(conn)
+    await due_tonight(conn)
+    first = (await decided(db, pid)).claimed
+    assert first is not None
+    async with db.write("test: no text yet") as unit:
+        await fulltext_store.awaiting(unit, first)
+    cutoff = datetime.now(UTC)
+    assert (await decided(db, pid)).claimed is not None  # its text arrived: tried again
+    found = await looked(db, parent, run_id, cutoff)
+    assert isinstance(found, dict) and found["left"] == 1
+
+
+async def test_a_pass_reclaimed_after_its_claim_lapsed_is_held_by_its_new_claim(conn: Session, db):
+    """A served `litwatch fulltext` command claims P's Brief whose earlier claim, made long
+    ago, lapsed with a hard stop: its claim is a fresh one, of a lease's length, so neither
+    the pass's own item nor the nightly's take-back takes it over as an abandoned batch claim,
+    and the command records its answer. Its attempt began with the claim before (`attempt_at`)
+    (PR #210, the fix check after the review after bot round 1)."""
+    _, run_id = await open_night(conn, db)
+    pid = await queued_brief(conn)
+    assert (await decided(db, pid)).claimed is not None
+    await conn.execute(
+        "UPDATE fulltext_passes SET tried_at = now() - interval '2 hours', "
+        "attempt_at = now() - interval '2 hours', lease_until = now() - interval '1 second' "
+        "WHERE id = %s",
+        (pid,),
+    )
+    async with db.write("test: the command claims") as unit:
+        (c,) = await fulltext_store.claim(unit, LEASE, 1, pass_id=pid)
+    found = await decided(db, pid)
+    assert found.claimed is None and found.held_until == c.lease_until
+    async with db.write("test: the night's take-back", taxonomy="shared") as unit:
+        assert await fulltext_store.take_back(unit, LEASE, run_id) == 0
+    async with db.write("test: the command records") as unit:
+        assert await fulltext_store.held(unit, c)
+    (row,) = await rows(
+        conn,
+        "SELECT attempt_at < now() - interval '1 hour' AS kept FROM fulltext_passes WHERE id = %s",
+        pid,
+    )
+    assert row["kept"]
+
+
 # -- V3: a mixed night, against the base's rules ---------------------------------------------------
 
 

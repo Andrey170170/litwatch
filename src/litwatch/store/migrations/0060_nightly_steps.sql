@@ -98,3 +98,13 @@ CREATE TABLE IF NOT EXISTS judged (
 -- at again once the night's grade step has ended, and those whose grading a topic edit made stale
 -- (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deferred jsonb NOT NULL DEFAULT '[]';
+
+-- When a text pass's attempt began (`store.fulltext.claim`): its first claim's time, kept as the
+-- attempt is taken over once its claim lapsed and as it is given back to make its calls normal,
+-- cleared as it ends (written, failed, awaiting its text, given back otherwise); `tried_at` stays
+-- the latest claim's. The digests' drain reads it (`store.digests.waiting_passes`). Run again
+-- after a rollback, which this column's writes do not see, a running pass's attempt is taken to
+-- have begun with its claim, and the others have none.
+ALTER TABLE fulltext_passes ADD COLUMN IF NOT EXISTS attempt_at timestamptz;
+UPDATE fulltext_passes SET attempt_at = CASE WHEN state = 'running' THEN tried_at END
+    WHERE attempt_at IS NOT NULL;

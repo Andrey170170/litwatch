@@ -492,8 +492,9 @@ async def claim(
     dismissal says, as following its job spends nothing new and ends its attempt. Text passes
     a re-run works only for that `job`, and none of them without it. With `pass_id`, that pass
     alone, and with `wide`, one running under a claim longer than that too: its item's claim
-    (`decide`). A running pass taken over goes on with the same attempt, which keeps when it
-    began (`tried_at`), as the digests' drain reads it (`store.digests.waiting_passes`)."""
+    (`decide`). `tried_at` is this claim's time; `attempt_at`, when the attempt began, is set
+    by its first claim and kept by one that takes over a running pass or one given back for
+    normal calls (`release`), as the digests' drain reads it (`store.digests.waiting_passes`)."""
     rows = await (
         await unit.execute(
             f"""
@@ -505,9 +506,8 @@ async def claim(
                 ORDER BY f.priority, f.tried_at NULLS FIRST, f.id
                 LIMIT %(limit)s FOR UPDATE OF f SKIP LOCKED
             ), claimed AS (
-                UPDATE fulltext_passes f SET state = 'running',
-                    tried_at = CASE WHEN f.state = 'running' THEN f.tried_at ELSE now() END,
-                    lease_until = now() + %(lease)s
+                UPDATE fulltext_passes f SET state = 'running', tried_at = now(),
+                    attempt_at = coalesce(f.attempt_at, now()), lease_until = now() + %(lease)s
                 FROM taken WHERE f.id = taken.id
                 RETURNING f.id, f.kind, f.reason, f.paper_revision, f.lease_until, f.paper_id,
                           f.retry_text, f.use_pdf, f.unusable_runs, f.job_id
@@ -705,24 +705,25 @@ async def label_of(unit: ReadUnit, pass_id: int) -> tuple[PassKind, str] | None:
     return (PassKind(row["kind"]), row["reason"]) if row else None
 
 
-async def release(unit: WriteUnit, c: Claimed, *, ready: bool = False) -> datetime | None:
+async def release(unit: WriteUnit, c: Claimed, *, ready: bool = False) -> None:
     """Give a claimed pass back unworked: it awaits its next claim, behind those not tried, its
-    text (`ready`: the archive gave it, as to a try given back for normal calls). Its
+    attempt ended. With `ready`, a try given back for normal calls, its text read: it is ready,
+    and its attempt goes on (`attempt_at` kept). Its
     work item is submitted if the pass is the regular queue's now (here and below, by its job
     as it stands: the owner's Process may have taken it from a re-run since the claim). One
     whose paper is dropped has no work item until the paper comes back (`submit_restored`): no
-    claim takes it meanwhile. Returns when the claim was made, None when it was no longer held."""
+    claim takes it meanwhile."""
     row = await (
         await unit.execute(
-            "UPDATE fulltext_passes f SET state = %s, lease_until = NULL "
+            "UPDATE fulltext_passes f SET state = %s, lease_until = NULL, "
+            "attempt_at = CASE WHEN %s THEN f.attempt_at END "
             "FROM papers p WHERE f.id = %s AND f.state = 'running' AND f.lease_until = %s "
-            "AND p.id = f.paper_id RETURNING p.dropped, f.job_id, f.tried_at",
-            ("ready" if ready else "awaiting_text", c.id, c.lease_until),
+            "AND p.id = f.paper_id RETURNING p.dropped, f.job_id",
+            ("ready" if ready else "awaiting_text", ready, c.id, c.lease_until),
         )
     ).fetchone()
     if row is not None and not row["dropped"] and row["job_id"] is None:
         await submit(unit, c.id)
-    return row["tried_at"] if row is not None else None
 
 
 async def let_go(unit: WriteUnit, c: Claimed, error: str, again: datetime) -> None:
@@ -748,8 +749,8 @@ async def wait_again(
     (now when not given). Call it in a transaction that `held` it."""
     row = await (
         await unit.execute(
-            "UPDATE fulltext_passes SET state = 'ready', lease_until = NULL, last_error = %s "
-            "WHERE id = %s RETURNING job_id",
+            "UPDATE fulltext_passes SET state = 'ready', lease_until = NULL, attempt_at = NULL, "
+            "last_error = %s WHERE id = %s RETURNING job_id",
             (stored(error), c.id),
         )
     ).fetchone()
@@ -768,7 +769,8 @@ async def awaiting(unit: WriteUnit, c: Claimed, error: str | None = None) -> Non
     row = await (
         await unit.execute(
             "UPDATE fulltext_passes SET state = 'awaiting_text', lease_until = NULL, "
-            "last_error = %s WHERE id = %s AND state = 'running' AND lease_until = %s "
+            "attempt_at = NULL, last_error = %s "
+            "WHERE id = %s AND state = 'running' AND lease_until = %s "
             "RETURNING job_id",
             (error and stored(error), c.id, c.lease_until),
         )
@@ -807,7 +809,7 @@ async def failed(
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'failed', lease_until = NULL, last_error = %(error)s,
-            failed_at = now(),
+            failed_at = now(), attempt_at = NULL,
             failed_runs = greatest(failed_runs + %(counts)s,
                                    CASE WHEN %(refused)s THEN %(floor)s ELSE 0 END),
             unusable_runs = unusable_runs + %(unusable)s,
@@ -885,7 +887,8 @@ async def done(unit: WriteUnit, c: Claimed, text: TextRead) -> None:
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'done', lease_until = NULL, last_error = NULL,
-            finished_at = now(), text_arrived_at = coalesce(text_arrived_at, now()),
+            finished_at = now(), attempt_at = NULL,
+            text_arrived_at = coalesce(text_arrived_at, now()),
             arxiv_version = %(version)s, text_source = %(source)s, text_hash = %(hash)s,
             paper_updated = %(updated)s::timestamptz
         WHERE id = %(id)s
@@ -1170,7 +1173,7 @@ async def run_now(unit: WriteUnit, pass_id: int, runs: int, *, pdf: bool = False
     cur = await unit.execute(
         "UPDATE fulltext_passes f SET state = 'ready', failed_runs = 0, unusable_runs = 0, "
         "refused = false, job_id = NULL, "
-        "tried_at = NULL, acknowledged_at = NULL, "
+        "tried_at = NULL, attempt_at = NULL, acknowledged_at = NULL, "
         "queued_at = now(), retry_text = true, use_pdf = f.use_pdf OR %(pdf)s, "
         "reason = CASE WHEN f.kind = 'deep' THEN %(requested)s ELSE f.reason END, "
         "priority = CASE WHEN f.kind = 'deep' THEN %(first)s ELSE %(text_first)s END "

@@ -619,7 +619,6 @@ async def test_the_status_line_follows_the_latest_nightly_run(client, conn: Sess
     assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
     await conn.execute("DELETE FROM step_failures")  # Grade it now: graded, its failure gone
     assert (await client.get("/api/summary")).json()["status"]["judging_failed"] == 0
-    await conn.execute("DELETE FROM step_failures")
     await conn.execute("UPDATE runs SET error = 'boom'")
     status = (await client.get("/api/summary")).json()["status"]
     assert (status["state"], status["error"]) == ("failed", "boom")
