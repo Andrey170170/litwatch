@@ -192,9 +192,17 @@ async def submit_restored(unit: WriteUnit, paper_ids: Sequence[str]) -> None:
     """Submit the work item of each pass of the regular queue that a claim can take, of those
     of the papers not dropped: for papers withdrawn and brought back by a later version, in the
     unit that stores it. While a paper was dropped no claim took its passes, and their items
-    ended with nothing to do; a version that changes neither title nor abstract queues none."""
+    ended with nothing to do; a version that changes neither title nor abstract queues none.
+    A pass not running, of a paper withdrawn or brought back, has its attempt ended
+    (`attempt_at` cleared): one given back for normal calls is not in flight while its paper is
+    dropped, and its next item, when the paper comes back, begins a new attempt."""
     if not paper_ids:
         return
+    await unit.execute(
+        "UPDATE fulltext_passes SET attempt_at = NULL WHERE paper_id = ANY(%s) "
+        "AND state <> 'running' AND attempt_at IS NOT NULL",
+        (list(paper_ids),),
+    )
     rows = await (
         await unit.execute(
             "SELECT f.id FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
@@ -494,7 +502,9 @@ async def claim(
     alone, and with `wide`, one running under a claim longer than that too: its item's claim
     (`decide`). `tried_at` is this claim's time; `attempt_at`, when the attempt began, is set
     by its first claim and kept by one that takes over a running pass or one given back for
-    normal calls (`release`), as the digests' drain reads it (`store.digests.waiting_passes`)."""
+    normal calls (`release`), as the digests' drain reads it (`store.digests.waiting_passes`); a
+    running pass without one (claimed by an image before `attempt_at`) began at its old
+    `tried_at`."""
     rows = await (
         await unit.execute(
             f"""
@@ -507,7 +517,9 @@ async def claim(
                 LIMIT %(limit)s FOR UPDATE OF f SKIP LOCKED
             ), claimed AS (
                 UPDATE fulltext_passes f SET state = 'running', tried_at = now(),
-                    attempt_at = coalesce(f.attempt_at, now()), lease_until = now() + %(lease)s
+                    attempt_at = coalesce(
+                        f.attempt_at, CASE WHEN f.state = 'running' THEN f.tried_at END, now()),
+                    lease_until = now() + %(lease)s
                 FROM taken WHERE f.id = taken.id
                 RETURNING f.id, f.kind, f.reason, f.paper_revision, f.lease_until, f.paper_id,
                           f.retry_text, f.use_pdf, f.unusable_runs, f.job_id

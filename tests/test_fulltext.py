@@ -1007,7 +1007,12 @@ async def test_a_paper_brought_back_after_a_withdrawal_has_its_open_pass_run_aga
     v2 = {"version": 2, "date": "2026-10-21T06:28:10+00:00", "size": "0kb", "source_type": "I"}
     v3 = {"version": 3, "date": "2026-11-02T09:00:00+00:00", "size": "430kb"}
     pulled = P.model_copy(update={"version": 2, "version_history": [v1, v2]})
+    # A try gave it back for normal calls: its attempt goes on, in flight for the drain.
+    await db.execute("UPDATE fulltext_passes SET state = 'ready', attempt_at = now()")
     await batch.store(gate, [pulled], source="oai", rules=settling.RULES)
+    # The withdrawal ended that attempt: the item it gets back begins a new one.
+    found = await db.execute("SELECT attempt_at FROM fulltext_passes")
+    assert (await found.fetchone())["attempt_at"] is None
     # While it was withdrawn no claim took the pass: its item ended with nothing to do.
     await db.execute("UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now()")
     back = P.model_copy(update={"version": 3, "version_history": [v1, v2, v3]})

@@ -13,11 +13,13 @@ from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, LiteralString, cast
 
+import httpx
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
 from litwatch import fulltext
+from litwatch.archive import ArchiveClient
 from litwatch.config import Config, Models, RoleConfig, Schedule
 from litwatch.core import Cause, Fit, Verdict
 from litwatch.core.fulltext import LEASE
@@ -54,7 +56,7 @@ from litwatch.store.calls import tally
 from tests import briefs, settling
 from tests.conftest import TREE, paper
 from tests.fakes import FAST, BatchingProvider, ScriptedProvider
-from tests.fakes_http import FakeArchive
+from tests.fakes_http import FakeArchive, mock
 from tests.scripted import CLASSIFY, CONFIG, Scripted
 from tests.sessions import Session, in_write
 from tests.working import (
@@ -934,19 +936,24 @@ async def test_past_the_cutoff_the_wait_keeps_a_batched_pass_given_back_for_norm
     assert isinstance(over, dict) and over["left"] == 0
 
 
+@pytest.mark.parametrize("image", ["this", "an earlier"])
 async def test_past_the_cutoff_the_wait_keeps_a_pass_taken_over_from_a_try_begun_before_it(
-    conn: Session, db
+    conn: Session, db, image
 ):
     """P's Brief claimed before the cutoff by a try whose `serve` then died: taken over after
     the cutoff once its claim lapsed, the try goes on as the same attempt, begun before the
-    cutoff, so the parent still waits for it (PR #210, the review after bot round 1, item 1)."""
+    cutoff, so the parent still waits for it (PR #210, the review after bot round 1, item 1).
+    A claim by an image before `attempt_at` began the attempt at its `tried_at` (the fix check
+    on f3e5a921)."""
     parent, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
     await due_tonight(conn)
     assert (await decided(db, pid)).claimed is not None
     cutoff = datetime.now(UTC)
     await conn.execute(
-        "UPDATE fulltext_passes SET lease_until = now() - interval '1 second' WHERE id = %s", (pid,)
+        "UPDATE fulltext_passes SET lease_until = now() - interval '1 second', "
+        "attempt_at = CASE WHEN %s THEN attempt_at END WHERE id = %s",
+        (image == "this", pid),
     )
     assert (await decided(db, pid)).claimed is not None  # taken over after the cutoff
     assert isinstance(await looked(db, parent, run_id, cutoff), Wait)
@@ -974,8 +981,8 @@ async def test_past_the_cutoff_the_wait_leaves_a_pass_whose_new_attempt_began_af
 async def test_a_pass_reclaimed_after_its_claim_lapsed_is_held_by_its_new_claim(conn: Session, db):
     """A served `litwatch fulltext` command claims P's Brief whose earlier claim, made long
     ago, lapsed with a hard stop: its claim is a fresh one, of a lease's length, so neither
-    the pass's own item nor the nightly's take-back takes it over as an abandoned batch claim,
-    and the command records its answer. Its attempt began with the claim before (`attempt_at`)
+    the pass's own item nor the nightly's take-back, both looking while the command reads the
+    text, takes it over as an abandoned batch claim, and the command writes the Brief
     (PR #210, the fix check after the review after bot round 1)."""
     _, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
@@ -986,20 +993,32 @@ async def test_a_pass_reclaimed_after_its_claim_lapsed_is_held_by_its_new_claim(
         "WHERE id = %s",
         (pid,),
     )
-    async with db.write("test: the command claims") as unit:
-        (c,) = await fulltext_store.claim(unit, LEASE, 1, pass_id=pid)
-    found = await decided(db, pid)
-    assert found.claimed is None and found.held_until == c.lease_until
-    async with db.write("test: the night's take-back", taxonomy="shared") as unit:
-        assert await fulltext_store.take_back(unit, LEASE, run_id) == 0
-    async with db.write("test: the command records") as unit:
-        assert await fulltext_store.held(unit, c)
-    (row,) = await rows(
-        conn,
-        "SELECT attempt_at < now() - interval '1 hour' AS kept FROM fulltext_passes WHERE id = %s",
-        pid,
-    )
-    assert row["kept"]
+    fake, looked_meanwhile = briefs.ready(FakeArchive()), []
+
+    async def reading(request: httpx.Request) -> httpx.Response:
+        if not looked_meanwhile:  # claimed by the command, not recorded yet
+            found = await decided(db, pid)
+            async with db.write("test: the night's take-back", taxonomy="shared") as unit:
+                taken_back = await fulltext_store.take_back(unit, LEASE, run_id)
+            looked_meanwhile.append((found.claimed, found.held_until is not None, taken_back))
+        return fake.handle(request)
+
+    archive = ArchiveClient("http://archive.test", "archive-token", http=mock(reading))
+    s = commands.Serving(db, briefs.CONFIG, briefs.Writer().gate(briefs.CONFIG), archive)
+    item = await submit(db, command("fulltext"), "the command", scope={"limit": None, "wait": 0})
+    taken = await take(WorkGate(db), [command("fulltext").kind])
+    assert taken is not None and taken.id == item.id
+
+    class Out:
+        async def data(self, data: Any) -> None:
+            pass
+
+    with working(Work(taken)):
+        done = await commands._fulltext(s, taken, cast(Any, Out()))
+    assert looked_meanwhile == [(None, True, 0)]
+    assert done.result == [{"data": {"briefs_written": 1}}]
+    (b,) = await rows(conn, "SELECT pass_id, text FROM briefs")
+    assert (b["pass_id"], b["text"]) == (pid, briefs.BRIEF)
 
 
 # -- V3: a mixed night, against the base's rules ---------------------------------------------------
