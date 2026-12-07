@@ -202,6 +202,17 @@ Built between milestones, on whatever structure exists then.
   the control needs a UI decision. Moved here from A1 (2026-11-17), beside Calibrate's corrections, then out of A3
   with them (A3's spec, Q1).
 
+- **The re-run offer reads keyword matches it may not need.** Every offer (a topic's or a class's) works out all
+  four scopes, keywords included, by running each keyword's regex over 90 days of titles and abstracts in Python
+  (`store/quality.py` `_keyword_hits`): about 3.6 s of a ~4 s offer on a production copy, and the editor reads the
+  offer again every 2 s while papers re-sort. Work out the keyword scope only when it is ticked, and have the poll
+  read only the `resorting` flag until it clears (A3 P5's V6, 2026-12-07; `main`'s since the offer was built).
+- **A small ceiling stops a re-run early.** A call reserves its route's bound against the job's ceiling before it is
+  sent; a judge whose model has no price bound is reserved at the dearest fallback's (about $0.35 a call on
+  2026-12-07), so under $0.50 one judging fits at a time and under $0.35 none, and a class re-run stopped at its
+  ceiling having spent $0.15 of $0.50 (A3 P5's V6). Calls a stop cuts off keep counting at what they reserved. Give
+  every routed model a price bound, or reserve from recent spend.
+
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").
 
