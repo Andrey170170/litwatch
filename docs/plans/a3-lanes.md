@@ -713,6 +713,10 @@ section 6's leases).
   holds Run, turns Not now into Close (it keeps no re-run then), and reads the offer again every two seconds until
   it clears; a depth edit's save line says topic pages and rarity follow the new depth as its papers re-sort.
 - A pass's preflight settle (`fulltext.judged`) of a paper still queued records its changes as the taxonomy's.
+  Any other change of a paper still queued (the owner's word, a re-run's verdict, intake, Process) settles the
+  edit's transition with its own, under its own cause and job, so a Focus Brief the edit wanted can be a re-run's
+  background pass. The papers end settled as they would have; only attribution differs, in the seconds before
+  their chunk. The owner accepted this (2026-12-07) over consuming the queue at every change's start.
 - Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
 
 ## Rolling back from P3
