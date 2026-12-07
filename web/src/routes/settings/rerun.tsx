@@ -9,6 +9,9 @@ import { ceilingOf, dayIn, FIRST_SCOPES, type RerunScope, runLabel, SCOPES } fro
 import { usd } from "@/lib/settings";
 import { Failed } from "./parts";
 
+// How often the offer is read again while the topic's papers re-sort.
+const RESORT_POLL = 2000;
+
 export function RerunOffer({ slug, line, onDone }: { slug: string; line: string; onDone: () => void }) {
   const zone = useQuery(scheduleQuery).data?.zone;
   const [scopes, setScopes] = useState<RerunScope[]>(FIRST_SCOPES);
@@ -22,6 +25,8 @@ export function RerunOffer({ slug, line, onDone }: { slug: string; line: string;
   const offer = useQuery({
     ...rerunOfferQuery(slug, scopes, dated ? range.since : null, dated ? range.until : null),
     placeholderData: (previous) => previous,
+    // While the save's papers re-sort, the counts read their old standing: read again until they are done.
+    refetchInterval: (q) => (q.state.data?.resorting ? RESORT_POLL : false),
   });
   const run = useRerun();
   const o = offer.data;
@@ -35,10 +40,12 @@ export function RerunOffer({ slug, line, onDone }: { slug: string; line: string;
     );
   // Run and Not now need a scope that names some paper (the counts read for the ticks shown, not ones cached
   // before the save while they are read again or after that read failed) and a ceiling; with none named, Not now
-  // only puts the offer away.
-  const read = !!o && offer.isSuccess && offer.fetchStatus === "idle" && !run.isPending;
+  // only puts the offer away. While the topic's papers re-sort, the counts are not final: Run waits for them, and Not
+  // now only puts the offer away.
+  const resorting = !!o?.resorting;
+  const read = !!o && offer.isSuccess && offer.fetchStatus === "idle" && !run.isPending && !resorting;
   const ready = read && o.papers > 0 && ceiling != null;
-  const empty = read && o.papers === 0;
+  const empty = (read && o.papers === 0) || resorting;
   return (
     <div className="offer">
       <div className="oh">{line}</div>
@@ -70,6 +77,7 @@ export function RerunOffer({ slug, line, onDone }: { slug: string; line: string;
         );
       })}
       <Failed q={offer} what="the re-run's counts" />
+      {resorting && <div className="ofn">Re-sorting the topic's papers: the counts are read again once it is done.</div>}
       {o && o.missing.length > 0 && <div className="ofn">No estimate: {o.missing.join(", ")} has no calls to go by yet.</div>}
       {o && o.unpriced.length > 0 && <div className="ofn">No price bound, so not sent under a ceiling: {o.unpriced.join("; ")}.</div>}
       <div className="nact">

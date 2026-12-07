@@ -1106,7 +1106,8 @@ export interface paths {
          *     yet is not made again: Run goes on with one not run, under the new ceiling; else the one
          *     found answers only as asked, under its ceiling, queued or running for Run, not run for
          *     Not now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs
-         *     jobs. Answers with the Jobs page's groups.
+         *     jobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as
+         *     its scopes would read their old standing. Answers with the Jobs page's groups.
          */
         post: operations["rerun_api_jobs_reruns_post"];
         delete?: never;
@@ -3104,7 +3105,9 @@ export interface components {
          *     paper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of
          *     them counted once. `missing` are the roles with no calls to estimate by; `unpriced` the
          *     models (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`
-         *     is the one offered, in USD.
+         *     is the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle
+         *     again after a taxonomy edit, so the counts are not final and the re-run is refused until
+         *     they have.
          */
         RerunOffer: {
             topic: components["schemas"]["JobTopic"];
@@ -3126,6 +3129,11 @@ export interface components {
             unpriced: string[];
             /** Ceiling */
             ceiling: number;
+            /**
+             * Resorting
+             * @default false
+             */
+            resorting: boolean;
         };
         /**
          * RerunScopeRow
@@ -6736,7 +6744,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6797,7 +6805,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
+            /** @description The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs */
             409: {
                 headers: {
                     [name: string]: unknown;

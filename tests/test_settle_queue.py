@@ -1,7 +1,8 @@
 """The settle queue (docs/plans/a3-lanes.md, "A settle queue for taxonomy edits", P4): a taxonomy
 edit commits at once with its papers queued, and the `settle` item settles them in chunks, each
 against the newest tree; a second edit drops nothing; a failing chunk is tried again, and shown
-to the owner from its fifth failure in a row; the CLI's import drains the queue itself."""
+to the owner from its fifth failure in a row, and a failure is never left without an open item;
+the CLI's import drains the queue itself."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -9,12 +10,13 @@ from datetime import timedelta
 from typing import Any, LiteralString
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from litwatch.core import Cause, Depth, Fit, Status, Taxonomy, Verdict
 from litwatch.core.work import SETTLE, SETTLE_KEY, WorkItem
 from litwatch.feedback import resort, word
 from litwatch.gates.database import DatabaseGate
-from litwatch.gates.work import Done, Later, WorkGate
+from litwatch.gates.work import Done, Later, TryAgain, WorkGate
 from litwatch.seeds import dump_taxonomy
 from litwatch.store import papers as papers_store
 from litwatch.store import settle as settle_store
@@ -80,6 +82,14 @@ async def settle_items(conn: Session) -> list[dict[str, Any]]:
             (SETTLE.kind,),
         )
     ).fetchall()
+
+
+async def the_item(gate: DatabaseGate) -> WorkItem:
+    """The latest `settle` item."""
+    async with gate.read("test: the settle item") as unit:
+        found = await work_store.find(unit, SETTLE.kind, SETTLE_KEY)
+    assert found is not None
+    return found
 
 
 def settled(conn: Session) -> Callable[[], Awaitable[bool]]:
@@ -190,15 +200,9 @@ async def test_a_failing_chunk_is_tried_again_and_shown_to_the_owner_from_its_fi
     )
     await edit(seeded, AREA)
 
-    async def item() -> WorkItem:
-        async with gate.read("test: the settle item") as unit:
-            found = await work_store.find(unit, SETTLE.kind, SETTLE_KEY)
-        assert found is not None
-        return found
-
     def failed(n: int) -> Callable[[], Awaitable[bool]]:
         async def check() -> bool:
-            found = await item()
+            found = await the_item(gate)
             return found.state == "pending" and found.scope.get("failures") == n
 
         return check
@@ -209,10 +213,10 @@ async def test_a_failing_chunk_is_tried_again_and_shown_to_the_owner_from_its_fi
 
     async with serving(WorkGate(gate), {SETTLE.kind: resort.SettleWorker(gate, RULES)}):
         await until(failed(4), "four failures in a row")
-        assert resort.failing(await item()) is None
+        assert resort.failing(await the_item(gate)) is None
         await due_now()
         await until(failed(5), "a fifth")
-        shown = resort.failing(await item())
+        shown = resort.failing(await the_item(gate))
         assert shown is not None
         assert (shown["failures"], shown["error"]) == (5, "ValueError: a settle that fails")
         assert len(await queued(seeded)) == 5  # still re-sorting
@@ -221,7 +225,78 @@ async def test_a_failing_chunk_is_tried_again_and_shown_to_the_owner_from_its_fi
         await until(settled(seeded), "the queue settled")
     (ended,) = await settle_items(seeded)
     assert ended["outcome"] == "done" and ended["scope"]["failures"] == 0
-    assert resort.failing(await item()) is None
+    assert resort.failing(await the_item(gate)) is None
+
+
+async def test_any_error_is_recorded_and_a_failure_not_recorded_is_tried_again(
+    seeded: Session, gate: DatabaseGate, monkeypatch
+):
+    """The error is kept as a column takes it (`store.text.stored`), a NUL included; a failure
+    whose record cannot be written asks the gate to try the item again (`TryAgain`), rather
+    than end it with its papers still queued."""
+
+    async def failing_settle(*args, **kwargs):
+        raise ValueError("a\x00b")
+
+    monkeypatch.setattr(word, "settle_many", failing_settle)
+    await edit(seeded, AREA)
+    worker = resort.SettleWorker(gate, RULES)
+    assert isinstance(await worker(await the_item(gate)), Later)
+    assert (await the_item(gate)).scope["error"] == "ValueError: a\ufffdb"
+
+    async def unwritable(*args, **kwargs):
+        raise RuntimeError("the record lost")
+
+    monkeypatch.setattr(work_store, "merge_scope", unwritable)
+    with pytest.raises(TryAgain):
+        await worker(await the_item(gate))
+
+
+async def test_a_chunk_commits_its_papers_and_the_cleared_failures_together(
+    seeded: Session, gate: DatabaseGate, monkeypatch
+):
+    """A chunk after failures clears them in the unit that settles it: one whose clearing
+    fails leaves its papers queued with the failures kept, never the papers settled with the
+    failures still on the item."""
+    await edit(seeded, AREA)
+    scope = {"failures": 5, "error": "ValueError: no", "failed_at": "2026-12-07T10:00:00+00:00"}
+    await seeded.execute(
+        "UPDATE work_items SET scope = scope || %s WHERE kind = 'settle'", (Jsonb(scope),)
+    )
+
+    async def unwritable(*args, **kwargs):
+        raise RuntimeError("no write")
+
+    monkeypatch.setattr(work_store, "merge_scope", unwritable)
+    with pytest.raises(TryAgain):
+        await resort.SettleWorker(gate, RULES)(await the_item(gate))
+    assert len(await queued(seeded)) == 5
+    assert (await the_item(gate)).scope["failures"] == 5
+
+
+async def test_the_sweep_opens_an_item_for_a_queue_left_without_one_and_keeps_an_open_ones_time(
+    seeded: Session, gate: DatabaseGate
+):
+    """As `serve` starts: nothing queued, no item; papers queued with none open (a crash, a
+    rollback), one; one open, kept as it is, its backoff included."""
+    worker = resort.SettleWorker(gate, RULES)
+    await worker.sweep()
+    assert await settle_items(seeded) == []
+    await edit(seeded, AREA)
+    await seeded.execute(
+        "UPDATE work_items SET state = 'ended', outcome = 'failed', ended_at = now() "
+        "WHERE kind = 'settle'"
+    )
+    await worker.sweep()
+    assert [i["state"] for i in await settle_items(seeded)] == ["ended", "pending"]
+    await seeded.execute(
+        "UPDATE work_items SET not_before = now() + interval '1 hour' "
+        "WHERE kind = 'settle' AND state <> 'ended'"
+    )
+    waiting = (await the_item(gate)).not_before
+    await worker.sweep()
+    assert [i["state"] for i in await settle_items(seeded)] == ["ended", "pending"]
+    assert (await the_item(gate)).not_before == waiting
 
 
 async def test_the_cli_import_settles_what_it_queued_itself(seeded: Session, tmp_path, monkeypatch):

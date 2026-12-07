@@ -2982,7 +2982,7 @@
             "description": "No such topic"
           },
           "409": {
-            "description": "The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
+            "description": "The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
           },
           "422": {
             "description": "Validation Error",
@@ -3000,7 +3000,7 @@
     "/api/jobs/reruns": {
       "post": {
         "summary": "Rerun",
-        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now; it grades them under the topic's version now (D3),\nand fails should the topic be edited before its grading is done. The same re-run not ended\nyet is not made again: Run goes on with one not run, under the new ceiling; else the one\nfound answers only as asked, under its ceiling, queued or running for Run, not run for\nNot now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs\njobs. Answers with the Jobs page's groups.",
+        "description": "Run the offer's re-run now (`run`), or keep it under Not run (Not now). Its papers are\nthose of its scopes as they stand now; it grades them under the topic's version now (D3),\nand fails should the topic be edited before its grading is done. The same re-run not ended\nyet is not made again: Run goes on with one not run, under the new ceiling; else the one\nfound answers only as asked, under its ceiling, queued or running for Run, not run for\nNot now (409 otherwise, saying where it is). Run needs the schedule on, whose worker runs\njobs; neither runs while the topic's papers re-sort after an edit (409, `RESORTING`), as\nits scopes would read their old standing. Answers with the Jobs page's groups.",
         "operationId": "rerun_api_jobs_reruns_post",
         "requestBody": {
           "content": {
@@ -3033,7 +3033,7 @@
             "description": "No such topic"
           },
           "409": {
-            "description": "The topic is not active, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
+            "description": "The topic is not active, its papers are still re-sorting, the scopes name no paper, the same re-run stands otherwise than asked, or no worker runs"
           },
           "422": {
             "description": "Validation Error",
@@ -8059,6 +8059,11 @@
           "ceiling": {
             "type": "number",
             "title": "Ceiling"
+          },
+          "resorting": {
+            "type": "boolean",
+            "title": "Resorting",
+            "default": false
           }
         },
         "type": "object",
@@ -8069,7 +8074,7 @@
           "ceiling"
         ],
         "title": "RerunOffer",
-        "description": "The re-run offer after a topic edit (DESIGN.md, the re-run offer): each scope with its\npaper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of\nthem counted once. `missing` are the roles with no calls to estimate by; `unpriced` the\nmodels (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`\nis the one offered, in USD."
+        "description": "The re-run offer after a topic edit (DESIGN.md, the re-run offer): each scope with its\npaper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of\nthem counted once. `missing` are the roles with no calls to estimate by; `unpriced` the\nmodels (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`\nis the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle\nagain after a taxonomy edit, so the counts are not final and the re-run is refused until\nthey have."
       },
       "RerunScopeRow": {
         "properties": {

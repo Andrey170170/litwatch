@@ -828,6 +828,30 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Not now" })).toBeDisabled();
   });
 
+  it("waits for the topic's papers to re-sort before it offers a re-run, even one that counts none yet", async () => {
+    viewport(true);
+    const after = { ...topic, interests: "Sparse circuits" };
+    let reads = 0;
+    const offer = { topic: { slug: "mi", name: "Mech interp", revision: 2 }, rows: [], estimate: null, missing: [], unpriced: [], ceiling: 5 };
+    scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": tree,
+      "GET /api/settings/topics/mi/keywords": { circuit: 4 },
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/topics/mi": { topic: after, resorting: 12 },
+      "GET /api/jobs/reruns/offer": () => (++reads === 1 ? { ...offer, papers: 0, resorting: true } : { ...offer, papers: 12, resorting: false }),
+    });
+    renderApp("/settings/topics/mi");
+    await userEvent.type(await screen.findByRole("textbox", { name: "Interests" }), "Sparse circuits");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Re-sorting the topic's papers/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
+    // Read again once re-sorted: the counts are final, and Run goes.
+    expect(await screen.findByRole("button", { name: "Run · 12 papers" }, { timeout: 4000 })).toBeEnabled();
+    expect(screen.queryByText(/Re-sorting the topic's papers/)).not.toBeInTheDocument();
+  });
+
   it("keeps a re-run under Not run with Not now, and sends a date range when ticked", async () => {
     viewport(true);
     const after = { ...topic, interests: "Sparse circuits" };

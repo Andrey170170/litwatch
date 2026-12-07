@@ -18,6 +18,7 @@ from litwatch.core.work import DELIVERY, NIGHTLY, NIGHTLY_COMMAND, SETTLE, STEPS
 from litwatch.events import dispatch
 from litwatch.events import worker as delivery_worker
 from litwatch.events.worker import DeliveryWorker
+from litwatch.feedback.resort import SettleWorker
 from litwatch.gates.database import outside_unit
 from litwatch.gates.work import WorkGate
 from litwatch.integrations.deep import Deep, DeepClient
@@ -779,6 +780,12 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
 
     monkeypatch.setattr(WorkGate, "run", run)
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    settle_swept = []
+
+    async def settle_sweep(worker):
+        settle_swept.append(worker)  # no database here
+
+    monkeypatch.setattr(SettleWorker, "sweep", settle_sweep)
     monkeypatch.setattr(app_module, "_relevel", sweep)  # no database here either
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.
@@ -795,6 +802,7 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
     ]
     assert list(served[outbox.DELIVERY].loaded.values()) == [recorder]
     assert given == {outbox.DELIVERY: [recorder.name]}  # its own integrations' turns alone
+    assert settle_swept == [served[SETTLE.kind]]  # an item for what is queued, before the gate
     assert deep.client.http.is_closed and closed == ["recorder"]
 
 
@@ -821,6 +829,7 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
         pass  # no database here
 
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
+    monkeypatch.setattr(SettleWorker, "sweep", relevel)  # no database here
     monkeypatch.setattr(app_module, "_relevel", relevel)
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.

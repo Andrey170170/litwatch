@@ -701,6 +701,16 @@ section 6's leases).
   still answers 204.
 - `litwatch taxonomy settle` drains the queue in the command (`word.drain`), as the import does after it commits:
   for V5's copy, and for the rollback below.
+- Round 1 of review: a failure's error is kept as a text column takes it (`store.text.stored`), and a failure that
+  cannot be recorded gives the item back (`TryAgain`); as it starts, `serve` makes sure an item is open while papers
+  are queued (`SettleWorker.sweep`, through `ensure`, so an open item keeps its backoff); a chunk clears the
+  failures in the unit that settles it, and the stats report them only while papers are queued.
+- A paper still queued is no candidate for a digest written meanwhile (`store.digests._RESORTING`, in the
+  candidates' statement): it stays due, and the next digest takes it once settled.
+- The re-run offer says when papers of the topic's subtree are still queued (`resorting`, read in the scopes'
+  snapshot), and the re-run's POST is refused then (409); today's editor shows it, even with no paper counted yet,
+  holds Run, lets Not now only put the offer away, and reads the offer again every two seconds until it clears.
+- A pass's preflight settle (`fulltext.judged`) of a paper still queued records its changes as the taxonomy's.
 - Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
 
 ## Rolling back from P3
@@ -814,13 +824,17 @@ and the upgrade again with a re-run queued.
 The image before P4 has no settle queue and does not serve `settle` items: its taxonomy edits settle inline. Papers
 P4 left queued would stay unsettled, so the queue is drained before switching. With P4's `serve` stopped (so no
 edit commits after), drain it with a one-off container of P4's image, which settles what is left and prints how
-many it re-sorted; then check it is empty:
+many it re-sorted; then end the open `settle` item, only once the queue is empty, so the image before does not
+count it against the owner lane (it neither runs nor takes back a kind it does not know); the second command says
+how many it ended:
 
 ```sh
 dc run --rm --no-deps litwatch taxonomy settle
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 -c "UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false WHERE kind = 'settle' AND state <> 'ended' AND NOT EXISTS (SELECT 1 FROM settle_queue)"
 dc exec -T litwatch-db psql -U litwatch -d litwatch -Atc "SELECT count(*) FROM settle_queue"
 ```
 
-The table and migration 0061 stay; an open `settle` item the image before leaves alone, and on an upgrade again it
-runs, finds the queue empty and ends. The rehearsal (on a sandbox) queues a Field-sized edit under P4, stops `serve`
-mid-drain, runs the two commands, starts the image before, and upgrades again.
+The last must print 0; otherwise run the three again. The table and migration 0061 stay; on an upgrade again,
+`serve` submits a `settle` item as it starts if anything is queued. The rehearsal (on a sandbox) queues a
+Field-sized edit under P4, stops `serve` mid-drain, runs the three commands, starts the image before, and upgrades
+again.

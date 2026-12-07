@@ -130,7 +130,8 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     workers[NIGHTLY_COMMAND.kind] = nightly.worker(db, config, models, archived=archived)
     workers[NIGHTLY.kind] = scheduler.nightly_worker(db, config, models, archived=archived)
     # Settling what taxonomy edits queued, whatever the schedule: an edit is the owner's.
-    workers[SETTLE.kind] = SettleWorker(db, word.rules(config))
+    settling = workers[SETTLE.kind] = SettleWorker(db, word.rules(config))
+    swept.append(settling.sweep)
     if enabled:
         schedule = scheduler.ScheduleWorker(db, config)
         job_worker = JobWorker(db, config, models, archive)

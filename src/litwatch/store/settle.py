@@ -42,6 +42,14 @@ async def first(unit: ReadUnit, n: int) -> list[str]:
     return [r["paper_id"] for r in rows]
 
 
+async def queued(unit: ReadUnit, paper_id: str) -> bool:
+    """Whether the paper waits in the queue (by its primary key)."""
+    row = await (
+        await unit.execute("SELECT 1 FROM settle_queue WHERE paper_id = %s", (paper_id,))
+    ).fetchone()
+    return row is not None
+
+
 async def take(unit: WriteUnit, paper_ids: list[str]) -> list[str]:
     """Delete the rows of those of the papers still queued, in the unit that settles them, and
     return them in id order: settled and deleted commit together."""

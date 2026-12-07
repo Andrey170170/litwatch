@@ -506,10 +506,11 @@ async def queue(unit: WriteUnit, reached: Mapping[str, Collection[str]]) -> int:
     return queued
 
 
-async def settle_queued(db: DatabaseGate, rules: Rules) -> int:
+async def settle_queued(db: DatabaseGate, rules: Rules, *, clear: int | None = None) -> int:
     """Settle the first `CHUNK` queued papers (`store.settle`) for the taxonomy, in a write
     unit of their own holding the taxonomy lock shared and their locks, deleting their rows in
-    it: the tree read is the newest, as no edit commits beside the unit. Returns how many it
+    it: the tree read is the newest, as no edit commits beside the unit. `clear` is the `settle`
+    item whose failures in a row it clears in that unit (`feedback.resort`). Returns how many it
     found queued: `CHUNK` when more may wait."""
     async with db.read("settle queue: next") as unit:
         found = await settle_store.first(unit, CHUNK)
@@ -517,6 +518,10 @@ async def settle_queued(db: DatabaseGate, rules: Rules) -> int:
         async with db.write("settle queue", taxonomy="shared", papers=found) as unit:
             taken = await settle_store.take(unit, found)
             await settle_many(unit, taken, cause=Cause.TAXONOMY, rules=rules)
+            if clear is not None:
+                await work_store.merge_scope(
+                    unit, clear, {"failures": 0, "error": None, "failed_at": None}
+                )
     return len(found)
 
 

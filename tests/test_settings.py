@@ -91,7 +91,7 @@ async def test_a_topic_edit_applies_forward_and_a_depth_change_settles_its_paper
 
 async def test_the_taxonomy_stats_show_a_settling_that_keeps_failing(client, conn: Session):
     """From its fifth failure in a row, the settling of what edits queued is shown to the owner
-    with its error; before, nothing is."""
+    with its error, while papers are queued; before, nothing is."""
 
     async def failing() -> dict | None:
         return (await client.get("/api/settings/taxonomy/stats")).json()["resort_failing"]
@@ -108,6 +108,8 @@ async def test_the_taxonomy_stats_show_a_settling_that_keeps_failing(client, con
             if shown
             else None
         )
+    await conn.execute("DELETE FROM settle_queue")  # drained without the item: nothing failing
+    assert await failing() is None
 
 
 async def test_a_class_not_followed_can_be_followed(client):

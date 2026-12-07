@@ -20,10 +20,14 @@ from litwatch.config import Config, Models, RoleConfig
 from litwatch.core import (
     FAILED_RUNS,
     Cause,
+    Depth,
     Fit,
     Label,
     LabelOrigin,
     LabelValue,
+    Reaction,
+    ReactionReason,
+    ReactionValue,
     Status,
     Verdict,
 )
@@ -612,6 +616,25 @@ async def test_a_pass_its_paper_stopped_qualifying_for_is_dropped_at_claim_with_
     fake, writer = ready(FakeArchive()), Writer()
     assert await work(db, fake, writer) == {"fulltext_dropped": 1}
     assert (writer.asked, fake.jobs, await passes(db)) == ([], [], [])
+
+
+async def test_a_pass_whose_paper_an_edit_queued_is_dropped_for_the_taxonomy(db: Session):
+    """An Area must-read with a *Wrong topic* thumb, which only a Focus topic heeds, has its
+    weight re-check queued; FAITH moved to Focus, its papers queued and not yet settled, the
+    claim's settle applies the edit before the paper's chunk: the thumb takes the paper out,
+    the pass is dropped, and the change is recorded as the taxonomy's."""
+    area = TREE.following(FAITH.model_copy(update={"depth": Depth.AREA, "rubric": None}))
+    await settling.save_taxonomy(db, area)
+    await analysed(db, "solid")
+    await graded(db, "central")
+    thumb = Reaction(
+        paper_id=P.id, topic=FAITH.slug, value=ReactionValue.DOWN, reason=ReactionReason.WRONG_TOPIC
+    )
+    await settling.react(db, thumb)
+    async with Bridge(db).write("test: the edit", taxonomy="exclusive") as unit:
+        await word.save_taxonomy(unit, TREE)  # queued, not yet settled
+    assert await work(db, ready(FakeArchive()), Writer()) == {"fulltext_dropped": 1}
+    assert (await events(db, "grade.changed"))[-1]["cause"] == "taxonomy"
 
 
 async def test_a_pass_wanted_for_another_reason_at_claim_runs_on_its_next_claim(db: Session):

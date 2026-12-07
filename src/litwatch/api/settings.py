@@ -102,7 +102,9 @@ async def taxonomy_stats(request: Request, db: Db) -> TaxonomyStats:
         revisions = await quality.topic_revisions(unit)
         resorting = await settle_store.resorting(unit)
         settling = await work_store.open_item(unit, SETTLE.kind, SETTLE_KEY)
-    failing = resort.failing(settling)
+    # The failures only while papers are queued: a queue drained without the item (the CLI's
+    # `taxonomy settle`) leaves nothing failing.
+    failing = resort.failing(settling) if resorting else None
     return TaxonomyStats(
         members=members,
         thresholds=_thresholds(request, tree),
