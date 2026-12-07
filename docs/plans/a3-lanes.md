@@ -705,11 +705,13 @@ section 6's leases).
   cannot be recorded gives the item back (`TryAgain`); as it starts, `serve` makes sure an item is open while papers
   are queued (`SettleWorker.sweep`, through `ensure`, so an open item keeps its backoff); a chunk clears the
   failures in the unit that settles it, and the stats report them only while papers are queued.
-- A paper still queued is no candidate for a digest written meanwhile (`store.digests._RESORTING`, in the
-  candidates' statement): it stays due, and the next digest takes it once settled.
+- A paper still queued is no candidate for a digest written meanwhile, daily or weekly
+  (`store.digests._RESORTING`, in the candidates' statement): it stays due, and the next digest takes it once
+  settled.
 - The re-run offer says when papers of the topic's subtree are still queued (`resorting`, read in the scopes'
   snapshot), and the re-run's POST is refused then (409); today's editor shows it, even with no paper counted yet,
-  holds Run, lets Not now only put the offer away, and reads the offer again every two seconds until it clears.
+  holds Run, turns Not now into Close (it keeps no re-run then), and reads the offer again every two seconds until
+  it clears; a depth edit's save line says topic pages and rarity follow the new depth as its papers re-sort.
 - A pass's preflight settle (`fulltext.judged`) of a paper still queued records its changes as the taxonomy's.
 - Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
 

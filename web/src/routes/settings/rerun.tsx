@@ -87,7 +87,7 @@ export function RerunOffer({ slug, line, onDone }: { slug: string; line: string;
         </label>
         <span className="sp" />
         <button className="btn" disabled={!ready && !empty} onClick={() => (empty ? onDone() : send(false))}>
-          Not now
+          {resorting ? "Close" : "Not now"}
         </button>
         <button className="btn pri" disabled={!ready} title={ceiling == null ? "The ceiling is an amount in dollars" : undefined} onClick={() => send(true)}>
           {runLabel(o)}

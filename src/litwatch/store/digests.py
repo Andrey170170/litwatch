@@ -316,10 +316,12 @@ async def of_week(
     announced by the week's Sunday that its published daily digests covered, up to the day it
     is written (`through`; the Monday after when not given, its daily written the same night,
     before the weekly; a later day for a weekly a withheld night left, D8), and no weekly digest
-    of it has, as they stand now and still eligible. A paper that became due late in the week
-    is in it; one whose daily digest failed until after it is in the next."""
+    of it has, as they stand now and still eligible, and none still to settle again after a
+    taxonomy edit (`_RESORTING`), whose standing is not final yet. A paper that became due late
+    in the week is in it; one whose daily digest failed until after it is in the next."""
     sunday = monday + timedelta(days=6)
-    which = f"""p.announced BETWEEN %(first)s AND %(sunday)s AND NOT {_COVERED} AND EXISTS (
+    which = f"""p.announced BETWEEN %(first)s AND %(sunday)s AND NOT {_COVERED}
+      AND NOT {_RESORTING} AND EXISTS (
         SELECT 1 FROM digest_papers dp JOIN digests d ON d.id = dp.digest_id
         WHERE dp.paper_id = p.id AND d.topic = %(topic)s AND d.period = 'day'
           AND d.state = 'written' AND d.day <= %(after)s AND dp.role <> 'updated')"""

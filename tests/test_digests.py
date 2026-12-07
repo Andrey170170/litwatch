@@ -170,6 +170,29 @@ async def test_a_paper_still_re_sorting_after_an_edit_is_not_due_until_settled(d
     assert await shown(db, FAITH.slug, "day", TUE) == ("nothing_new", [])
 
 
+async def test_a_weekly_written_while_its_daily_paper_re_sorts_leaves_it_out(db: Session):
+    """A Focus daily lists the paper; the topic moved to Area, a *Wrong topic* thumb given
+    there (which only a Focus topic heeds), and back to Focus, the restore not yet settled: the
+    weekly written meanwhile reads no stale standing, and leaves the paper out."""
+    w = Writer()
+    await focus(db, P, "related")
+    await listed(db, TUE, P)
+    await day(db, w, TUE)
+    assert (await shown(db, FAITH.slug, "day", TUE))[1] == [(P.id, "listed")]
+    await settling.save_taxonomy(db, TREE.following(FAITH.model_copy(update=AREA_FAITH)))
+    thumb = Reaction(
+        paper_id=P.id,
+        topic=FAITH.slug,
+        value=ReactionValue.DOWN,
+        reason=ReactionReason.WRONG_TOPIC,
+    )
+    await settling.react(db, thumb)
+    async with Bridge(db).write("test: the restore", taxonomy="exclusive") as unit:
+        await word.save_taxonomy(unit, TREE)  # queued, not yet settled
+    await week(db, w, MON)
+    assert P.id not in [p for p, _ in (await shown(db, FAITH.slug, "week", MON))[1]]
+
+
 async def test_a_late_paper_is_in_the_next_daily_with_its_own_listing_day(db: Session):
     """Graded after Tuesday's digest (its grading failed that night), P is due on Wednesday."""
     w = Writer()

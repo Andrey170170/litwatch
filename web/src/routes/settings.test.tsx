@@ -846,9 +846,11 @@ describe("Settings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/Re-sorting the topic's papers/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
-    // Read again once re-sorted: the counts are final, and Run goes.
+    // It keeps no re-run then: Close only puts the offer away.
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+    // Read again once re-sorted: the counts are final, and Run and Not now go.
     expect(await screen.findByRole("button", { name: "Run · 12 papers" }, { timeout: 4000 })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
     expect(screen.queryByText(/Re-sorting the topic's papers/)).not.toBeInTheDocument();
   });
 
