@@ -1580,43 +1580,6 @@ async def test_a_failed_weekly_written_again_recaps_the_dailies_up_to_the_night(
     assert state == "written" and sorted(p for p, _ in papers) == sorted([Q.id, R.id])
 
 
-async def test_a_night_writes_every_weekly_a_topic_is_missing_up_to_three(db: Session, gate):
-    """The Focus topic's newest published weekly is five weeks old (two withheld Mondays, a
-    re-run spanning two more): the next Tuesday's night writes the three last full weeks'
-    weeklies, oldest first, the week before's with Friday's Q, which the weeks after would
-    not cover; a topic with no published weekly gets the last full week's alone (review round
-    3 of P3e, item 4)."""
-    friday, last_week, monday = (
-        MON - timedelta(days=3),
-        MON - timedelta(days=7),
-        MON + timedelta(days=7),
-    )
-    for p in (P, Q, R, S):
-        await focus(db, p, "central")
-        await in_write(db, verdicts.passed, [(p.id, 1)])  # no grading left
-    w = Writer()
-    await listed(db, friday, Q)
-    await day(db, w, friday)
-    await db.execute(
-        "INSERT INTO digests (topic, period, day, state) VALUES (%s, 'week', %s, 'nothing_new')",
-        (FAITH.slug, MON - timedelta(days=28)),
-    )
-    config = Config()
-    tuesday = monday + timedelta(days=1)
-    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=tuesday, night=None)
-    found = await (
-        await db.execute(
-            "SELECT topic, day FROM digests WHERE period = 'week' AND state <> 'failed' "
-            "AND day > %s ORDER BY id",
-            (MON - timedelta(days=28),),
-        )
-    ).fetchall()
-    faith = [r["day"] for r in found if r["topic"] == FAITH.slug]
-    assert faith == [MON - timedelta(days=14), last_week, MON]
-    assert [r["day"] for r in found if r["topic"] == INTERP.slug] == [MON]
-    assert (await shown(db, FAITH.slug, "week", last_week))[1] == [(Q.id, "listed")]
-
-
 async def test_a_weekly_waits_for_a_rerun_of_its_topic_begun_as_the_night_writes(
     db: Session, gate, monkeypatch
 ):

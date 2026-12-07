@@ -338,12 +338,13 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   night failed on, tried again, counts neither way, so a quiet night retrying one stuck paper still writes its
   digests). Otherwise
   the night writes no digests and records none, and ends done with failures naming the step and the share. Its
-  papers stay due, so the next night's dailies carry them; and the nightly writes every weekly a topic is missing,
-  not only on a Monday: those of the full weeks after its newest published weekly up to the last full week, at most
-  three (`DUE_WINDOW`: a paper a weekly left out is lost only once it falls out of the next one's window), oldest
-  first, the last full week's alone for a topic with none, each recapping the dailies up to that night. So withheld
-  weeklies are written by the next night whose judging holds. A topic's weekly waits while a re-run of that topic
-  runs: the nightly skips it, read again as it comes to the weekly, and a later night writes it, still missing. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
+  papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
+  whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
+  judging holds. Written for the first time, a weekly follows that night's daily and recaps the dailies up to it; a
+  failed one is written again before that night's daily, its recap also running to that night. A topic's weekly
+  waits while a re-run of that topic runs: the nightly skips it, read again as it comes to the weekly, and the
+  first night after the re-run ends writes it, as a missing weekly. A paper first shown two or more weeks late, in
+  a week whose weekly was skipped or failed, can miss every weekly: an accepted edge (backlog). Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
   the owner's explicit request and writes from what exists, as today, whatever the last night's judging did. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
@@ -599,8 +600,8 @@ section 6's leases).
   such a pass (its process gone) is the pass's one item's, `store.fulltext.decide`'s `_TAKEABLE`.
 - The digests' wait is a timer (D2): before the digests step the parent reads `digests.waiting`: the open Focus
   Briefs and Area re-checks (`store.digests.waiting_passes`, whenever queued) of the papers each digest the night
-  writes (`digests.tonight`: failed ones again, the daily, the missing weeklies, `digests._missing_weeks`, none of
-  a topic a re-run of it is running, `store.jobs.rerunning`) would take (`digests.selection`, the
+  writes (`digests.tonight`: failed ones again, the daily, a missing weekly, none of a topic a re-run of it is
+  running, `store.jobs.rerunning`) would take (`digests.selection`, the
   writer's own, an Area's papers whose re-check is pending included), each look a turn raising `Wait` for
   `WAIT_TICK` (two minutes) on, never past the cutoff; past it, only those running under a claim made by the cutoff
   (`running_by`), up to the cutoff plus `DRAIN`. The parent's turns take the taxonomy lock shared, as the wait reads
@@ -619,11 +620,11 @@ section 6's leases).
   night's failure stood on as the night took it on, `retried`, counts neither way; `store.runs.judged_shares`). The run's counts keep their per-topic tallies for Runs, and the
   status line names the last run's papers judging failed on (`judging_failed`). Withheld, the night runs no digests step and neither waits nor writes nor records a digest; the run's
   error names each step and its share and "no digests written". The papers stay due for the next night's dailies,
-  and `digests.nightly` writes every topic's missing weeklies on any day, not only a Monday
-  (`digests._missing_weeks`: the full weeks after its newest published weekly, at most three, oldest first), each
-  with its failed ones recapping the dailies up to the night's day, so a withheld weekly is written by the next
-  night whose judging holds; it reads `store.jobs.rerunning` again before each weekly, after the topic's daily, and
-  skips one a re-run of the topic began meanwhile; `digests write` and Write again are unchanged.
+  and `digests.nightly` writes the last full week's weekly of every topic that has none yet on any day, not only a
+  Monday, so a withheld weekly is written by the next night whose judging holds; every weekly it writes, a failed
+  one written again before the daily included, recaps the dailies up to the night's day (`through`); it reads
+  `store.jobs.rerunning` again before each weekly, after the topic's daily, and skips one a re-run of the topic
+  began meanwhile; `digests write` and Write again are unchanged.
 - Re-runs leave alone the papers the open night is still due to grade: while a started nightly's grade step has
   not ended (`store.work.night_grading`), a re-run's grading leaves the papers `grading.due` gives the night for its
   topic (`night`) and those the night has yet to classify (`pending`, `store.classifications.unclassified`).

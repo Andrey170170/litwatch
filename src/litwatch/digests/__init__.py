@@ -23,15 +23,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 
 from litwatch.core import FAILED_RUNS, Cause, Depth, Rarity, Status, Taxonomy, Topic
-from litwatch.core.digests import (
-    DAILY,
-    DUE_WINDOW,
-    PUBLISHED,
-    DigestPeriod,
-    DigestRole,
-    DigestState,
-    marked,
-)
+from litwatch.core.digests import DAILY, PUBLISHED, DigestPeriod, DigestRole, DigestState, marked
 from litwatch.digests import writer
 from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, ReadUnit
@@ -336,11 +328,12 @@ async def tonight(
 ) -> list[tuple[Topic, DigestPeriod, date]]:
     """The digests the night of `today` writes (`nightly`), not published yet, each active
     topic's in order: its failed ones again, oldest first; today's daily when arXiv listed
-    papers on it; and its missing weeklies, oldest first (`_missing_weeks`): on a Monday the
-    week before's, and on a later day those a night whose judging failed withheld or that
-    waited for a re-run (docs/plans/a3-lanes.md, D8). A topic's weeklies wait while a re-run
-    of the topic is running (`store.jobs.rerunning`): a later night writes them, still
-    missing."""
+    papers on it; and the weekly of the last full week (Monday to Sunday) when the topic has
+    none yet: on a Monday the week before's, and on a later day one a night whose judging
+    failed withheld or that waited for a re-run (docs/plans/a3-lanes.md, D8). A topic's weekly
+    waits while a re-run of the topic is running (`store.jobs.rerunning`): a later night
+    writes it, still missing."""
+    monday = today - timedelta(days=today.weekday() + 7)
     failed = await store_.failed(unit)
     released = await store_.released(unit, today)
     rerunning = await jobs_store.rerunning(unit)
@@ -349,29 +342,14 @@ async def tonight(
         wanted = [(DigestPeriod(r["period"]), r["day"]) for r in failed if r["topic"] == topic.slug]
         if released and topic.depth in DAILY:
             wanted.append((DigestPeriod.DAY, today))
-        for monday in await _missing_weeks(unit, topic, today):
-            if (DigestPeriod.WEEK, monday) not in wanted:  # a failed one is written again first
-                wanted.append((DigestPeriod.WEEK, monday))
+        if (DigestPeriod.WEEK, monday) not in wanted:  # a failed one is written again first
+            wanted.append((DigestPeriod.WEEK, monday))
         for period, day in wanted:
             if period == DigestPeriod.WEEK and topic.slug in rerunning:
                 continue
             if await store_.state_of(unit, topic.slug, period, day) not in PUBLISHED:
                 planned.append((topic, period, day))
     return planned
-
-
-async def _missing_weeks(unit: ReadUnit, topic: Topic, today: date) -> list[date]:
-    """The Mondays of the full weeks after the topic's newest published weekly up to the last
-    full week (Monday to Sunday) before `today`, at most as many as `DUE_WINDOW` holds, oldest
-    first: a paper a weekly left out is lost only once it falls out of the next one's window,
-    so every weekly a withheld night or a re-run skipped is written. A topic with no published
-    weekly has the last full week's alone."""
-    last = today - timedelta(days=today.weekday() + 7)
-    newest = await store_.newest_weekly(unit, topic.slug)
-    if newest is None:
-        return [last]
-    first = max(newest + timedelta(days=7), last - timedelta(days=DUE_WINDOW.days - 7))
-    return [first + timedelta(days=7 * n) for n in range((last - first).days // 7 + 1)]
 
 
 async def waiting(

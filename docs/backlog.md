@@ -86,6 +86,9 @@ Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and 
   then grading) come with it. Placeholder: `web/src/routes/settings/taxonomy.tsx`.
 - **The topic editor says a re-run of its version was not run** ("Version 4 has a re-run not run ›"), linking to
   it: an open question from the settings sketch, settled in A3's spec.
+- **Weekly recap anchored on the daily's date:** choose a weekly's recap papers by the day of the daily that showed
+  them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no late paper
+  (A3 P3 review, 2026-12-06; accepted edge).
 
 ### A4. Telemetry and the activity log
 
