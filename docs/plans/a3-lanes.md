@@ -333,7 +333,8 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   the night writes no digests and records none, and ends done with failures naming the step and the share. Its
   papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
   whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
-  judging holds. Nothing is recorded failed, so `digests write` and the failed-digest retry are unchanged. Failures under the bar show in the run's counts and on the status
+  judging holds. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
+  the owner's explicit request and writes from what exists, as today, whatever the last night's judging did. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
 
