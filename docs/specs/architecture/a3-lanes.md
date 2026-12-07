@@ -56,15 +56,17 @@ pattern, built on the Work gate's own rows.
   conflicting mode (exclusive on either side). Its needs
   are checked before its first turn only, and a resubmission changes none of its holds: it asks for a fresh item
   once the parent ends.
-- **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline. Its text-passes step
-  reconciles the queue and makes failed passes ready again, as today, and the digests then wait as digests.md's
-  "Timing" sets out: for the Focus Briefs and Area Weight re-checks queued since the night's first run began,
-  whoever queued them (today's `store.digests.waiting_passes`, an owner's Run now included), until each has finished, failed
-  or gone terminal, or until the deadline, the night's own tries already under way at it finishing first (an
-  owner's try still running then is not waited for). The 30-second polling
-  goes.
-- **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, the digests are still written, and the
-  nightly ends done with failures, naming the step. That is today's rule for an incomplete intake, made general.
+- **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline, batched while the
+  night batches. Its text-passes step reconciles the queue and makes failed passes ready again, as today, and the
+  digests then wait as digests.md's "Timing" sets out, checking the queue on a timer: for the Focus Briefs and Area
+  Weight re-checks queued since the night's first run began, whoever queued them (today's
+  `store.digests.waiting_passes`), until none is left or the deadline, passes already running at it finishing
+  first. The 30-second polling loop inside the step goes.
+- **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
+  nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
+  intake, classify, analyse and grade each ended done, none failing more than 10% of its papers (amended
+  2026-12-06); otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by the next night whose judging holds, since a digest from
+  incomplete judging can mislead.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
   waiting workflow as a live coroutine, closer to the long-held parent rejected here. This is today's preference,
@@ -80,7 +82,7 @@ today's per-kind limits hold:
 | **nightly** | the nightly Orchestrator and its steps | one nightly at a time |
 | **owner** | Process jobs, Write again, find links, the owner's Deep reads, settling after a taxonomy edit | runs as soon as it is submitted, beside a nightly, but for Write again, which waits for a started nightly to end (it holds `digests`, as the nightly does); its calls are normal calls, not in the night's batches |
 | **background** | re-runs, replays | runs behind the nightly (pipeline.md, section 10): during a night too, within its own capacity and at the lowest priority, so it uses the hours the night waits on its batches |
-| **passes** | full-text and Deep passes | four text passes at once for the Worker; the nightly's own tries are admitted apart from those four, as wide as its batch or at its wave width, as today's inline waves were; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
+| **passes** | full-text and Deep passes | four text passes at once, but for an automatic pass taken while a batching night is open, which waits on the night's batch and takes no slot; the deep service runs one Deep read at a time, and when it ends the next goes to the highest priority waiting |
 | **deliveries** | integration deliveries | one per integration |
 
 - Concurrent writes stay safe through the per-paper locks; spend is governed as today (the monthly budgets alert, a
