@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from litwatch import classification, fulltext
+from litwatch import classification, digests, fulltext
 from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.api import jobs as jobs_api
@@ -34,6 +34,7 @@ from litwatch.core import (
     Verdict,
 )
 from litwatch.core.classification import memberships, rules_version
+from litwatch.core.digests import DigestPeriod
 from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_REQUEST_PRIORITY
 from litwatch.feedback import word
 from litwatch.gates.database import LeaseLostError
@@ -2011,7 +2012,6 @@ async def test_the_class_offer_selects_its_scopes_and_waits_while_its_class_reso
         assert (job["scope"]["taxonomy"], job["scope"]["rules"], job["scope"]["pin"]) == (
             pin.taxonomy, pin.rules, pin.fingerprint
         )  # fmt: skip
-        assert job["scope"]["topics"] == [FAITH.slug, INTERP.slug]
         assert await in_read(conn, jobs_store.rerunning) == set()  # queued, not running
 
         async with Bridge(conn).write("test: an edit", taxonomy="exclusive") as unit:
@@ -2021,6 +2021,24 @@ async def test_the_class_offer_selects_its_scopes_and_waits_while_its_class_reso
         assert refused.status_code == 409 and refused.json()["detail"] == jobs_api.RESORTING
         both = await http.post("/api/jobs/reruns", json=body | {"topic": FAITH.slug, "run": True})
         assert both.status_code == 422
+
+
+async def test_a_class_rerun_holds_no_weekly(conn: Session, models):
+    """A class re-run running its text phase (its papers classified, their passes left) leaves
+    the weeklies of the topics at and under its class planned: only a topic re-run holds its
+    topic's weekly (digests.md, timing)."""
+    await classified(conn, A, FAITH.slug)
+    body = {"class": "interpretability", "scopes": ["members"], "ceiling": 2.0, "run": True}
+    async with api(conn) as http:
+        (row,) = (await http.post("/api/jobs/reruns", json=body)).json()["running"]
+    await conn.execute(
+        "UPDATE jobs SET state = 'running', done = 1, deferred = %s WHERE id = %s",
+        (json.dumps([A.id]), row["id"]),
+    )
+    assert await in_read(conn, jobs_store.rerunning) == set()
+    planned = await in_read(conn, digests.tonight, await live_tree(conn), datetime.now(UTC).date())
+    weeklies = {t.slug for t, period, _ in planned if period == DigestPeriod.WEEK}
+    assert {FAITH.slug, INTERP.slug} <= weeklies
 
 
 def rollback_of_class_reruns() -> str:

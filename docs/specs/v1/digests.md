@@ -136,7 +136,7 @@ or grade step failed, or failed more than 10% of the papers it first took on tha
 night failed on, tried again, counts neither way), or whose intake may have missed a category's listing of its day
 (a weekend, or a day arXiv announces nothing, has none to miss), writes no digests: its papers stay due for the next night's
 dailies, and the last full week's weekly is written by a later night, from its Monday on, whose steps held. A topic's
-weekly waits while a re-run of that topic runs: the nightly skips it, and a later night whose steps held and on which no re-run
+weekly waits while a re-run of that topic runs (a class re-run holds no weekly): the nightly skips it, and a later night whose steps held and on which no re-run
 of the topic runs writes it. A weekly written for the first time follows that night's daily and recaps the dailies up to it; a failed
 weekly is written again before that night's daily, and its recap runs to that night too.
 

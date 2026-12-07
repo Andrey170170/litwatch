@@ -124,13 +124,12 @@ async def arrange(unit: WriteUnit, job_id: int) -> None:
 
 
 async def rerunning(unit: ReadUnit) -> set[str]:
-    """The topics a re-run is running for: their weekly digests wait for it (digests.md). A
-    class re-run's are the topics at or under its class when it was made (`topics`)."""
+    """The topics a topic re-run is running for: their weekly digests wait for it (digests.md).
+    A class re-run holds no weekly."""
     rows = await (
         await unit.execute(
-            "SELECT DISTINCT t.topic FROM jobs j, LATERAL (SELECT j.scope ->> 'topic' AS topic "
-            "UNION SELECT jsonb_array_elements_text(coalesce(j.scope -> 'topics', '[]'))) t "
-            "WHERE j.kind = 'rerun' AND j.state = 'running' AND t.topic IS NOT NULL"
+            "SELECT DISTINCT scope ->> 'topic' AS topic FROM jobs "
+            "WHERE kind = 'rerun' AND state = 'running' AND scope ? 'topic'"
         )
     ).fetchall()
     return {r["topic"] for r in rows}

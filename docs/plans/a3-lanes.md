@@ -740,8 +740,9 @@ section 6's leases).
   (`jobs.steps.Pin`): the tree's `classes_version` (`taxonomy`), the rules memberships are derived under (`rules`,
   `core.classification.rules_version`: the Focus topics whatever their status, their keywords, the configured
   thresholds) and one fingerprint over every input of what it owes (`pin`, `core.taxonomy.judging_version`: those
-  two and every topic's slug, version and status, draft and paused included); and the topics at or under the class
-  then (`topics`, which `rerunning` reads). Offered by `GET /jobs/reruns/offer?class=` and made by
+  two and every topic's slug, version and status, draft and paused included). It holds no weekly: only a topic
+  re-run keeps its topic's weekly waiting (`store.jobs.rerunning`, digests.md), so the weeklies of the topics under
+  the class are written as planned while it runs. Offered by `GET /jobs/reruns/offer?class=` and made by
   `POST /jobs/reruns` with `class`; asked for again with the same pin, scopes and range, it is the one still open
   (`open_rerun`, under the class's re-run lock), as a topic's is with its version. It waits (409) while its subtree
   re-sorts. Its scopes: the labels and misses of the topics under it, the members of its subtree, the keyword
@@ -795,6 +796,10 @@ section 6's leases).
   view stays where it is (`Shelves`' anchor); a topic page whose topic is gone (moved, unfollowed) says so;
   "re-run not run ›" in the topic editor's Save row while Jobs' Not run holds an offered re-run of the topic's
   current version, linking to Jobs.
+- Views the app already loaded are refreshed by `taxonomyWritten` and the shell's watch as a stopgap; their
+  freshness while data changes underneath (a page's own status read, an import while the tree loads, Needs you after
+  a topic is retired, the failing chip on a former parent, the scroll anchor through an emptied shelf) is not A3's,
+  by the owner's decision of 2026-12-07, and goes to the backlog's "Live updates in the web app".
 
 ## Rolling back from P3
 

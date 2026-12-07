@@ -388,8 +388,6 @@ async def rerun(body: s.RerunIn, request: Request, db: Db) -> s.Jobs:
                 "taxonomy": pin.taxonomy,
                 "rules": pin.rules,
                 "pin": pin.fingerprint,
-                # Its weekly digests wait for it (`store.jobs.rerunning`).
-                "topics": [t.slug for t in tree.under(body.taxonomy_class)],
             }
         else:
             assert body.topic is not None  # one of the two (`RerunIn`)
