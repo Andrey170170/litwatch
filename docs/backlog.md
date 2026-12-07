@@ -88,12 +88,13 @@ Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and 
 
 Next after A3 (the owner, 2026-12-07); needs shaping first. The web app shows what it last read: data that changes
 under it (the nightly, re-runs, Process jobs, Deep reads, a taxonomy edit's settling) shows only once a page is
-read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll; neither
-reaches what the app did not change itself. Make the app update itself as data changes:
+read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll for
+particular changes (the Digest while the nightly runs); there is no general way for the app to learn what changed.
+Make the app update itself as data changes:
 
-- **The backend says what changed.** Every pipeline step already writes its event to the outbox in the same
-  transaction as its data. Serve them to the web app as a stream (server-sent events), and have what writes
-  without an event yet (a settle chunk) write one.
+- **The backend says what changed.** Pipeline steps already write their events to the outbox in the same
+  transaction as their data. Serve them to the web app as a stream (server-sent events). Shaping lists the writes
+  each read depends on and adds an event where one is missing (a settle chunk, a failed digest).
 - **The front decides how to show it.** One map from each kind of event to the reads it affects, replacing the
   per-save lists, the polling and P5's stopgap (`taxonomyWritten`, `useResortWatch`). It keeps unsaved drafts, the
   in-visit "settled" marks in Needs you, a save's own follow-up read, and the visible paper in place when rows
