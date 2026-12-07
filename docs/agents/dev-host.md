@@ -65,8 +65,8 @@ env -u ANTHROPIC_BASE_URL uv run litwatch …
   The nightly is the exception: its item is a parent run in turns, which a `serve` stopping leaves waiting between
   turns; the next `serve`, with the schedule on or off, goes on with the same item, its run and its steps that
   ended, and the command keeps following it. One nightly runs at a time, the CLI's or a scheduled one: a second
-  waits for the first to end, as do `digests write` and the intake commands. `--limit` caps each of its steps and
-  the automatic text passes it takes on, over all its turns; a step tried again (its try failed, or `serve` stopped
+  waits for the first to end, as do `digests write` and the intake commands. `--limit` caps each of its judging
+  steps, not the text passes, which are queue work; a step tried again (its try failed, or `serve` stopped
   during it) counts afresh. A `serve` killed outright leaves its `workers` row until the next `serve` replaces
   every earlier row (D4: one `serve`), or for up to a lease (3 minutes); its item ends the same way once its lease runs out. Ctrl-C
   asks whether to cancel the item or leave it running: cancelled, `serve` stops it, lets it close its run, and the

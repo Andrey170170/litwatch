@@ -1,7 +1,7 @@
 """Digests outside the nightly run: those of a window of days (the restart, a missed night), a
 run of its own, and a failed digest written again at the owner's word, a job's (`jobs.worker`).
-Each runs under the `digests` admission, which the nightly's digests step holds too, so no other
-job writes a digest meanwhile."""
+Each holds `digests`, which a nightly's parent holds from its first claim to its end (its digests
+step runs under it), so none writes a digest beside a nightly or another writer."""
 
 from __future__ import annotations
 

@@ -129,8 +129,9 @@ def quiet_night(monkeypatch, *, digests: bool = False) -> None:
     """Each nightly runs on what the test seeded: no fetch, and no digests unless `digests`."""
     inputs = nightly._inputs
 
-    async def given(turn, config, models):
-        return {**await inputs(turn, config, models), "fetch": False, "digests": digests}
+    async def given(turn, config, models, archived=True):
+        given = await inputs(turn, config, models, archived)
+        return {**given, "fetch": False, "digests": digests}
 
     monkeypatch.setattr(nightly, "_inputs", given)
 

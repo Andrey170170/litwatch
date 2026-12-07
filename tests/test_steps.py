@@ -372,14 +372,16 @@ async def test_a_failing_record_stops_every_call_and_the_night_names_its_step(
     assert cancelled == [B.id]
     (run,) = await rows(conn, "SELECT error, finished_at FROM runs")
     assert run["finished_at"]
-    assert run["error"] == "classify failed: RuntimeError: the database went away"
+    assert run["error"] == (  # and so no digests (D8)
+        "classify failed: RuntimeError: the database went away"
+        "; no digests written: the night's judging failed"
+    )
     steps = await rows(conn, "SELECT kind, outcome FROM work_items WHERE parent_id IS NOT NULL")
     assert {s["kind"]: s["outcome"] for s in steps} == {
         "nightly:classify": "failed",
         "nightly:analyse": "done",
         "nightly:grade": "done",
-        "nightly:passes": "done",
-        "nightly:digests": "done",
+        "nightly:passes": "done",  # no digests step: the night's judging failed (D8)
     }
 
 
@@ -467,7 +469,8 @@ async def test_a_classifier_refusal_stops_at_once(conn: Session, models):
 
 async def test_a_paper_awaiting_classification_is_counted_and_listed(client):
     status = (await client.get("/api/summary")).json()["status"]
-    assert status["state"] == "attention" and status["awaiting_classification"] == 1
+    # Its last night classified nothing else: failing all it took on, the night failed (D8).
+    assert status["state"] == "failed" and status["awaiting_classification"] == 1
     assert await awaiting(client) == [A.id]
     quality = (await client.get("/api/settings/quality")).json()
     assert quality["night"]["awaiting_classification"][0]["revision"] == 1
@@ -481,7 +484,7 @@ async def test_dismissing_drops_the_paper_from_processing(client, conn: Session,
     dismissed = await client.post(f"/api/settings/classification/{A.id}/dismiss", json=AT_1)
     assert dismissed.status_code == 204
     assert await awaiting(client) == []
-    assert (await client.get("/api/summary")).json()["status"]["state"] == "quiet"
+    assert (await client.get("/api/summary")).json()["status"]["awaiting_classification"] == 0
     rewritten = A.model_copy(update={"abstract": "An entirely different abstract about robots."})
     await in_write(conn, papers_store.upsert, [rewritten])
     models.asked.clear()

@@ -192,13 +192,6 @@ def step_of(kind: str) -> str | None:
 _NIGHT = (Hold("nightly"), Hold("digests"))
 
 
-# A text pass not the owner's (automatic, or a re-run's left to the regular queue) is taken while
-# no night has started, or by the started night's open dispatch (docs/plans/a3-lanes.md, D2;
-# `store.work.NEEDS`), as the base nightly's queue took them: so one queued during a night runs in
-# the night's batches and on its run, not as a normal call of its own.
-ROUTED = "routed"
-
-
 def _night(*holds: Hold) -> Declaration:
     return _at(Lane.NIGHTLY, Level.NIGHTLY, *holds)
 
@@ -212,7 +205,8 @@ def _night(*holds: Hold) -> Declaration:
 # - Jobs' chunks by subtype: what the owner waits on in the owner lane, re-runs and replays in
 #   the background lane at the lowest level, during a night too, each subtype under a hold of
 #   its own, so one never holds another's share.
-# - Text passes in the passes lane, by who asked; Deep passes in the lane and level of who
+# - Text passes in the passes lane, by who asked (a try sent in a night's batches outside its
+#   capacity, `store.work._admitted`); Deep passes in the lane and level of who
 #   asked, all holding `deep`, as the deep service runs one read at a time: a freed read goes
 #   to the highest level waiting.
 # - A CLI command's item holds nothing unless it waits for other work (one Deep job at a time;
@@ -240,19 +234,9 @@ DECLARED: dict[WorkClass, Declaration] = {
     TEXT_REQUEST: _at(
         Lane.PASSES, Level.OWNER, Hold("fulltext:{key}"), priority=TEXT_REQUEST_PRIORITY
     ),
-    TEXT_AUTOMATIC: _at(
-        Lane.PASSES,
-        Level.NIGHTLY,
-        Hold("fulltext:{key}"),
-        priority=TEXT_PRIORITY,
-        needs=(ROUTED,),
-    ),
+    TEXT_AUTOMATIC: _at(Lane.PASSES, Level.NIGHTLY, Hold("fulltext:{key}"), priority=TEXT_PRIORITY),
     TEXT_BACKGROUND: _at(
-        Lane.PASSES,
-        Level.BACKGROUND,
-        Hold("fulltext:{key}"),
-        priority=BACKGROUND_PRIORITY,
-        needs=(ROUTED,),
+        Lane.PASSES, Level.BACKGROUND, Hold("fulltext:{key}"), priority=BACKGROUND_PRIORITY
     ),
     DEEP_REQUEST: _owner(Hold("deep"), priority=REQUEST_PRIORITY),
     DEEP_AUTOMATIC: _at(Lane.PASSES, Level.NIGHTLY, Hold("deep"), priority=AUTOMATIC_PRIORITY),
@@ -354,6 +338,9 @@ class WorkItem:
     parent: int | None = None  # the parent whose child it is
     turns: bool = False  # a parent, run in turns (`jobs.orchestrator`)
     run_id: int | None = None  # the run it works (a job's chunk, a parent's across its turns)
+    # The night's batch deadline its calls are sent in batches to, as its take decided (a text
+    # pass's try, `store.work.take`); None: normal calls.
+    batch_until: datetime | None = None
 
 
 # The `not_before` of a parent that waits on its children with no deadline: only the unit that

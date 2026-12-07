@@ -122,9 +122,10 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     job_worker = None
     # The nightly's parents and steps whatever the schedule: the CLI's runs on a `serve` with
     # it off, and a scheduled one a killed `serve` left goes on, rather than hold what it holds.
-    workers |= nightly.step_workers(db, config, models, archived=app.state.archive is not None)
-    workers[NIGHTLY_COMMAND.kind] = nightly.worker(db, config, models)
-    workers[NIGHTLY.kind] = scheduler.nightly_worker(db, config, models)
+    archived = app.state.archive is not None
+    workers |= nightly.step_workers(db, config, models, archived=archived)
+    workers[NIGHTLY_COMMAND.kind] = nightly.worker(db, config, models, archived=archived)
+    workers[NIGHTLY.kind] = scheduler.nightly_worker(db, config, models, archived=archived)
     if enabled:
         schedule = scheduler.ScheduleWorker(db, config)
         job_worker = JobWorker(db, config, models, archive)
@@ -141,7 +142,7 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
         if maker := integrations_api.card_maker(app.state.integrations):
             deep = workers[fulltext_store.DEEP_WORK] = DeepPassWorker(db, config, archive, maker)
             swept.append(deep.sweep)
-    elif app.state.archive is not None:  # the owner's tries, and the automatic a nightly's
+    elif app.state.archive is not None:  # the owner's tries, and the automatic while a nightly runs
         workers[fulltext_store.TEXT_WORK] = TextPassWorker(
             db, config, app.state.archive, models, nights_only=True
         )

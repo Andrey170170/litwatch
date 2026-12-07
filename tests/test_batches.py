@@ -25,6 +25,7 @@ from litwatch.core.work import ItemState, WorkItem
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate, Shares
 from litwatch.gates.work import WorkGate
+from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run
 from litwatch.llm import (
     CallError,
@@ -1215,6 +1216,7 @@ async def test_a_nightly_started_again_takes_back_its_passes_and_pays_for_nothin
     await passing(conn)
     fake = ft.ready(FakeArchive())
     monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
+    monkeypatch.setattr(nightly, "WAIT_TICK", timedelta(milliseconds=200))
     writer = ft.Writer()
     anthropic = BatchingProvider("anthropic", writer.respond, hold=True)
     await killed_in_its_batch(conn, db, writer, anthropic)
@@ -1234,10 +1236,10 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
     conn: Session, db, monkeypatch, still_running
 ):
     """A nightly dies with its pass's call in a batch and is given up, ended as its cancel ends
-    it; once the lease runs out the pass's own item takes it over, on the night's run (no inline
-    claim takes a night's, review round 1 of P3c, item 7), and is answered from that batch if it
-    ended; if not, once the night's batch deadline is past, it is cancelled and its unanswered
-    call goes as a normal call."""
+    it; once the lease runs out the pass's own item takes it over, its lease still carrying the
+    night's batch deadline, and is answered from that batch if it ended; if not, once that
+    deadline is past, it is cancelled and its unanswered call goes as a normal call. The try is
+    on a `fulltext` run of its own."""
     await passing(conn)
     fake = ft.ready(FakeArchive())
     monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
@@ -1254,8 +1256,6 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
     )
     await conn.execute("UPDATE fulltext_passes SET lease_until = now() - interval '1 second'")
     gate = factory(writer.respond, anthropic, db, ft.CONFIG)  # the service's
-    async with db.write("test: the inline command") as unit:
-        assert await fulltext_store.claim(unit, LEASE, 1) == []
     from litwatch.fulltext.worker import TextPassWorker  # noqa: PLC0415
     from tests.working import take  # noqa: PLC0415
 
@@ -1263,15 +1263,14 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
         "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
         "not_before = now() WHERE kind = 'fulltext'"
     )
-    item = await take(WorkGate(db), ["fulltext"])
-    assert item is not None
-    passes = TextPassWorker(db, ft.CONFIG, ft.archive(fake), gate)
-    if still_running:  # the dead night's batch deadline past
+    if still_running:  # the dead night's batch deadline, which its lease carries, past
         await conn.execute(
-            "UPDATE work_items SET scope = jsonb_set(scope, '{inputs,batch_until}', "
-            "to_jsonb(%s::text)) WHERE id = %s",
-            ((datetime.now(UTC) - timedelta(minutes=1)).isoformat(), parent["id"]),
+            "UPDATE work_items SET batch_until = now() - interval '1 minute' "
+            "WHERE kind = 'fulltext'"
         )
+    item = await take(WorkGate(db), ["fulltext"])
+    assert item is not None and item.batch_until is not None
+    passes = TextPassWorker(db, ft.CONFIG, ft.archive(fake), gate)
     with working(Work(item)):
         if still_running:  # cancelled at the past deadline, ended unanswered: a normal call
             worked = asyncio.create_task(passes(item))
@@ -1288,8 +1287,9 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
             await passes(item)
             assert anthropic.calls == []
     (row,) = await ft.passes(conn)
-    found = await conn.execute("SELECT counts FROM runs WHERE id = %s", (parent["run_id"],))
-    assert row["state"] == "done" and (await found.fetchone())["counts"]["briefs_written"] == 1
+    found = await conn.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")
+    written = [(r["counts"] or {}).get("briefs_written") for r in await found.fetchall()]
+    assert row["state"] == "done" and written.count(1) == 1
     assert len(anthropic.batches) == 1
     await gate.close()
 
@@ -1297,9 +1297,8 @@ async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_ag
 async def test_a_batching_night_batches_the_automatic_pass_it_takes_on(
     conn: Session, db, monkeypatch
 ):
-    """V8 (A3's D2): the night's dispatch claims the automatic pass on the night's account,
-    stamped on the pass as its claim takes it, and the pass's own item, a plain one, batches its
-    call to the night's batch deadline."""
+    """V8 (A3's D2): the automatic pass's own item, a plain one, taken while the night batches,
+    carries the night's batch deadline on its lease and batches its call to it."""
     await passing(conn)
     fake, writer = ft.ready(FakeArchive()), ft.Writer()
     monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
@@ -1309,13 +1308,9 @@ async def test_a_batching_night_batches_the_automatic_pass_it_takes_on(
     (item,) = await (
         await conn.execute("SELECT * FROM work_items WHERE kind = 'fulltext'")
     ).fetchall()
-    (stamped,) = await (
-        await conn.execute(
-            "SELECT f.night_id FROM fulltext_passes f JOIN work_items n ON n.id = f.night_id "
-            "WHERE f.kind <> 'deep' AND n.turns"
-        )
-    ).fetchall()
-    assert item["parent_id"] is None and stamped["night_id"] is not None
+    (parent,) = await (await conn.execute("SELECT scope FROM work_items WHERE turns")).fetchall()
+    until_ = datetime.fromisoformat(parent["scope"]["inputs"]["batch_until"])
+    assert item["parent_id"] is None and item["batch_until"] == until_
     assert (len(anthropic.submitted), anthropic.calls) == (1, [])
 
 

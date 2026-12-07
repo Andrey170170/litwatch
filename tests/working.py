@@ -40,7 +40,7 @@ from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates import work as work_gate
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
-from litwatch.jobs import nightly, scheduler, steps
+from litwatch.jobs import nightly, scheduler
 from litwatch.jobs.worker import JobWorker
 from litwatch.llm import ModelGate
 from litwatch.store import fulltext as fulltext_store
@@ -371,10 +371,11 @@ def nightly_workers(
 ) -> dict[str, Worker]:
     """The Workers `serve` runs a nightly with: its parents' (the CLI's and a scheduled
     fire's), its steps', and with `archive` the text passes'."""
+    archived = archive is not None
     workers: dict[str, Worker] = {
-        classes.NIGHTLY_COMMAND.kind: nightly.worker(db, config, models),
-        NIGHTLY.kind: scheduler.nightly_worker(db, config, models),
-        **nightly.step_workers(db, config, models, archived=archive is not None),
+        classes.NIGHTLY_COMMAND.kind: nightly.worker(db, config, models, archived=archived),
+        NIGHTLY.kind: scheduler.nightly_worker(db, config, models, archived=archived),
+        **nightly.step_workers(db, config, models, archived=archived),
     }
     if archive is not None:
         workers[fulltext_store.TEXT_WORK] = TextPassWorker(db, config, archive, models)
@@ -422,15 +423,15 @@ async def nightly_run(
     return found.run_id
 
 
-async def a_night(db: DatabaseGate, run_id: int, *, archived: bool = False) -> steps.Night:
-    """A nightly's scope for a test that runs its steps itself: a parent item as `litwatch
-    nightly` submits it, not taken, on the test's run `run_id`."""
+async def a_night(db: DatabaseGate, run_id: int) -> int:
+    """A nightly's parent for a test that runs its steps itself: an item as `litwatch nightly`
+    submits it, not taken, on the test's run `run_id`. Returns its id."""
     async with db.write("test: a nightly's parent") as unit:
         item = await queue.submit(
             unit, classes.NIGHTLY_COMMAND, str(uuid4()), scope=nightly.scope(), turns=True
         )
         await unit.execute("UPDATE work_items SET run_id = %s WHERE id = %s", (run_id, item.id))
-    return steps.Night(item.id, archived=archived)
+    return item.id
 
 
 def ended(db: DatabaseGate, item_id: int) -> Callable[[], Awaitable[bool]]:

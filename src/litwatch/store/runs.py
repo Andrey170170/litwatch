@@ -22,12 +22,13 @@ _FIELDS = {"fetched", "inserted", "updated", "cost", "error", *_JSON}
 # over once that lapses: open, not alive; and the item taken again is a new claim, with a token
 # of its own, which revives no run of the one before. A run a parent owns (opened in one of its
 # turns, `work_id`) is alive while the parent has not ended instead, between its turns too,
-# when no lease is held, and after a restart, which only delays its next turn.
+# when no lease is held, and after a restart, which only delays its next turn; only the run the
+# parent owns now (`run_id`), not one an earlier image's item opened before it became a parent.
 ALIVE = (
     "(EXISTS (SELECT 1 FROM work_items w WHERE w.lease_token = r.lease_token "
     "AND w.state = 'running' AND w.lease_until > now()) "
-    "OR EXISTS (SELECT 1 FROM work_items p WHERE p.id = r.work_id AND p.turns "
-    "AND p.state <> 'ended'))"
+    "OR EXISTS (SELECT 1 FROM work_items p WHERE p.id = r.work_id AND p.run_id = r.id "
+    "AND p.turns AND p.state <> 'ended'))"
 )
 
 
@@ -196,8 +197,8 @@ async def closed(unit: ReadUnit, run_id: int) -> bool:
 
 
 async def add_counts(unit: WriteUnit, run_id: int, counts: dict[str, int]) -> None:
-    """Add `counts` to the run's, key by key: work that ended after the run closed, begun on
-    it (a try a nightly's dispatch claimed, `store.fulltext.counted`)."""
+    """Add `counts` to the run's, key by key: a nightly's, by what its steps and its parent's
+    turns counted (`jobs.nightly`, `store.fulltext.night_swept`)."""
     await unit.execute(
         "UPDATE runs r SET counts = coalesce(r.counts, '{}') || coalesce((SELECT "
         "jsonb_object_agg(a.key, coalesce((r.counts ->> a.key)::bigint, 0) + a.value::bigint) "

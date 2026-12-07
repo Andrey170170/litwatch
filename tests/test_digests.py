@@ -1316,8 +1316,7 @@ async def tonight(db: Session, gate) -> tuple[datetime, datetime]:
     return now - timedelta(hours=1), now + timedelta(hours=1)
 
 
-WAITS = "SELECT released, live FROM work_waits WHERE name = %s"
-RELEASED = "SELECT 1 FROM work_waits WHERE name = 'texts' AND released IS NOT NULL"
+TICK = timedelta(milliseconds=200)  # how often the parent looks again, in these tests
 
 
 async def counted(db: Session, run_id: int) -> dict:
@@ -1326,11 +1325,23 @@ async def counted(db: Session, run_id: int) -> dict:
     return run["counts"]
 
 
+async def briefs_written(db: Session) -> int:
+    """The Briefs written by the passes' tries, each on a `fulltext` run of its own."""
+    found = await db.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")
+    return sum((r["counts"] or {}).get("briefs_written", 0) for r in await found.fetchall())
+
+
+async def waited(db: Session) -> dict:
+    """The digests' wait, as their step's result records it."""
+    found = await db.execute("SELECT result FROM work_items WHERE kind = 'nightly:digests'")
+    (step_,) = await found.fetchall()
+    return step_["result"]["waited"]
+
+
 async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate, monkeypatch):
-    """The digests wait for the night's passes live (D2): the Brief P's Focus queued is
-    claimed by the night's dispatch and awaits its text at its first try; its text arrives once
-    the digests wait, its own item writes it, and its end wakes the nightly, which finds the
-    wait's predicate empty and releases it before the digests."""
+    """The digests wait for the night's passes on a timer (D2): the Brief P's Focus queued
+    awaits its text at its first try; its text arrives once the parent waits, its own item
+    writes it, and the parent's next look finds none left and goes on to the digests."""
     from litwatch.fulltext import worker as worker_module  # noqa: PLC0415
     from tests import briefs  # noqa: PLC0415
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
@@ -1341,14 +1352,15 @@ async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate,
     soon = timedelta(milliseconds=200)
     monkeypatch.setattr(fulltext_store, "TEXT_WAIT", soon)
     monkeypatch.setattr(worker_module, "TEXT_WAIT", soon)
+    monkeypatch.setattr(nightly, "WAIT_TICK", TICK)
     await db.execute("UPDATE papers SET version = 1 WHERE id = %s", (P.id,))  # its source asked
     texts = FakeArchive("pending")
     monkeypatch.setattr(fulltext, "archive_for", lambda config: briefs.archive(texts))
 
-    async def arriving() -> None:  # the pass still open as the wait is recorded
+    async def arriving() -> None:  # the pass still open as the parent begins to wait
         async def waiting() -> bool:
             async with gate.read("test: the digests wait") as unit:
-                found = "SELECT 1 FROM work_waits WHERE name = 'texts'"
+                found = "SELECT 1 FROM work_items WHERE turns AND scope ? 'wait_began'"
                 return await (await unit.execute(found)).fetchone() is not None
 
         await until(waiting, "the digests to wait")
@@ -1360,32 +1372,28 @@ async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate,
     arrives = asyncio.create_task(arriving())
     run_id = await nightly_run(gate, config, fetch=False, models=models.gate(config), night=night)
     await arrives
-    counts = await counted(db, run_id)
-    assert counts["briefs_written"] == 1 and "digest_wait_ended" not in counts
-    (wait,) = await (await db.execute(WAITS, ("texts",))).fetchall()
-    assert (wait["released"], wait["live"]) == ("children", True)
+    assert await briefs_written(db) == 1 and "digest_wait_ended" not in await counted(db, run_id)
+    assert (await waited(db))["left"] == 0
 
 
 async def test_the_wait_is_bounded_and_the_digests_go_on(db: Session, gate, monkeypatch):
     """A pass whose text never comes holds the digests until the cutoff (`[digests]
-    wait_minutes` from the passes step, the night not batching), then they are written, the
-    pass left open running on."""
+    wait_minutes` from the grade step's end, the night not batching), then they are written,
+    the pass left open: not running, it is not waited for past the cutoff."""
     from tests import briefs  # noqa: PLC0415
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
 
     night = await tonight(db, gate)
     await ungraded(db)
     graded_in_the_night(monkeypatch, [db])
+    monkeypatch.setattr(nightly, "WAIT_TICK", TICK)
     await db.execute("UPDATE papers SET version = 1 WHERE id = %s", (P.id,))  # its source asked
     pending = briefs.archive(FakeArchive("pending"))
     monkeypatch.setattr(fulltext, "archive_for", lambda config: pending)
     config = Config.model_validate({"digests": {"wait_minutes": 0}})
     run_id = await nightly_run(gate, config, fetch=False, models=Writer().gate(config), night=night)
     assert (await counted(db, run_id))["digest_wait_ended"] == 1
-    (wait,) = await (await db.execute(WAITS, ("texts",))).fetchall()
-    assert wait["released"] == "deadline"
-    # Its pass waits for its text, no try under way: nothing to drain.
-    assert await (await db.execute(WAITS, ("drain",))).fetchall() == []
+    assert (await waited(db))["left"] == 1
     steps = await (
         await db.execute("SELECT outcome FROM work_items WHERE kind = 'nightly:digests'")
     ).fetchall()
@@ -1401,39 +1409,83 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     db: Session, gate, monkeypatch
 ):
     """The Brief P's Focus queued is being written at the cutoff (its call answers only once
-    the digests' wait was released): the cutoff releases that wait, and as the night's try was
-    under way then, the drain holds the digests until it ends, so they go on with it written."""
+    the cutoff has passed): the parent, past the cutoff, waits on for the pass already running,
+    and the digests go on with it written, none left."""
     from litwatch.jobs import steps  # noqa: PLC0415
     from tests import briefs  # noqa: PLC0415
     from tests.fakes import ScriptedProvider  # noqa: PLC0415
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
 
+    cutoffs: list[datetime] = []
+
     class Held(ScriptedProvider):
         async def complete(self, role, request):
             if role.model == briefs.BRIEF_ROLE.model:
                 async with asyncio.timeout(20):
-                    while not await (await db.execute(RELEASED)).fetchall():
+                    while not cutoffs or datetime.now(UTC) < cutoffs[0] + 2 * TICK:
                         await asyncio.sleep(0.05)
             return await super().complete(role, request)
+
+    def soon(*_) -> datetime:
+        cutoffs.append(datetime.now(UTC) + timedelta(seconds=1))
+        return cutoffs[-1]
 
     night = await tonight(db, gate)
     await ungraded(db)
     graded_in_the_night(monkeypatch, [db])
+    monkeypatch.setattr(nightly, "WAIT_TICK", TICK)
     texts = FakeArchive()
     texts.texts[P.id] = (P.version, briefs.BODY)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: briefs.archive(texts))
-    soon = lambda *_: datetime.now(UTC) + timedelta(seconds=2)  # noqa: E731
     monkeypatch.setattr(steps, "cutoff", soon)
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     providers = {n: Held(n, Both().respond) for n in ("anthropic", "openrouter")}
     models = ModelGate(config.models, providers, retry_delays=(0.0,))
     run_id = await nightly_run(gate, config, fetch=False, models=models, night=night)
-    counts = await counted(db, run_id)
-    assert counts["briefs_written"] == 1 and "digest_wait_ended" not in counts
-    ((first,), (second,)) = [
-        await (await db.execute(WAITS, (name,))).fetchall() for name in ("texts", "drain")
-    ]
-    assert (first["released"], second["released"]) == ("deadline", "children")
+    assert await briefs_written(db) == 1 and "digest_wait_ended" not in await counted(db, run_id)
+    found = await waited(db)
+    assert found["left"] == 0 and found["seconds"] >= 1  # it waited past the cutoff
+
+
+async def test_a_weekly_a_failed_monday_withheld_is_written_by_the_next_good_night_once(
+    db: Session, gate, monkeypatch
+):
+    """Monday's night fails its grade step: it writes and records no digest. Tuesday's night,
+    its judging held, writes the week before's weekly, which Monday's would have, and carries
+    Monday's paper in its daily; Wednesday's does not write that weekly again (D8, as
+    amended)."""
+    from litwatch.jobs import steps  # noqa: PLC0415
+
+    friday, last_week = MON - timedelta(days=3), MON - timedelta(days=7)
+    for p in (P, Q, R, S):
+        await focus(db, p, "central")
+        await in_write(db, verdicts.passed, [(p.id, 1)])  # no grading left
+    w = Writer()
+    await listed(db, friday, Q)
+    await day(db, w, friday)  # the weekly recaps its week's dailies: Q
+    await listed(db, MON, P)
+    await listed(db, TUE, R)
+    await listed(db, WED, S)
+
+    async def broken(*args, **kwargs) -> None:
+        raise RuntimeError("grading broke")
+
+    config = Config()
+    with monkeypatch.context() as patched:
+        patched.setattr(steps, "grade", broken)
+        await nightly_run(gate, config, fetch=False, models=w.gate(config), today=MON, night=None)
+    found = await (await db.execute("SELECT period, day FROM digests")).fetchall()
+    assert {(r["period"], r["day"]) for r in found} == {("day", friday)}  # Friday's alone
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=TUE, night=None)
+    assert await shown(db, FAITH.slug, "week", last_week) == ("written", [(Q.id, "listed")])
+    state, papers = await shown(db, FAITH.slug, "day", TUE)
+    assert state == "written" and {P.id, R.id} <= {p for p, _ in papers}
+    weekly = "SELECT written_at FROM digests WHERE topic = %s AND period = 'week' AND day = %s"
+    (before,) = await (await db.execute(weekly, (FAITH.slug, last_week))).fetchall()
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=WED, night=None)
+    (after,) = await (await db.execute(weekly, (FAITH.slug, last_week))).fetchall()
+    assert after["written_at"] == before["written_at"]
+    assert (await shown(db, FAITH.slug, "day", WED))[0] == "written"
 
 
 async def test_a_nightly_run_past_midnight_writes_the_digests_of_the_day_it_started(
@@ -1520,17 +1572,26 @@ async def test_v3_the_seeded_nightly_through_its_fire_matches_the_one_run_direct
     # One day for both runs, however long they take, and no fetch: the fire is given it too.
     inputs = nightly._inputs
 
-    async def given(turn, config, models):
-        return {**await inputs(turn, config, models), "today": today.isoformat(), "fetch": False}
+    async def given(turn, config, models, archived=True):
+        given = await inputs(turn, config, models, archived)
+        return {**given, "today": today.isoformat(), "fetch": False}
 
     monkeypatch.setattr(nightly, "_inputs", given)
+    monkeypatch.setattr(nightly, "WAIT_TICK", TICK)  # the digests wait for P's Brief
 
     async def record(conn: Session) -> tuple:
         (run,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'nightly'")).fetchall()
         digests = await (
             await conn.execute("SELECT topic, period, day, state FROM digests ORDER BY 1, 2, 3")
         ).fetchall()
-        return run["error"], run["counts"], run["cost"], digests, run["work_id"]
+        return (
+            run["error"],
+            run["counts"],
+            run["cost"],
+            digests,
+            run["work_id"],
+            (await briefs_written(conn)),
+        )
 
     await in_write(db, papers_store.upsert, [new])  # not yet classified, analysed or graded
     await seed(db)
@@ -1558,7 +1619,7 @@ async def test_v3_the_seeded_nightly_through_its_fire_matches_the_one_run_direct
                 "SELECT * FROM work_items WHERE kind = 'nightly' AND state = 'ended'"
             )
         ).fetchall()
-    assert direct[0] is None and direct[1].get("briefs_written") == 1  # its Brief, taken on
+    assert direct[0] is None and direct[5] == fire[5] == 1  # its Brief, on a run of its own
     assert all(direct[1].get(step, 0) >= 1 for step in ("classified", "analysed", "graded"))
     assert any(d["state"] == "written" for d in direct[3])
     assert fire[:4] == direct[:4]

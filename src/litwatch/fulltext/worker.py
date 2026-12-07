@@ -12,14 +12,13 @@ it does not claim says what follows:
 - one held back while the deep service is paused: the item waits and looks again;
 - one done, gone, or no longer the regular queue's: there is nothing to do.
 
-A text pass not the owner's, while a nightly has started, is taken only by the night's open
-dispatch (docs/plans/a3-lanes.md, D2): the take reserves it for the night (`store.work.take`),
-and the item claims it so (`store.fulltext.decide`), its try stamped with the night and keeping
-it, a claim taking a lost one over included; the item never decides that again. The try journals
-its calls on the night's run and, while the night batches, in its batches, its pass claimed until
-that deadline (and the batches' drain) is past, and its outcome goes on the night's run with its
-pass write (`store.fulltext.counted`); a call of a try taken over still looks for the batch the
-earlier try left, and one that ends once the night has ended retallies its run.
+A text pass's try not the owner's taken while a nightly batches runs to the night's batch
+deadline (docs/plans/a3-lanes.md, D2): its take decided so, outside the passes lane's capacity,
+and its lease carries it (`WorkItem.batch_until`, kept when the item is taken back after its
+process died). The Worker reads it there, never the night: it claims the pass until that
+deadline, and the batches' drain, is past, and sends its calls in the batches for it, on a
+`fulltext` run of its own as every try's. A claim that takes over a pass a try sent in batches
+left (its process gone) finds the batch the earlier try left.
 
 A pass awaiting its text is tried again after `TEXT_WAIT`, and a Deep pass the service failed
 after its pause, as the same item. An item whose
@@ -42,21 +41,17 @@ from litwatch.fulltext import deep as deep_passes
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Later, database_lost
 from litwatch.integrations.deep import Deep
-from litwatch.jobs.context import ModelRun, on_run
 from litwatch.llm import ModelGate
 from litwatch.llm.batches import DRAIN
 from litwatch.llm.context import spending
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
-from litwatch.store import runs
-from litwatch.store.calls import tally
 from litwatch.store.fulltext import Claimed, Decision
 
 
 def _unclaimed(decision: Decision) -> Later | None:
     """What follows for an item that did not claim its pass (`store.fulltext.decide`): the end
-    of another owner's claim; else nothing to do (one no night of a `nights_only` Worker's
-    claims included)."""
+    of another owner's claim; else nothing to do."""
     if decision.held_until is not None:
         return Later(decision.held_until)
     return None
@@ -74,41 +69,26 @@ async def _sweep(db: DatabaseGate, *, deep: bool) -> None:
             await store_.submit_open(unit, pass_id, deep=deep)
 
 
-async def _retally(db: DatabaseGate, run: ModelRun | None) -> None:
-    """Under the run's `retally` lock: a try on a nightly's run that ended once the run had
-    closed retallies the run's calls, which the close could not see (its outcome went on the
-    run with its pass write, `store.fulltext.counted`)."""
-    if run is None:
-        return
-    async with db.write("text pass: retally", locks=[("retally", run.run_id)]) as unit:
-        if await runs.closed(unit, run.run_id):
-            await tally(unit, run.run_id)
-
-
 @asynccontextmanager
-async def _tried_again(
-    db: DatabaseGate, item: WorkItem, c: Claimed, run: ModelRun | None = None
-) -> AsyncGenerator[None]:
+async def _tried_again(db: DatabaseGate, item: WorkItem, c: Claimed) -> AsyncGenerator[None]:
     """Submit the pass's next try for when its claim lapses if the block raises, as every
     submission of a pass's item is made (`store.fulltext.submit`), but for a lost database,
-    with which the gate tries the item again itself; the calls it made on a nightly's `run`
-    closed meanwhile retallied (`_retally`)."""
+    with which the gate tries the item again itself."""
     try:
         yield
     except Exception as exc:
         if not database_lost(exc):
             async with db.write(f"{item.kind} pass: tried again") as unit:
                 await store_.submit(unit, c.id, c.lease_until)
-            await _retally(db, run)
         raise
 
 
 class TextPassWorker:
     """Works text passes, reading their texts from `archive`, through `models`, the process's
     Model gate. With `nights_only` (the schedule off: only a CLI nightly runs), a pass not the
-    owner's only on a night's account (`store.fulltext.decide`), the owner's at once; another
-    ends with nothing done, and the startup sweep of a `serve` with the schedule on submits it
-    again."""
+    owner's only while a nightly runs (`store.fulltext.decide`), the owner's at once; another
+    ends with nothing done, and the next nightly's passes step, or the startup sweep of a
+    `serve` with the schedule on, submits it again."""
 
     def __init__(
         self,
@@ -127,27 +107,27 @@ class TextPassWorker:
         await _sweep(self.db, deep=False)
 
     async def __call__(self, item: WorkItem) -> Later | None:
-        batching = _wide if self.models.can_batch else None
+        until = item.batch_until
+        lease = LEASE if until is None else _wide(until)
         async with self.db.write("claim a text pass") as unit:
-            decision = await store_.decide(
-                unit, int(item.key), LEASE, batching=batching, nights_only=self.nights_only
-            )
+            decision = await store_.decide(unit, int(item.key), lease, nights_only=self.nights_only)
         if (c := decision.claimed) is None:
             return _unclaimed(decision)
-        night = c.night
-        run = None if night is None else on_run(self.db, self.models, night.run_id)
-        until = None if night is None or batching is None else night.batch_until
         with spending(deadline=until) if until is not None else nullcontext():
-            async with _tried_again(self.db, item, c, run):
+            async with _tried_again(self.db, item, c):
                 done = await fulltext.wave(
-                    self.db, self.config, self.archive, [c], run=run, models=self.models
+                    self.db,
+                    self.config,
+                    self.archive,
+                    [c],
+                    models=self.models,
+                    batched=until is not None,
                 )
-        await _retally(self.db, run)
         return _awaiting(done["awaiting_text"] > 0)
 
 
 def _wide(until: datetime) -> timedelta:
-    """How long a night's try is claimed for while its night batches: past the batch deadline
+    """How long a try sent in a night's batches claims its pass: past the batch deadline
     `until`, and its drain, by a lease (`fulltext.work` claims a re-run's so)."""
     return LEASE + DRAIN + max(until - datetime.now(UTC), timedelta(0))
 

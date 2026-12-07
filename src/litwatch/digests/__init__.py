@@ -1,7 +1,8 @@
 """Digests (docs/specs/v1/digests.md): each followed topic's written overview of a day or a week,
 by its depth. A Focus topic's daily digest lists its due papers at Fit central and related; an
 Area's names one or two picks among the papers graded must read; every topic gets a weekly one,
-written on Monday for the week before.
+written on Monday for the week before, or by the next night that writes digests when a night
+whose judging failed wrote none (docs/plans/a3-lanes.md, D8).
 
 A digest covers the papers due when it is written (`store.digests.due`), so a paper that became
 eligible late is in the next one. Published digests are final; one whose writer call failed is
@@ -298,13 +299,22 @@ async def retry_failed(
 async def nightly(
     db: DatabaseGate, run: ModelRun, tree: Taxonomy, today: date, *, rules: word.Rules
 ) -> None:
-    """The night's digests: the failed ones again, today's daily digests, and on a Monday the
-    weekly digests of the week before. Each topic's are written in that order, the topics
+    """The night's digests: the failed ones again, today's daily digests, and the weekly
+    digests of the last full week (Monday to Sunday) a topic has none of yet: on a Monday the
+    week before's, and on a later day one a night whose judging failed withheld
+    (docs/plans/a3-lanes.md, D8). Each topic's are written in that order, the topics
     concurrently, each in units of its own, so a batching run's writer calls go out together
     (digests.md, writing)."""
+    monday = today - timedelta(days=today.weekday() + 7)
+    topics = _active(tree)
     async with db.read("digests: the night") as unit:
         failed = await store_.failed(unit)
         released = await store_.released(unit, today)
+        weekly = {
+            t.slug
+            for t in topics
+            if await store_.state_of(unit, t.slug, DigestPeriod.WEEK, monday) is None
+        }
 
     async def topic_night(topic: Topic) -> None:
         for row in failed:
@@ -313,10 +323,9 @@ async def nightly(
                 await write(db, run, tree, topic, period, row["day"], rules=rules)
         if released and topic.depth in DAILY:
             await write(db, run, tree, topic, DigestPeriod.DAY, today, rules=rules)
-        if today.weekday() == 0:
-            monday = today - timedelta(days=7)
+        if topic.slug in weekly:
             await write(db, run, tree, topic, DigestPeriod.WEEK, monday, rules=rules)
 
     async with asyncio.TaskGroup() as group:
-        for topic in _active(tree):
+        for topic in topics:
             group.create_task(topic_night(topic))

@@ -49,7 +49,8 @@ log = logging.getLogger(__name__)
 
 class Wait(Exception):  # noqa: N818 - the end of a turn, not an error
     """A turn reached a wait still open: it ends, and its parent waits, pending with no lease,
-    until its children end or `until`, the wait's deadline (None: no deadline)."""
+    until its children end or `until`, the wait's deadline (None: no deadline); a body raises it
+    itself to look again at `until` (the nightly's digests' wait, `jobs.nightly._waited`)."""
 
     def __init__(self, until: datetime | None) -> None:
         super().__init__("waits for its children" if until is None else f"waits until {until}")
@@ -141,35 +142,6 @@ class Turn:
         found = await queue.children(self.unit, self.item.id, ids=waited.children)
         by_id = {c.id: c for c in found}
         return [_as_released(by_id[child_id], waited) for child_id in waited.children]
-
-    async def until(
-        self,
-        name: str,
-        over: Callable[[], Awaitable[bool]],
-        *,
-        deadline: datetime | None,
-        released: Callable[[Waited], Awaitable[None]] | None = None,
-    ) -> Waited:
-        """The parent's live wait `name` (`store.work.record_wait`), until `deadline` (None: no
-        deadline): over when
-        `over`, read in this turn under the parent's row lock, says so; released then by
-        `children`, or by `deadline` once that has passed first (`store.work.release_live`), and
-        `released` writes what goes with the release, in this turn's unit; while it holds,
-        `Wait`. What can make `over` true must make the parent due in its own transaction, which
-        takes the parent's row after this turn commits (the night wake, migration 0060); the
-        clock alone makes it due at `deadline`. Once released, the record, whatever `over` says
-        since."""
-        waited = await queue.read_wait(self.unit, self.item.id, name)
-        if waited is None:
-            await queue.record_wait(self.unit, self.item.id, name, [], deadline=deadline, live=True)
-        elif waited.released is not None:
-            return waited
-        done = await queue.release_live(self.unit, self.item.id, name, over=await over())
-        if done is None:
-            raise Wait(deadline)
-        if released is not None:
-            await released(done)
-        return done
 
     async def step(
         self,

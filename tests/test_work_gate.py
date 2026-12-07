@@ -538,7 +538,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         async with db.write("submit") as unit:
             await queue.submit(unit, repeated, str(n))
     async with db.write("submit") as unit:
-        await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "3011")
+        await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
     await submit(db, "job", "1")
     await submit(db, "test:holder", "1", admission="deliver:archive")
     gate = WorkGate(db)
@@ -559,7 +559,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
         patched.setattr(WriteUnit, "execute", recording)
         async with db.write("take") as unit:
             taken = await queue.take(unit, ["fulltext"], LONG)
-    assert taken is not None and taken.key == "3011"
+    assert taken is not None and taken.key == "needy"
     (decided, decided_with), (again, again_with) = asked  # under the claim lock, then locked
     assert "test:busy" in decided and "test:busy" in again  # the need is read
     await conn.execute(  # pending again, as both statements found it

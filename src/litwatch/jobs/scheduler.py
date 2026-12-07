@@ -186,8 +186,8 @@ def unserved(config: Config) -> nightly.Check:
     """Why a nightly fire's first turn runs nothing, or None: the schedule is off (every `serve`
     runs the fires, so one a killed `serve` left started goes on, and holds its admission no
     longer than it runs); a run served it meanwhile (under the `nightly` admission, which every
-    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`; or the
-    schedule's expression no longer fires then."""
+    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`, unless the
+    image before had started it; or the schedule's expression no longer fires then."""
 
     async def check(turn: Turn) -> str | None:
         if not config.schedule.enabled:
@@ -195,7 +195,9 @@ def unserved(config: Config) -> nightly.Check:
         fired = datetime.fromisoformat(turn.item.key)
         if await runs.served(turn.unit, NIGHTLY.kind, fired):
             return "a run served it"
-        if datetime.now(UTC) - fired > CATCH_UP:
+        # One the image before had started is not new to catch up (`EARLIER_ATTEMPT`).
+        started = turn.item.scope.get(work.EARLIER_ATTEMPT, False)
+        if datetime.now(UTC) - fired > CATCH_UP and not started:
             return f"due more than {CATCH_UP} ago"
         last = _last(config.schedule.nightly, fired.astimezone(config.schedule.zone))
         if last is None or last.astimezone(UTC) != fired.astimezone(UTC):
@@ -205,10 +207,12 @@ def unserved(config: Config) -> nightly.Check:
     return check
 
 
-def nightly_worker(db: DatabaseGate, config: Config, models: ModelGate) -> nightly.NightlyWorker:
+def nightly_worker(
+    db: DatabaseGate, config: Config, models: ModelGate, *, archived: bool = True
+) -> nightly.NightlyWorker:
     """The Worker of the nightly's fires (`jobs.nightly.worker`), through `models`, the
-    process's Model gate."""
-    return nightly.worker(db, config, models, unserved(config))
+    process's Model gate; `archived`: an archive reads the passes' texts."""
+    return nightly.worker(db, config, models, unserved(config), archived=archived)
 
 
 class PublicationsWorker:

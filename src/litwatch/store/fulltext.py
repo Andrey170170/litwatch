@@ -14,16 +14,14 @@ text passes as many at once as the passes lane admits, and Deep passes one at a 
 (`submit`). A paper brought back after a withdrawal has its passes submitted again
 (`submit_restored`).
 
-A nightly dispatches the text passes of the regular queue not the owner's (docs/plans/a3-lanes.md,
-D2): its passes step opens its dispatch (`open_dispatch`), and while that is open the take of
-such a pass's item reserves it for the night (`store.work.take`), the decision made once; its
-claim (`decide`) stamps the reservation on the pass (`night_id`), kept by a claim that takes a
-lost one over; a try's outcome goes on the night's run with its pass write (`counted`). The
-night's waits read what its reservations and tries left (`night_idle`, `night_flying`)."""
+A text pass's try not the owner's taken while a nightly batches runs to the night's batch
+deadline its take gave its item (`store.work.take`), claimed for as long (`decide`); a nightly's
+passes step takes back the long claims an image before left, and runs its retry sweep once
+(`take_back`, `night_swept`)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, LiteralString
@@ -46,15 +44,7 @@ from litwatch.core.fulltext import (
     TextPass,
     TextRead,
 )
-from litwatch.core.work import (
-    DEEP_REQUEST,
-    ROUTED,
-    TEXT_AUTOMATIC,
-    TEXT_BACKGROUND,
-    TEXT_REQUEST,
-    declared,
-    pass_work,
-)
+from litwatch.core.work import DEEP_REQUEST, TEXT_REQUEST, pass_work
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import runs as runs_store
@@ -96,135 +86,25 @@ async def submit(
     )
 
 
-@dataclass(frozen=True)
-class Night:
-    """The nightly whose dispatch claimed a text pass's try (D2): the night's parent (`id`),
-    its run, which the try's calls and outcome go on, and its batch deadline (`batch_until`,
-    passed or not) while it batches."""
-
-    id: int
-    run_id: int
-    batch_until: datetime | None
-
-
-def _night(row: dict[str, Any]) -> Night | None:
-    if row["night_id"] is None:
-        return None
-    until = row["night_batch_until"]
-    batch_until = None if until is None else datetime.fromisoformat(until)
-    return Night(row["night_id"], row["night_run"], batch_until)
-
-
-# Of a claimed pass `x` (its `night_id`): its night's run and batch deadline, joined as `n`.
-_NIGHT_COLUMNS = (
-    "x.night_id, n.run_id AS night_run, n.scope -> 'inputs' ->> 'batch_until' AS night_batch_until"
-)
-
-
-async def open_dispatch(unit: WriteUnit, night_id: int, *, runs: int, dispatch: bool) -> int:
-    """The night's passes step, once the queue is reconciled: under the nightly's row lock, its
-    retry sweep (`retry_failed`) and, with `dispatch` (an archive reads the texts), its dispatch
-    opened, in its first sweep (`store.work.dispatch_ctes`), and the passes' Work gates woken.
-    Done once: a step tried again finds it done and returns the count the first recorded, which
-    is on the nightly's run already, added in this unit. The unit holds the taxonomy lock shared,
-    as `retry_failed` does."""
+async def night_swept(unit: WriteUnit, night_id: int, *, reconciled: int, runs: int) -> None:
+    """A nightly's passes step, once the queue is reconciled (`reconciled` papers settled):
+    under the nightly's row lock, the base's retry sweep (`retry_failed`), and both counts added
+    to the night's run, in this unit. Done once: a step tried again finds it done
+    (`scope.swept`), so neither is counted twice and no pass the night has failed is retried
+    again. The unit holds the taxonomy lock shared, as `retry_failed` does."""
     await work.hold(unit, night_id)
     row = await (
         await unit.execute(
-            "SELECT run_id, scope -> 'dispatch' AS dispatch FROM work_items WHERE id = %s",
-            (night_id,),
+            "SELECT run_id, scope ? 'swept' AS swept FROM work_items WHERE id = %s", (night_id,)
         )
     ).fetchone()
     assert row is not None  # the step's parent
-    if row["dispatch"] is not None:
-        return row["dispatch"]["retried"]
-    retried = await retry_failed(unit, runs)
-    opened = {"open": dispatch, "first": True, "claimed": 0, "worked": 0, "retried": retried}
-    await work.merge_scope(unit, night_id, {"dispatch": opened})
-    await runs_store.add_counts(unit, row["run_id"], {"fulltext_retried": retried})
-    await work.notify(unit, TEXT_WORK)
-    return retried
-
-
-async def first_swept(unit: WriteUnit, night_id: int, *, dispatch: bool) -> None:
-    """The night's first sweep is over (its wait released, in the nightly's turn, which holds
-    its row): its dispatch goes on, past the first sweep, while the digests wait (`dispatch`),
-    or closes."""
-    await unit.execute(
-        "UPDATE work_items SET scope = jsonb_set(scope, '{dispatch}', scope -> 'dispatch' "
-        "|| jsonb_build_object('first', false, 'open', %s)) WHERE id = %s AND scope ? 'dispatch'",
-        (dispatch, night_id),
-    )
-    await work.notify(unit, TEXT_WORK)
-
-
-async def close_dispatch(unit: WriteUnit, night_id: int) -> None:
-    """The night's dispatch closes (its digests' wait released, in its turn): no try of the
-    night starts after it, and the passes not the owner's wait for the night's end."""
-    await unit.execute(
-        "UPDATE work_items SET scope = jsonb_set(scope, '{dispatch,open}', 'false') "
-        "WHERE id = %s AND scope ? 'dispatch'",
-        (night_id,),
-    )
-
-
-async def counted(unit: WriteUnit, c: Claimed, outcome: str) -> None:
-    """In the unit that records a try of the claimed pass with `outcome` (`fulltext.record`,
-    `fulltext.judged`): a try of a night's (`Claimed.night`) counts on the night's run, once, and
-    one written or failed against the night's `--limit` (`store.work.dispatch_ctes`), as the base
-    nightly spent it. The nightly's row is locked as the unit commits, after every row it locked
-    for the try."""
-    night = c.night
-    if night is None:
+    if row["swept"]:
         return
-    await runs_store.add_counts(unit, night.run_id, {outcome: 1})
-    if outcome in ("briefs_written", "fulltext_failed"):
-        unit.at_commit(("night worked", c.id), lambda: _worked(unit, night.id))
-
-
-async def _worked(unit: WriteUnit, night_id: int) -> None:
-    await unit.execute(
-        "UPDATE work_items SET scope = jsonb_set(scope, '{dispatch,worked}', "
-        "to_jsonb((scope -> 'dispatch' ->> 'worked')::int + 1)) "
-        "WHERE id = %s AND scope ? 'dispatch'",
-        (night_id,),
-    )
-
-
-async def night_flying(unit: ReadUnit, night_id: int) -> bool:
-    """Whether a try of the night is under way: its pass reserved for the night (`store.work
-    .take`) or running under its claim, and its item running, or due to claim it or take a lost
-    claim over (which keeps it). A try that raised leaves its pass running until its claim
-    lapses, its next item waiting for that, and one that failed waits for a later retry: it is
-    under way no longer."""
-    row = await (
-        await unit.execute(
-            "SELECT EXISTS (SELECT 1 FROM fulltext_passes f JOIN work_items w "
-            "ON w.kind = %(work)s AND w.key = f.id::text AND w.state <> 'ended' "
-            "WHERE f.night_id = %(night)s AND (f.state = 'running' OR f.reserved) "
-            "AND (w.state = 'running' OR w.not_before <= now())) AS flying",
-            {"night": night_id, "work": TEXT_WORK},
-        )
-    ).fetchone()
-    assert row is not None  # a SELECT of a value has its row
-    return row["flying"]
-
-
-async def night_idle(unit: ReadUnit, night_id: int) -> bool:
-    """Whether the night has no try under way (`night_flying`) and none its dispatch claims now
-    (`store.work.dispatch_ctes`, as the take decides it). What the night's first sweep and its
-    digests' wait wait for (D2), read in its turn under its row lock."""
-    if await night_flying(unit, night_id):
-        return False
-    row = await (
-        await unit.execute(
-            f"WITH {work.dispatch_ctes('n.id = %(night)s')} "
-            "SELECT EXISTS (SELECT 1 FROM dispatch) AS due",
-            {"night": night_id},
-        )
-    ).fetchone()
-    assert row is not None  # a SELECT of a value has its row
-    return not row["due"]
+    retried = await retry_failed(unit, runs)
+    await work.merge_scope(unit, night_id, {"swept": True})
+    counts = {"fulltext_reconciled": reconciled, "fulltext_retried": retried}
+    await runs_store.add_counts(unit, row["run_id"], counts)
 
 
 def _by_id(row: dict[str, Any]) -> int:
@@ -277,11 +157,11 @@ async def open_ids(unit: ReadUnit, *, deep: bool = False) -> list[int]:
     passes, read without locking them: what a process that starts serving them looks at, each
     in a unit of its own (`submit_open`), a pass claimed by a process now gone included, and
     that a claim may take at all (`_eligible`: not a dropped paper's, nor a text pass of an
-    older revision), in `claim`'s order (a nightly's `--limit` charges the first)."""
+    older revision)."""
     rows = await (
         await unit.execute(
             "SELECT f.id FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
-            f"WHERE {_open(deep)} ORDER BY f.priority, f.tried_at NULLS FIRST, f.id",
+            f"WHERE {_open(deep)} ORDER BY f.id",
             {"job": None, "claimable": _CLAIMABLE},
         )
     ).fetchall()
@@ -586,7 +466,6 @@ class Claimed:
     use_pdf: bool = False  # the owner's "Use the PDF": read its PDF, not its LaTeX
     unusable_runs: int = 0  # how far down `brief`'s list it starts (models.md, roles)
     job: int | None = None  # the re-run whose pass it is, which its settling keeps working
-    night: Night | None = None  # the nightly the try was reserved for (`decide`, `counted`)
 
 
 # Whether Deep pass `f` has an attempt open: its job was submitted, or may have been.
@@ -613,10 +492,7 @@ async def claim(
     dismissal says, as following its job spends nothing new and ends its attempt. Text passes
     a re-run works only for that `job`, and none of them without it. With `pass_id`, that pass
     alone, and with `wide`, one running under a claim longer than that too: its item's claim
-    (`decide`), stamped with the night its take reserved it for, or keeping the night of a claim
-    it takes over (D2). Without either (`litwatch fulltext`): while a nightly has started, no
-    pass not the owner's, which only its dispatch claims; and never a pass of a night's, running
-    or reserved, which its item claims and bills on the night's run."""
+    (`decide`)."""
     rows = await (
         await unit.execute(
             f"""
@@ -625,26 +501,19 @@ async def claim(
                 WHERE {_eligible(deep)}
                   AND NOT f.id = ANY(%(besides)s)
                   AND (%(pass)s::bigint IS NULL OR f.id = %(pass)s) AND {_TAKEABLE}
-                  AND (%(pass)s::bigint IS NOT NULL OR %(job)s::bigint IS NOT NULL
-                       OR NOT (f.night_id IS NOT NULL AND (f.state = 'running' OR f.reserved))
-                       AND (NOT {_ROUTED}
-                            OR NOT EXISTS (SELECT 1 FROM work_items n WHERE {work.started("n")})))
                 ORDER BY f.priority, f.tried_at NULLS FIRST, f.id
                 LIMIT %(limit)s FOR UPDATE OF f SKIP LOCKED
             ), claimed AS (
                 UPDATE fulltext_passes f SET state = 'running', tried_at = now(),
-                    lease_until = now() + %(lease)s,
-                    night_id = CASE WHEN f.state = 'running' OR f.reserved THEN f.night_id END,
-                    reserved = false
+                    lease_until = now() + %(lease)s
                 FROM taken WHERE f.id = taken.id
                 RETURNING f.id, f.kind, f.reason, f.paper_revision, f.lease_until, f.paper_id,
-                          f.retry_text, f.use_pdf, f.unusable_runs, f.job_id, f.night_id
+                          f.retry_text, f.use_pdf, f.unusable_runs, f.job_id
             )
             SELECT {COLUMNS}, x.id AS pass_id, x.kind, x.reason, x.paper_revision AS pass_revision,
                    x.lease_until, x.retry_text, x.use_pdf, x.unusable_runs, x.job_id,
-                   k.slug, k.name, k.description, k.parent, k.threshold, {_NIGHT_COLUMNS}
+                   k.slug, k.name, k.description, k.parent, k.threshold
             FROM claimed x JOIN papers p ON p.id = x.paper_id
-            LEFT JOIN work_items n ON n.id = x.night_id
             LEFT JOIN LATERAL (SELECT primary_class FROM classifications
                                WHERE paper_id = p.id
                                ORDER BY paper_revision DESC, id DESC LIMIT 1) c ON true
@@ -674,7 +543,6 @@ async def claim(
             use_pdf=r["use_pdf"],
             unusable_runs=r["unusable_runs"],
             job=r["job_id"],
-            night=_night(r),
         )
         for r in rows
     ]
@@ -684,17 +552,11 @@ async def claim(
 class Decision:
     """What a pass's work item finds to do with its pass (`decide`): work it, `claimed`; wait
     for another owner's live claim to end at `held_until`; or nothing, as it is done, failed,
-    gone, not the regular queue's to take, or no night's where only a night's are served."""
+    gone, not the regular queue's to take, or not the owner's while no nightly runs where only
+    a nightly's are worked (`nights_only`)."""
 
     claimed: Claimed | None = None
     held_until: datetime | None = None
-
-
-# Of `fulltext_passes f`: a text pass not the owner's (`core.work.pass_work`), whose try, while a
-# nightly has started, only its dispatch takes (`store.work.NEEDS`).
-_ROUTED = f"(f.kind <> 'deep' AND f.priority >= {TEXT_PRIORITY})"
-assert all(ROUTED in declared(c).needs for c in (TEXT_AUTOMATIC, TEXT_BACKGROUND))
-assert pass_work(False, TEXT_PRIORITY - 1) == TEXT_REQUEST
 
 
 async def decide(
@@ -703,7 +565,6 @@ async def decide(
     lease: timedelta,
     *,
     deep: bool = False,
-    batching: Callable[[datetime], timedelta] | None = None,
     nights_only: bool = False,
 ) -> Decision:
     """Decide what the pass's work item does with it (`Decision`), claiming it for `lease` when
@@ -711,32 +572,23 @@ async def decide(
     it (a settle relabelling it) waited for, and then read in a statement of its own, so the
     decision is on the pass as it stands, and the claim is made under that same lock: a
     runnable pass never ends untried. A text pass running under a claim longer than `LEASE` is
-    taken over (`_TAKEABLE`): only an item of the pass, batching, takes one so, and this one is
-    the pass's one item, so that one's process is gone.
-
-    A text pass's try is claimed as its item's take decided it (D2, `store.work.take`): for the
-    night its reservation names, or, unreserved, for none, never decided again here; one taken
-    over keeps the stamp of the claim it takes over. A try of a night that batches is claimed
-    for as long as `batching` gives for its batch deadline (when some provider batches). With
-    `nights_only`, a pass not the owner's is claimed only on a night's account; the owner's at
-    once. A reservation not claimed is let go."""
+    taken over (`_TAKEABLE`): only an item of the pass sent in a night's batches claims one so,
+    and this one is the pass's one item, so that one's process is gone. With `nights_only` (the
+    schedule off), a text pass not the owner's is claimed only while a nightly runs, as the base
+    nightly worked them inline; the owner's at once."""
     wide = None if deep else LEASE
     await unit.execute("SELECT 1 FROM fulltext_passes WHERE id = %s FOR UPDATE", (pass_id,))
-    if not deep:
-        kept = await (
+    if nights_only and not deep:
+        row = await (
             await unit.execute(
-                f"SELECT n.id AS night_id, {_ROUTED} AS routed, "
-                "n.scope -> 'inputs' ->> 'batch_until' AS until "
-                "FROM fulltext_passes f LEFT JOIN work_items n ON n.id = f.night_id "
-                "AND (f.state = 'running' OR f.reserved) WHERE f.id = %s",
+                f"SELECT f.priority >= {TEXT_PRIORITY} AS automatic, EXISTS (SELECT 1 "
+                f"FROM work_items n WHERE {work.started('n')}) AS night "
+                "FROM fulltext_passes f WHERE f.id = %s",
                 (pass_id,),
             )
         ).fetchone()
-        if nights_only and kept is not None and kept["night_id"] is None and kept["routed"]:
-            await _unreserved(unit, pass_id)
+        if row is not None and row["automatic"] and not row["night"]:
             return Decision()
-        if batching is not None and kept is not None and kept["until"] is not None:
-            lease = batching(datetime.fromisoformat(kept["until"]))
     # The claim is one statement; why it took nothing is read in another. What the two read
     # beside the pass's row (its paper: a withdrawal, say) may change between them: a pass
     # the second finds runnable is claimed again.
@@ -754,18 +606,9 @@ async def decide(
             )
         ).fetchone()
         if row is None or not row["open"]:
-            await _unreserved(unit, pass_id)
             return Decision()
         if not row["takeable"]:
-            await _unreserved(unit, pass_id)
             return Decision(held_until=row["held_until"])
-
-
-async def _unreserved(unit: WriteUnit, pass_id: int) -> None:
-    """Let go of the pass's reservation (`store.work.take`) its item does not claim."""
-    await unit.execute(
-        "UPDATE fulltext_passes SET reserved = false WHERE id = %s AND reserved", (pass_id,)
-    )
 
 
 async def job_open(unit: ReadUnit, job_id: int) -> int:
@@ -801,25 +644,21 @@ async def release_job(unit: WriteUnit, job_id: int) -> None:
             await submit(unit, r["id"])
 
 
-async def take_back(unit: WriteUnit, lease: timedelta, night_id: int) -> int:
-    """End the leases on the regular queue's text passes taken for longer than `lease`: a
-    batching nightly's of an image before (inline) or of a night past, which the passes step of
-    night `night_id` calls, so the run that held them is dead (its own night's, claimed once a
-    step tried again had opened its dispatch, are live; a re-run's, which may batch beside the
-    night, are its job's). One of no night's (an image before's, inline) is to try again, its
-    retry data kept, so this night's dispatch claims it afresh; one of a night past keeps its
-    stamp, and its item takes it over on that night's run. Returns how many. The unit holds the
-    taxonomy lock shared, as in `retry_failed`."""
+async def take_back(unit: WriteUnit, lease: timedelta) -> int:
+    """End the leases on the regular queue's text passes taken for longer than `lease` that no
+    item of theirs runs: an image before's batching nightly's, which claimed them inline and is
+    dead once a nightly's passes step calls this (a try of this image sent in a night's batches
+    runs under its item, `store.work.take`, and one whose process is gone its item takes over; a
+    re-run's are its job's). Each pass's item is submitted to take it over. Returns how many.
+    The unit holds the taxonomy lock shared, as in `retry_failed`."""
     require_lock(unit)
     rows = await (
         await unit.execute(
-            "UPDATE fulltext_passes SET "
-            "state = CASE WHEN night_id IS NULL THEN 'ready' ELSE state END, "
-            "lease_until = CASE WHEN night_id IS NULL THEN NULL "
-            "ELSE now() - interval '1 second' END "
-            "WHERE kind <> 'deep' AND state = 'running' AND job_id IS NULL "
-            "AND night_id IS DISTINCT FROM %s AND lease_until - tried_at > %s RETURNING id",
-            (night_id, lease),
+            "UPDATE fulltext_passes f SET lease_until = now() - interval '1 second' "
+            "WHERE f.kind <> 'deep' AND f.state = 'running' AND f.job_id IS NULL "
+            "AND f.lease_until - f.tried_at > %s AND NOT EXISTS (SELECT 1 FROM work_items w "
+            "WHERE w.kind = %s AND w.key = f.id::text AND w.state = 'running') RETURNING f.id",
+            (lease, TEXT_WORK),
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order

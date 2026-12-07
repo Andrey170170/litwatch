@@ -50,6 +50,7 @@ from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates.database import LOCKS
 from litwatch.gates.work import WorkGate
 from litwatch.intake import batch
+from litwatch.jobs import nightly
 from litwatch.llm import ProviderError
 from litwatch.store import analyses as analyses_store
 from litwatch.store import digests as digests_store
@@ -499,18 +500,22 @@ async def test_a_pass_awaiting_text_over_a_week_waits_for_the_owner(db: Session)
 async def test_the_nightly_run_retries_failed_passes_and_works_the_queue(
     db: Session, gate, monkeypatch
 ):
+    """The night's retry sweep makes the failed pass ready, counted on the night's run; its
+    item, queue work, tries it on a `fulltext` run of its own (docs/plans/a3-lanes.md, D2)."""
     await analysed(db, "solid")  # nothing left for the night's other steps
     await graded(db, "central")
     await db.execute(
         "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1 WHERE kind <> 'deep'"
     )
-    fake = ready(FakeArchive())
+    fake, writer = ready(FakeArchive()), Writer()
     monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
-    run_id = await nightly_run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
+    run_id = await nightly_run(gate, CONFIG, fetch=False, models=writer.gate(CONFIG))
+    async with serving(WorkGate(gate), workers(gate, fake, writer)):  # queued before the night
+        await until(lambda: state_is(db, "done"), "the retried pass")
     counts = (await in_read(db, runs.get, run_id))["counts"]
-    assert (counts["fulltext_retried"], counts["briefs_written"]) == (1, 1)
-    assert counts["calls"]["brief"]["calls"] == 1  # on the nightly run
-    assert (await passes(db))[0]["state"] == "done"
+    assert counts["fulltext_retried"] == 1 and "briefs_written" not in counts
+    (own,) = await (await db.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")).fetchall()
+    assert own["counts"]["briefs_written"] == 1 and own["counts"]["calls"]["brief"]["calls"] == 1
 
 
 async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db: Session):
@@ -528,11 +533,11 @@ async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db
         assert await retry == 1
 
 
-async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):
-    """Each pass's item works a wave of one, a night's many at once while it batches: their
-    reads on one archive share its bound (`CONCURRENCY`), not one bound each."""
-    from types import SimpleNamespace  # noqa: PLC0415
-
+async def test_batched_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):
+    """Each pass's item works a wave of one, a night's many at once while they wait on its
+    batches outside the lane's slots: their reads on one archive share its bound
+    (`CONCURRENCY`), not one bound each (docs/plans/a3-lanes.md, D2: archive reads stay
+    bounded)."""
     reading, most = 0, 0
 
     async def read(archive, c):
@@ -553,8 +558,10 @@ async def test_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeyp
     monkeypatch.setattr(fulltext, "still_wanted", wanted)
     monkeypatch.setattr(fulltext, "record_in_change", unrecorded)
     shared = archive(FakeArchive())
-    claimed = cast(Any, [SimpleNamespace(night=None)] * fulltext.CONCURRENCY)  # no night's
-    waves = [fulltext.wave(cast(Any, None), CONFIG, shared, claimed) for _ in range(3)]
+    claimed = cast(Any, [object()] * fulltext.CONCURRENCY)
+    waves = [
+        fulltext.wave(cast(Any, None), CONFIG, shared, claimed, batched=True) for _ in range(3)
+    ]
     await asyncio.gather(*waves)
     assert most == fulltext.CONCURRENCY
 
@@ -1016,9 +1023,10 @@ async def test_an_item_waits_for_a_unit_that_holds_its_pass_then_works_it(db: Se
     fake, writer = ready(FakeArchive()), Writer()
     other = await sessions.sibling(db)
 
-    async def untaken() -> bool:  # the take passes over a pass a unit holds, never waits on it
+    async def blocked() -> bool:  # the item's decision waits for the row
         found = await db.execute(
-            "SELECT count(*) AS n FROM work_items WHERE kind = 'fulltext' AND state = 'pending'"
+            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND query LIKE 'SELECT 1 FROM fulltext_passes WHERE id = % FOR UPDATE'"
         )
         return (await found.fetchone())["n"] == 1
 
@@ -1029,8 +1037,8 @@ async def test_an_item_waits_for_a_unit_that_holds_its_pass_then_works_it(db: Se
             await other.execute(
                 "SELECT 1 FROM fulltext_passes WHERE id = %s FOR UPDATE", (row["id"],)
             )
-            async with serving(WorkGate(gate), workers(gate, fake, writer)):  # it looked: asleep
-                assert await untaken() and writer.asked == []
+            async with serving(WorkGate(gate), workers(gate, fake, writer)):
+                await until(blocked, "the item waits for the row")
                 await held.aclose()  # the settle commits, leaving the pass runnable
                 await until(lambda: item_ended(db, row["id"]), "the item ends")
     finally:
@@ -1363,6 +1371,7 @@ async def test_a_new_arxiv_version_is_read_again_by_the_next_nightly_run(
     assert await in_read(db, fulltext_store.outdated) == [P.id]
     fake = ready(FakeArchive(), version=2)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
+    monkeypatch.setattr(nightly, "WAIT_TICK", timedelta(milliseconds=200))  # it waits for it
     await nightly_run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
     old, new = await passes(db)
     assert (old["arxiv_version"], new["state"], new["paper_revision"], new["arxiv_version"]) == (

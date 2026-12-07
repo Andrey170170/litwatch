@@ -7,47 +7,43 @@ one nightly at a time, no intake command beside it, and no other digest writer (
 `litwatch digests write`) until it ends. Background work runs beside it, behind it in line.
 
 The parent's first turn fixes the night's inputs in its scope (`Turn.fixed`): its window, its
-digest day, and its deadline, the night's (`Schedule.night`) when it started inside the night's
-window, else its own start, so it sends no batch. While a provider batches and the deadline is
-ahead, the night batches: each step's calls go in the gate's batches for it (`llm.context`). It
-opens the run, one per nightly, the parent's across its turns (`Turn.run`).
+digest day, its deadline, the night's (`Schedule.night`) when it started inside the night's
+window, else its own start, so it sends no batch, and whether an archive reads the passes'
+texts. While a provider batches and the deadline is ahead, the night batches: each step's calls
+go in the gate's batches for it (`llm.context`). It opens the run, one per nightly, the parent's
+across its turns (`Turn.run`).
 
-The night dispatches its text passes (docs/plans/a3-lanes.md, D2): its passes step reconciles
-the full-text queue, retries the failed passes once for the night, and opens its dispatch
-(`steps.text_passes`); while that is open, the take of a due pass not the owner's reserves it
-for the night (`store.work.take`), as many as `--limit` allows in the base nightly's order, and
-its item claims it so (`store.fulltext.decide`), each try stamped with the night, its calls on
-the night's run and in its batches while it batches, and its outcome on the night's run with its
-pass write. A fresh try of such a pass while a night has started is its dispatch's alone
-(`store.work.NEEDS`); the owner's are claimed at once, beside it. The digest cutoff is the
-night's deadline when it batches, else `[digests] wait_minutes` from the grade step's end, a
-failed one's too, never past the night's deadline (`jobs.steps.cutoff`), fixed in the parent's
-scope as grading ends, before the passes step is submitted.
+The night's text passes are queue work (docs/plans/a3-lanes.md, D2): its passes step reconciles
+the full-text queue and retries the failed passes once (`steps.text_passes`); each pass, queued
+before the night or during it, is worked by its item in the passes lane, a try not the owner's
+taken while the night batches sent in the night's batches (`store.work.take`), each try on a
+`fulltext` run of its own. The digest cutoff is the night's deadline when it batches, else
+`[digests] wait_minutes` from the grade step's end, a failed one's too, never past the night's
+deadline (`jobs.steps.cutoff`), fixed in the parent's scope as grading ends.
 
-After the passes step the parent waits, until the cutoff, for the tries of the first sweep
-(`tries`: no try of the night reserved or under way, none its dispatch takes now,
-`store.fulltext.night_idle`),
-digests or not. With digests, dispatch goes on past the first sweep, a pass claimed as it comes
-due, and the digests wait (`texts`) until that is idle too and none of the Briefs and Weight
-re-checks queued since the night's first run is still to run (`store.digests.waiting_passes`),
-whoever queued it, or until the cutoff; dispatch closes then (without digests, after the first
-sweep). Both are live waits (`Turn.until`), read again in the parent's turn under its row lock,
-which a change to a pass or its paper makes due (the night wake, migration 0060). When the
-cutoff stopped either, the tries of the night under way then finish first (`drain`, with no
-deadline: a try's calls that a cancelled batch hands to normal calls are waited for); the
-digests' wait's end is counted (`digest_wait_ended`) when the passes it waits for are still not
-all run after that, on the run as the parent records it.
+Before the digests, the parent waits for the Briefs and Weight re-checks queued since the
+night's first run that the digests read (`store.digests.waiting_passes`), whoever queued them:
+it looks every `WAIT_TICK`, each look a turn, until none is left or the cutoff; past the cutoff
+only for those already running, for at most the batches' drain (`DRAIN`). With no archive no
+pass can run, so it does not wait. How long it waited, and how many were left, are fixed in its
+scope (`waited`) and recorded on the digests step's result; when some were left,
+`digest_wait_ended` is counted on the run in the turn that fixes it.
 
-A step that fails does not stop the night: the later steps run on what exists, the digests are still
-written, and the nightly ends done, its run's error naming the step. Its last turn closes the run
-with the counts summed from its steps' results (the tries' outcomes are on the run already),
-and releases the jobs on tonight's run (`store.jobs.release`), in the unit that ends the
-parent, under the `tonight` lock.
+A step that fails does not stop the night: the later steps run on what exists, and the nightly
+ends done, its run's error naming the step. The digests are written only when the night's
+judging held (D8): intake, classification, analysis and grading each ended done, and none failed
+for more than `FAILED_SHARE` of what it judged, counted over its tries (`_withheld`); otherwise
+the run's error names the step and its share, and it neither waits for the digests' passes nor
+writes or records a digest: the papers stay due for the next night's dailies, and the next
+night whose judging holds writes the last full week's weekly a topic has none of
+(`digests.nightly`).
+Its last turn closes the run with the counts summed from its steps' results, and releases the
+jobs on tonight's run (`store.jobs.release`), in the unit that ends the parent, under the
+`tonight` lock.
 
 Without digests (`--no-digests`) the night neither waits for the digests' passes nor writes
 digests: a window's are written by `jobs.digests.window` (the restart), which today's would
-otherwise take the papers of. It still waits for the first sweep's tries, and drains as above,
-before the parent ends: `litwatch digests write` run after it finds their Briefs written.
+otherwise take the papers of.
 
 A step that raises keeps what it counted (`StepWorker._kept`); a step whose process is killed
 mid-step, or whose database connection is lost as the gate settles it done, loses its counts
@@ -57,31 +53,21 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from litwatch.config import Config
-from litwatch.core.work import (
-    NIGHTLY,
-    STEPS,
-    Child,
-    Outcome,
-    Release,
-    Waited,
-    WorkItem,
-    step,
-    step_of,
-)
+from litwatch.core.work import NIGHTLY, STEPS, Child, Outcome, WorkItem, step, step_of
 from litwatch.gates.database import DatabaseGate, Named
 from litwatch.gates.work import Done, Settled
 from litwatch.jobs import steps
 from litwatch.jobs.context import ModelRun, on_run
-from litwatch.jobs.orchestrator import OrchestratorWorker, Turn
+from litwatch.jobs.orchestrator import OrchestratorWorker, Turn, Wait
 from litwatch.llm import ModelGate
+from litwatch.llm.batches import DRAIN
 from litwatch.llm.context import spending
 from litwatch.store import digests as digests_store
-from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import runs
 from litwatch.store import work as queue
@@ -91,6 +77,18 @@ from litwatch.store.work import CANCELLED
 log = logging.getLogger(__name__)
 
 OFF = "the schedule is off"  # why a fire runs nothing (`jobs.scheduler.unserved`)
+# How often the parent looks again at the passes the digests wait for.
+WAIT_TICK = timedelta(minutes=2)
+# The share of what a judging step judged that may fail with the digests still written (D8).
+FAILED_SHARE = 0.10
+# The judging steps whose failures withhold the digests, each with the counts its tries add of
+# what it judged, done and failed (`jobs.steps`); intake by its outcome alone.
+JUDGING: Mapping[str, tuple[str, str] | None] = {
+    "intake": None,
+    "classify": ("classified", "classification_failed"),
+    "analyse": ("analysed", "analysis_failed"),
+    "grade": ("graded", "grading_failed"),
+}
 
 # What keeps a scheduled fire from running: why, or None (`jobs.scheduler`).
 type Check = Callable[[Turn], Awaitable[str | None]]
@@ -109,10 +107,13 @@ def _night(value: list[str] | None) -> tuple[datetime, datetime] | None:
     )
 
 
-async def _inputs(turn: Turn, config: Config, models: ModelGate) -> dict[str, Any]:
+async def _inputs(
+    turn: Turn, config: Config, models: ModelGate, archived: bool = True
+) -> dict[str, Any]:
     """The night's inputs, as its first turn fixes them from the parent's scope (the CLI's
     flags; a test's `night` and `today`) and the clock: its window, its digest day, the night's
-    first run, its deadline and, when it batches, its batch deadline."""
+    first run, its deadline, when it batches its batch deadline, and whether an archive reads
+    the passes' texts (`archived`)."""
     o = turn.item.scope
     until = datetime.now(UTC)
     since = until - timedelta(days=o.get("days") or config.intake.window_days)
@@ -136,19 +137,23 @@ async def _inputs(turn: Turn, config: Config, models: ModelGate) -> dict[str, An
         "limit": o.get("limit"),
         "fetch": o.get("fetch", True),
         "digests": o.get("digests", True),
+        "archived": archived,
     }
 
 
-def body(config: Config, models: ModelGate, check: Check | None = None) -> Callable[[Turn], Any]:
-    """The nightly's turns, through `models`, the process's Model gate. A scheduled fire's
-    first turn ends it unrun when `check` says why (served already, too late)."""
+def body(
+    config: Config, models: ModelGate, check: Check | None = None, *, archived: bool = True
+) -> Callable[[Turn], Any]:
+    """The nightly's turns, through `models`, the process's Model gate; `archived`: an archive
+    reads the passes' texts. A scheduled fire's first turn ends it unrun when `check` says why
+    (served already, too late)."""
 
     async def nightly(turn: Turn) -> list[dict[str, Any]]:
         fixed = "inputs" in turn.item.scope
         if not fixed and check is not None and (why := await check(turn)) is not None:
             log.info("nightly %s: not run, %s", turn.item.key, why)
             return [{"say": f"not run: {why}"}]
-        night = await turn.fixed("inputs", lambda: _inputs(turn, config, models))
+        night = await turn.fixed("inputs", lambda: _inputs(turn, config, models, archived))
         window = (datetime.fromisoformat(night["since"]), datetime.fromisoformat(night["until"]))
         run_id = await turn.run("nightly", window)
         scope = {"run_id": run_id, "night": night}
@@ -156,63 +161,79 @@ def body(config: Config, models: ModelGate, check: Check | None = None) -> Calla
         names = [*(("intake",) if night["fetch"] else ()), "classify", "analyse", "grade"]
         for name in names:
             done.append(await turn.step(name, scope, work=step(name)))
-        # Fixed before the passes step is submitted, which opens the night's dispatch until it.
         graded = done[-1]
         cut = await turn.fixed("cutoff", lambda: _cutoff(turn, config, night, graded))
-        passes = {**scope, "cutoff": cut}
-        done.append(await turn.step("passes", passes, work=step("passes")))
-        if (done[-1].result or {}).get("texts", True):
-            await _waited(turn, run_id, night, datetime.fromisoformat(cut))
-        elif night["digests"]:  # no archive, no pass worked: released at once, with none
-            await turn.until("texts", _none, deadline=datetime.fromisoformat(cut))
-        if night["digests"]:
-            done.append(await turn.step("digests", scope, work=step("digests")))
-        return await _close(turn, run_id, done)
+        done.append(await turn.step("passes", scope, work=step("passes")))
+        withheld = await turn.fixed("withheld", lambda: _withheld(turn, run_id, done))
+        if night["digests"] and withheld is None:
+            waited = await _waited(turn, run_id, night, datetime.fromisoformat(cut))
+            digests = {**scope, "waited": waited}
+            done.append(await turn.step("digests", digests, work=step("digests")))
+        return await _close(turn, run_id, done, withheld or [])
 
     return nightly
 
 
-async def _waited(turn: Turn, run_id: int, night: dict[str, Any], cutoff: datetime) -> None:
-    """The night's waits on its passes (D2), each live (`Turn.until`) and released by `cutoff`
-    at the latest: the first sweep's tries (`tries`), then, with digests, the digests' passes
-    (`texts`), dispatch going on until then; then, if the cutoff stopped either, the drain.
-    When the digests go on with passes they wait for not run, the turn after the drain fixes
-    how many (`wait_ended`) and counts it on the night's run (`digest_wait_ended`), in its unit:
-    a close by cancel, failure or rollback keeps it."""
-    unit, parent, digests = turn.unit, turn.item.id, night["digests"]
+async def _withheld(turn: Turn, run_id: int, done: Sequence[Child]) -> list[str] | None:
+    """Why the night writes no digests (D8), or None when its judging held: a judging step
+    (`JUDGING`) that ended failed, or failed more than `FAILED_SHARE` of what it judged, counted
+    over its tries (what a try that raised kept on the run, `StepWorker._kept`, and the last
+    try's result; each step's counts are its own), fixed in the parent's scope as the passes
+    step has ended, so every later turn reads the same. Returns what to name on the run."""
+    run = await runs.get(turn.unit, run_id)
+    assert run is not None  # the run the parent opened
+    kept = Counter({k: v for k, v in (run["counts"] or {}).items() if isinstance(v, int)})
+    why: list[str] = []
+    for c in done:
+        name = step_of(c.kind)
+        if name is None or name not in JUDGING:
+            continue
+        if c.outcome == Outcome.FAILED:
+            why.append(f"{name} failed")
+            continue
+        if (keys := JUDGING[name]) is None:
+            continue
+        counted = kept + _counts([c])
+        ok, bad = counted[keys[0]], counted[keys[1]]
+        if bad > FAILED_SHARE * (ok + bad):
+            why.append(f"{name} failed for {bad} of {ok + bad} ({bad / (ok + bad):.0%})")
+    return why or None
+
+
+async def _waited(
+    turn: Turn, run_id: int, night: dict[str, Any], cutoff: datetime
+) -> dict[str, Any]:
+    """The digests' wait for their passes (D2), fixed in the parent's scope once over: looked at
+    every `WAIT_TICK`, each look a turn of its own (`Wait`), until `store.digests.waiting_passes`
+    reads none or the cutoff; past it, while those already running are not done, for at most
+    `DRAIN`. With no archive, none. Returns how long it waited (`seconds`, from its first look)
+    and how many passes were left (`left`); when some were, the turn that fixes it counts
+    `digest_wait_ended` on the run, in its unit, so a close by cancel, failure or rollback keeps
+    it."""
+    unit = turn.unit
     first = datetime.fromisoformat(night["first"])
+    began = datetime.fromisoformat(await turn.fixed("wait_began", _now))
 
-    async def idle() -> bool:
-        return await fulltext_store.night_idle(unit, parent)
-
-    async def swept(w: Waited) -> None:
-        on = digests and w.released == Release.CHILDREN
-        await fulltext_store.first_swept(unit, parent, dispatch=on)
-
-    async def texts_over() -> bool:
-        return await idle() and not await digests_store.waiting_passes(unit, first)
-
-    async def closed(_: Waited) -> None:
-        await fulltext_store.close_dispatch(unit, parent)
-
-    tries = await turn.until("tries", idle, deadline=cutoff, released=swept)
-    texts = None
-    if digests:
-        texts = await turn.until("texts", texts_over, deadline=cutoff, released=closed)
-    stopped = [w for w in (tries, texts) if w is not None and w.released == Release.DEADLINE]
-    if not stopped:
-        return
-    await _drained(turn)
-    if texts is None or texts.released != Release.DEADLINE:
-        return
-
-    async def left() -> int:
-        found = await digests_store.waiting_passes(unit, first)
-        if found > 0:  # some passes still running: the digests go on
+    async def over() -> dict[str, Any]:
+        now = datetime.now(UTC)
+        left = await digests_store.waiting_passes(unit, first) if night["archived"] else 0
+        if left and now < cutoff:
+            raise Wait(min(now + WAIT_TICK, cutoff))
+        if (
+            left
+            and now < cutoff + DRAIN
+            and await digests_store.waiting_passes(unit, first, running=True)
+        ):
+            raise Wait(min(now + WAIT_TICK, cutoff + DRAIN))
+        if left:  # some passes still not run: the digests go on
             await runs.add_counts(unit, run_id, {"digest_wait_ended": 1})
-        return found
+        return {"seconds": round((now - began).total_seconds()), "left": left}
 
-    await turn.fixed("wait_ended", left)
+    return await turn.fixed("waited", over)
+
+
+async def _now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 async def _cutoff(turn: Turn, config: Config, night: dict[str, Any], graded: Child) -> str:
@@ -224,26 +245,6 @@ async def _cutoff(turn: Turn, config: Config, night: dict[str, Any], graded: Chi
     return steps.cutoff(config, deadline, batching, ended).isoformat()
 
 
-async def _none() -> bool:
-    return True
-
-
-async def _drained(turn: Turn) -> None:
-    """Once the cutoff stopped a wait on the night's passes, the drain: a live wait, with no
-    deadline, for the tries of the night still under way (`night_flying`), as no try of the night
-    starts past the cutoff: through their batches' cancelling and the normal calls those hand
-    on to (the Model gate bounds those). One that failed, its pass parked for a later retry, is
-    under way no longer. With none under way when it is first reached, none."""
-    unit, parent = turn.unit, turn.item.id
-
-    async def landed() -> bool:
-        return not await fulltext_store.night_flying(unit, parent)
-
-    if await queue.read_wait(unit, parent, "drain") is None and await landed():
-        return
-    await turn.until("drain", landed, deadline=None)
-
-
 def _counts(children: Sequence[Child]) -> Counter[str]:
     """What the nightly's steps counted, summed from their results."""
     total: Counter[str] = Counter()
@@ -253,12 +254,18 @@ def _counts(children: Sequence[Child]) -> Counter[str]:
     return total
 
 
-async def _close(turn: Turn, run_id: int, done: Sequence[Child]) -> list[dict[str, Any]]:
+async def _close(
+    turn: Turn, run_id: int, done: Sequence[Child], withheld: Sequence[str]
+) -> list[dict[str, Any]]:
     """In the unit that ends the parent: close its run with what its steps counted, its error
-    naming the steps that failed, and release the jobs on tonight's run. Returns what the CLI's
-    command shows."""
+    naming the steps that failed and, when the night's judging failed (`withheld`), the shares
+    and that no digests were written; and release the jobs on tonight's run. Returns what the
+    CLI's command shows."""
     counts = _counts(await turn.children())
     failed = [f"{step_of(c.kind)} failed: {c.error}" for c in done if c.outcome == Outcome.FAILED]
+    failed += [w for w in withheld if not w.endswith(" failed")]
+    if withheld:
+        failed.append("no digests written: the night's judging failed")
     await runs.add_counts(turn.unit, run_id, dict(counts))
     await runs.finish(turn.unit, run_id, error="; ".join(failed) or None)
     await tally(turn.unit, run_id)
@@ -280,8 +287,7 @@ async def _shown(turn: Turn, run_id: int) -> list[dict[str, Any]]:
 async def cancelled(turn: Turn) -> list[dict[str, Any]]:
     """The owner cancelled the CLI's nightly: its run, if it opened one, closes with what its
     steps counted and the cancel as its error, and the jobs on tonight's run go. Its steps
-    still open were asked to cancel with it (`store.work.cancel`); its dispatch closed with the
-    cancel (`store.work.dispatch_ctes`), and its tries under way go on, on its run."""
+    still open were asked to cancel with it (`store.work.cancel`)."""
     if turn.run_id is None:
         await jobs_store.release(turn.unit)
         return [{"say": "cancelled before its run opened"}]
@@ -319,9 +325,15 @@ class NightlyWorker:
     Orchestrator's (`jobs.orchestrator`), its unit opened with the item's `locks`."""
 
     def __init__(
-        self, db: DatabaseGate, config: Config, models: ModelGate, check: Check | None = None
+        self,
+        db: DatabaseGate,
+        config: Config,
+        models: ModelGate,
+        check: Check | None = None,
+        *,
+        archived: bool = True,
     ) -> None:
-        self.db, self.body = db, body(config, models, check)
+        self.db, self.body = db, body(config, models, check, archived=archived)
 
     async def __call__(self, item: WorkItem) -> Settled:
         turns = OrchestratorWorker(
@@ -345,17 +357,23 @@ async def sweep(db: DatabaseGate, config: Config) -> None:
 
 
 def worker(
-    db: DatabaseGate, config: Config, models: ModelGate, check: Check | None = None
+    db: DatabaseGate,
+    config: Config,
+    models: ModelGate,
+    check: Check | None = None,
+    *,
+    archived: bool = True,
 ) -> NightlyWorker:
-    """The Worker of a nightly's parents, scheduled (with `check`) or the CLI's."""
-    return NightlyWorker(db, config, models, check)
+    """The Worker of a nightly's parents, scheduled (with `check`) or the CLI's; `archived`: an
+    archive reads the passes' texts."""
+    return NightlyWorker(db, config, models, check, archived=archived)
 
 
 class StepWorker:
     """Runs the nightly's step `name` on its Service (`jobs.steps`), its calls through `models`
     under the night's deadline, journalled on the parent's run, its counts its result
-    (`steps.timed`). `archived`: an archive reads the passes' texts, so the passes step says
-    so, and the nightly waits for their first tries and the digests for them."""
+    (`steps.timed`). `archived`: an archive reads the passes' texts (without one the passes
+    step says they wait)."""
 
     def __init__(
         self, db: DatabaseGate, config: Config, models: ModelGate, name: str, *, archived: bool
@@ -403,12 +421,11 @@ class StepWorker:
                 await steps.grade(db, config, run, limit)
             case "passes":
                 assert item.parent is not None  # a step is its nightly's child
-                passes = steps.Night(item.parent, self.archived)
-                await steps.text_passes(db, config, run, night=passes)
-                return {"texts": self.archived}
+                await steps.text_passes(db, config, run, night=item.parent, archived=self.archived)
             case "digests":
                 await steps.write_digests(db, config, run, date.fromisoformat(night["today"]))
                 await run.gateway.settle()  # its batches, a dead run's it took over included
+                return {"waited": item.scope.get("waited")}  # the wait for its passes
         return None
 
 

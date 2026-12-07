@@ -775,7 +775,10 @@ async def test_a_nightly_whose_step_fails_still_releases_tonights_jobs(
     monkeypatch.setattr(steps, "grade", grade)  # the job's chunk grades
     (night,) = await rows(conn, "SELECT * FROM runs WHERE kind = 'nightly'")
     assert night["finished_at"] is not None
-    assert night["error"] == "grade failed: RuntimeError: the grading went away"
+    assert night["error"] == (  # and so no digests (D8)
+        "grade failed: RuntimeError: the grading went away"
+        "; no digests written: the night's judging failed"
+    )
     assert await stranded(conn) == []
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await job_of(conn, job))["state"] == "done"

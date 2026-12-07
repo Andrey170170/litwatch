@@ -1,9 +1,9 @@
 """The full-text queue (docs/specs/v1/pipeline.md, section 6). A settle (`feedback.word`) queues
 a paper's Brief or Weight re-check; here passes are worked, by a re-run and `litwatch fulltext`
-inline, and otherwise each by its work item (`fulltext.worker`), the tries a nightly's dispatch
-claims included. A pass reads the paper's text from the
-archive, asked for at urgent priority. While the archive is still fetching it, the pass is
-awaiting text and is tried again after `TEXT_WAIT`, so it runs once the text is there.
+inline, and otherwise each by its work item (`fulltext.worker`), a nightly's included. A pass
+reads the paper's text from the archive, asked for at urgent priority. While the archive is
+still fetching it, the pass is awaiting text and is tried again after `TEXT_WAIT`, so it runs
+once the text is there.
 With the text, the `brief` role writes the Brief, a Gist and the Weight from the full text, which
 `record_in_change` stores and settles. Both kinds of pass make that one call.
 
@@ -157,8 +157,7 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
     for, with `brief.written` and, when that revision is still the paper's, `gist.written`.
     Without: the pass fails or waits for its text, as one for a dropped paper does whatever it
     got. A pass a re-run's ceiling stopped goes back unworked. Returns False when the worker no
-    longer held the pass. A night's try counts on the night's run, in this unit
-    (`store.fulltext.counted`)."""
+    longer held the pass."""
     c = a.claimed
     if not await store_.held(unit, c):
         return False
@@ -183,7 +182,6 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
         )
     else:
         await _add(unit, c, a, read)
-    await store_.counted(unit, c, _outcome(a))
     return True
 
 
@@ -241,26 +239,22 @@ async def judged(done: word.Change, c: Claimed, rules: word.Rules) -> str | None
     makes it again just before it submits, since the archive read can be long. It settles the
     paper itself, with the pass as claimed, since it reads what that settle decided, and the
     change leaves it settled: what the block writes after it (a pass given back, or submitted)
-    is no input a settle reads anew. A pass lost or dismissed is left to the change's settle. A
-    night's try that ends here counts on the night's run (`store.fulltext.counted`)."""
+    is no input a settle reads anew. A pass lost or dismissed is left to the change's settle."""
     unit = done.unit
     if not await store_.held(unit, c):
         return "lost"
     if await papers_store.dropped(unit, c.paper.id):  # a settle leaves its pass alone
         await store_.release(unit, c)
-        await store_.counted(unit, c, "fulltext_dismissed")
         return "fulltext_dismissed"
     done.settled |= await word.settle_many(
         unit, [c.paper.id], cause=Cause.VERDICT, rules=rules, claimed=c.id, job=c.job
     )
     label = await store_.label_of(unit, c.id)
     if label is None:
-        await store_.counted(unit, c, "fulltext_dropped")
         return "fulltext_dropped"
     # A Deep pass the owner asked for meanwhile runs all the same, now as their request.
     if label != (c.kind, c.reason) and c.kind != PassKind.DEEP:
         await store_.release(unit, c)
-        await store_.counted(unit, c, "fulltext_relabelled")
         return "fulltext_relabelled"
     return None
 
@@ -334,21 +328,19 @@ async def _let_go(db: DatabaseGate, claimed: list[Claimed]) -> None:
         log.warning("text passes: could not let go of %s claimed", len(claimed), exc_info=True)
 
 
-# Each archive client's reads in flight, `CONCURRENCY` at a time across every wave on it: the
-# passes' items each work a wave of one, many at once. A night's tries (`Claimed.night`), apart
-# from its passes lane's capacity, read under an allowance of their own, as the base nightly's
-# wave read on a client of its own: the owner's try never queues behind the night's reads.
-_READS: weakref.WeakKeyDictionary[ArchiveClient, dict[bool, asyncio.Semaphore]] = (
+# The reads in flight of the tries sent in a night's batches, `CONCURRENCY` at a time on each
+# archive client across their waves, as the base nightly's one wave read them: those tries run
+# outside the passes lane's capacity (`store.work._admitted`), each a wave of one. Any other wave
+# reads under an allowance of its own, its tries bounded by the lane, so the owner's try never
+# queues behind the night's reads.
+_BATCHED_READS: weakref.WeakKeyDictionary[ArchiveClient, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _reads(archive: ArchiveClient, *, night: bool) -> asyncio.Semaphore:
-    """The allowance of `archive`'s reads for a night's tries (`night`) or for the others."""
-    found = _READS.setdefault(archive, {})
-    if night not in found:
-        found[night] = asyncio.Semaphore(CONCURRENCY)
-    return found[night]
+def _batched_reads(archive: ArchiveClient) -> asyncio.Semaphore:
+    """The allowance of `archive`'s reads for the tries sent in a night's batches."""
+    return _BATCHED_READS.setdefault(archive, asyncio.Semaphore(CONCURRENCY))
 
 
 async def wave(
@@ -359,16 +351,19 @@ async def wave(
     *,
     run: ModelRun | None = None,
     models: ModelGate | None = None,
+    batched: bool = False,
 ) -> Counter[str]:
     """Try the claimed passes once: settle each paper (`still_wanted`), read the texts, and
-    write from them, `CONCURRENCY` at a time, the reads on `archive` across waves too, a night's
-    apart (`_reads`). The calls go on `run`, or on a run of kind `fulltext` opened through `models`
-    only when some text arrived. Returns how the tries ended."""
+    write from them, `CONCURRENCY` at a time; `batched` (tries sent in a night's batches), the
+    reads on `archive` across such waves too (`_batched_reads`). The calls go on `run`, or on a
+    run of kind `fulltext` opened through `models` only when some text arrived. Returns how the
+    tries ended."""
     counts: Counter[str] = Counter()
     rules = word.rules(config)
+    reads = _batched_reads(archive) if batched else asyncio.Semaphore(CONCURRENCY)
 
     async def read_one(c: Claimed) -> Attempt:
-        async with _reads(archive, night=c.night is not None):
+        async with reads:
             return await read(archive, c)
 
     wanted = []
