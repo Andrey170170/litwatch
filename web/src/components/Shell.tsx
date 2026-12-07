@@ -6,6 +6,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useRouter } from "@tanstack/react-router";
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useResortWatch } from "@/api/mutations";
 import { freshVisit } from "@/api/queries";
 import { useDesktop } from "@/hooks/useDesktop";
 import { countRender } from "@/lib/renders";
@@ -242,7 +243,18 @@ export function Shell() {
       at = location.pathname;
     });
   }, [router, qc]);
-  return useDesktop() ? <Desktop /> : <Phone />;
+  return (
+    <>
+      <ResortWatch />
+      {useDesktop() ? <Desktop /> : <Phone />}
+    </>
+  );
+}
+
+/** The watch over a taxonomy write's re-sorting, in a component of its own so its reads re-render nothing else. */
+function ResortWatch() {
+  useResortWatch();
+  return null;
 }
 
 /** "‹ Back" at the top of a deeper page on the desktop. */

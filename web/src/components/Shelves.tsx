@@ -1,9 +1,10 @@
 /**
  * Shelves: a list cut by rarity (Papers) or grade (a topic page), the top ones open with reading rows, the lower
  * ones folded to a count until opened, and any head folds or opens its shelf; each loads more as it scrolls (DESIGN.md, "Topics").
+ * When rows move under the reader (a list read again after a taxonomy write), the paper in view stays where it is.
  */
 import { useInfiniteQuery, type InfiniteData, type QueryKey, type UseInfiniteQueryOptions } from "@tanstack/react-query";
-import { useEffect, useReducer, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef } from "react";
 import { rc, type Shelf } from "@/lib/rarity";
 import { setShelfOpen, shelfOpen } from "@/lib/remember";
 import { ReadingRow, TableRow, type Row } from "./Rows";
@@ -28,7 +29,43 @@ export function Sentinel({ onSeen }: { onSeen: () => void }) {
   );
 }
 
-function ShelfView<P extends Page, K extends QueryKey>({ shelf, query, topic, listKey }: { shelf: Shelf; query: ShelfQuery<P, K>; topic?: string; listKey: string }) {
+/** The paper in view as the scroll anchor: the first row whose bottom is below the top of the page's scroll box,
+ * and how far below that top it stands, taken as the reader scrolls and after each change of rows. After a change,
+ * the box is scrolled by however far that paper moved, so a row added, dropped or moved above it shifts nothing in
+ * view. While the paper is not in the list (moved between shelves, the second read not landed yet) the anchor is
+ * kept for when it shows again. */
+function useAnchor() {
+  const list = useRef<HTMLDivElement>(null);
+  const anchor = useRef<{ id: string; top: number } | null>(null);
+  const box = () => list.current?.closest<HTMLElement>("[data-scroll-restoration-id]") ?? null;
+  const rows = () => Array.from(list.current?.querySelectorAll<HTMLElement>("[data-paper]") ?? []);
+  const take = useCallback(() => {
+    const el = box();
+    if (!el) return;
+    const top = el.getBoundingClientRect().top;
+    const row = rows().find((r) => r.getBoundingClientRect().bottom > top);
+    anchor.current = row ? { id: row.dataset.paper!, top: row.getBoundingClientRect().top - top } : null;
+  }, []);
+  const keep = useCallback(() => {
+    const el = box();
+    const was = anchor.current;
+    const row = was && rows().find((r) => r.dataset.paper === was.id);
+    if (!was) return take(); // the first rows, or none taken yet
+    if (!el || !row) return;
+    const moved = row.getBoundingClientRect().top - el.getBoundingClientRect().top - was.top;
+    if (moved) el.scrollTop += moved;
+    take();
+  }, [take]);
+  useEffect(() => {
+    const el = box();
+    el?.addEventListener("scroll", take, { passive: true });
+    take();
+    return () => el?.removeEventListener("scroll", take);
+  }, [take]);
+  return { list, keep };
+}
+
+function ShelfView<P extends Page, K extends QueryKey>({ shelf, query, topic, listKey, onRows }: { shelf: Shelf; query: ShelfQuery<P, K>; topic?: string; listKey: string; onRows: () => void }) {
   const shelfKey = `${listKey}:${shelf.key}`;
   // Read from the session's memory each render, so a changed filter (a new listKey) shows that list's own state
   // without remounting the shelf, which would drop the rows kept on screen while the new ones load.
@@ -40,8 +77,11 @@ function ShelfView<P extends Page, K extends QueryKey>({ shelf, query, topic, li
   };
   const q = useInfiniteQuery(query(shelf, open ? 50 : 1));
   const total = q.data?.pages[0]?.total;
-  if (total === 0 || (total === undefined && !q.isPending && !q.isError)) return null;
   const rows = open ? (q.data?.pages.flatMap((p) => p.rows) ?? []) : [];
+  const ids = rows.map((r) => r.id).join(" ");
+  // Before paint, so the reader never sees the rows jump; a shelf that empties or appears moves the rows too.
+  useLayoutEffect(() => onRows(), [ids, total, onRows]);
+  if (total === 0 || (total === undefined && !q.isPending && !q.isError)) return null;
   const style = { "--rc": rc(shelf.colour) } as React.CSSProperties;
   const list = { key: shelfKey, ids: rows.map((r) => r.id), total: total ?? rows.length };
   const moreFailed = q.isFetchNextPageError;
@@ -80,12 +120,13 @@ function ShelfView<P extends Page, K extends QueryKey>({ shelf, query, topic, li
 }
 
 export function Shelves<P extends Page, K extends QueryKey>({ shelves, query, topic, listKey, empty }: { shelves: Shelf[]; query: ShelfQuery<P, K>; topic?: string; listKey: string; empty: React.ReactNode }) {
+  const { list, keep } = useAnchor();
   return (
-    <>
+    <div ref={list} className="shelves">
       {shelves.map((s) => (
-        <ShelfView key={s.key} shelf={s} query={query} topic={topic} listKey={listKey} />
+        <ShelfView key={s.key} shelf={s} query={query} topic={topic} listKey={listKey} onRows={keep} />
       ))}
       {empty}
-    </>
+    </div>
   );
 }

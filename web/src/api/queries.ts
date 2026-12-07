@@ -247,9 +247,13 @@ const whileResorting = (q: { state: { data?: Stats } }) => (Object.keys(q.state.
 
 export const taxonomyStatsQuery = (page: string) => queryOptions({ queryKey: ["settings", page, "stats"], queryFn: statsRead, ...listOptions, refetchInterval: whileResorting });
 
-/** The stats as a topic's page reads them, for its re-sorting chip: under the page's key, so a fresh visit reads them
- * again. */
-export const topicResortingQuery = (slug: string) => queryOptions({ queryKey: ["topic", slug, "resorting"], queryFn: statsRead, ...listOptions, refetchInterval: whileResorting });
+/** Whether any class's papers are re-sorting. */
+export const resortingAny = (stats: Stats | undefined) => Object.keys(stats?.resorting ?? {}).length > 0;
+
+/** The re-sorting status the app shares: a topic page's chip reads it, and the shell's watch reads it after a
+ * taxonomy write until the queue is empty (`useResortWatch`). A live status, not a list: read again whenever a view
+ * that shows it mounts. */
+export const resortingQuery = queryOptions({ queryKey: ["resorting"], queryFn: statsRead, staleTime: 0, refetchOnWindowFocus: false, refetchInterval: whileResorting });
 
 /** How many papers of the last 90 days each of a topic's keywords matches, for the editor. */
 export const keywordsQuery = (slug: string, enabled = true) => ({

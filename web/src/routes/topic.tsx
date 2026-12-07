@@ -1,11 +1,10 @@
 /** A topic's page: its head, the controls, and its papers as shelves by grade (DESIGN.md, "A topic page"). While a
- * taxonomy edit's papers re-sort through its class or one above it, the head shows the re-sorting chip, and the
- * shelves are read again once they are settled. */
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+ * taxonomy edit's papers re-sort through its class, one above it or one under it, the head shows the re-sorting
+ * chip; the shell's watch reads the shelves again once they are settled (`useResortWatch`). */
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
 import { ApiError } from "@/api/client";
-import { taxonomyQuery, topicQuery, topicResortingQuery } from "@/api/queries";
+import { resortingQuery, taxonomyQuery, topicQuery } from "@/api/queries";
 import { Badge } from "@/components/Badge";
 import { Resorting } from "@/components/Resorting";
 import { ListControls } from "@/components/ListControls";
@@ -15,7 +14,6 @@ import { Fill } from "@/components/slots";
 import { Strip } from "@/components/Strip";
 import { CADENCE, TOPIC_SHELVES, type Shelf } from "@/lib/rarity";
 import { visibleCount, type ListSearch } from "@/lib/search";
-import { resortChip } from "@/lib/settings";
 
 export function TopicPage() {
   const { slug } = useParams({ from: "/topics/$slug" });
@@ -77,21 +75,12 @@ export function TopicPage() {
 }
 
 /** What a taxonomy edit re-sorts the topic's papers through: its class, those above it, and those under it, whose
- * standing it shows a paper at when it has no grade of its own (`store/reading.py`), with the stats that say which
- * re-sort, read again while any does. Once the topic's are settled, its shelves are read again, since the papers
- * in them may have moved. */
+ * standing it shows a paper at when it has no grade of its own (`store/reading.py`), with the shared status that
+ * says which re-sort, read again while any does. */
 function useReached(slug: string) {
-  const qc = useQueryClient();
-  const stats = useQuery(topicResortingQuery(slug)).data;
+  const stats = useQuery(resortingQuery).data;
   const tree = useQuery(taxonomyQuery).data;
-  const slugs = [slug, ...reachedThrough(tree, slug)];
-  const resorting = resortChip(stats, slugs) != null;
-  const was = useRef(resorting);
-  useEffect(() => {
-    if (was.current && !resorting) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "topic" && q.queryKey[1] === slug && q.queryKey[2] !== "resorting" });
-    was.current = resorting;
-  }, [resorting, slug, qc]);
-  return { stats, slugs };
+  return { stats, slugs: [slug, ...reachedThrough(tree, slug)] };
 }
 
 /** The classes above `slug` and under it, in the tree. */

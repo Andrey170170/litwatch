@@ -31,7 +31,7 @@ const reads: [string, { queryKey: readonly unknown[]; initialPageParam?: unknown
   ["integrations", q.integrationsQuery("integrations")],
   ["settings taxonomy", q.settingsTaxonomyQuery("taxonomy")],
   ["taxonomy stats", q.taxonomyStatsQuery("taxonomy")],
-  ["a topic's re-sorting", q.topicResortingQuery("mi")],
+  ["re-sorting", q.resortingQuery],
   ["keywords", q.keywordsQuery("mi")],
 ];
 

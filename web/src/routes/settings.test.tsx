@@ -1899,3 +1899,197 @@ describe("The taxonomy write API", () => {
     });
   });
 });
+
+describe("A taxonomy write's refresh", () => {
+  const counts = { legendary: 0, epic: 0, rare: 0, uncommon: 0, common: 0, unrated: 0 };
+  const rowOf = (id: string, title: string, rarity: string) => ({
+    id,
+    title,
+    authors: ["A. Author"],
+    published: "2026-10-13",
+    gist: null,
+    rarity,
+    badges: [{ ...badge, grade: "must_read", rarity }],
+    saved: false,
+    facets: { contribution: "method", releases_code: false, releases_weights: false },
+  });
+  /** A collection whose rarities the test sets, served shelf by shelf as Papers asks for them. */
+  const collection = (rarities: Record<string, string>) => ({ url }: Call) => {
+    const asked = new URL(url, "http://x").searchParams.getAll("rarity").flatMap((r) => r.split(","));
+    const rows = Object.entries(rarities)
+      .filter(([, r]) => !asked.length || asked.includes(r))
+      .map(([id, r]) => rowOf(id, `Paper ${id}`, r));
+    return { rows, total: rows.length, counts };
+  };
+  const paper = {
+    id: "2610.00001",
+    title: "A moved paper",
+    authors: ["A. Author"],
+    abstract: "We study things.",
+    published: "2026-10-13",
+    version: 1,
+    versions: [{ version: 1, date: "2026-10-13" }],
+    revision: 1,
+    arxiv_url: "https://arxiv.org/abs/2610.00001",
+    pdf_url: "https://arxiv.org/pdf/2610.00001",
+    source_url: "https://arxiv.org/e-print/2610.00001",
+    in_collection: true,
+    rarity: "rare",
+    badges: [{ ...badge, grade: "relevant", rarity: "rare" }],
+    gist: { text: "The gist." },
+    weight: { weight: "solid", reason: "r", source: "analysis" },
+    facets: { contribution: "method", releases_code: false, releases_weights: false },
+    saved: false,
+    topics: [],
+    states: [],
+    publication_by_owner: false,
+    card_requestable: true,
+  };
+  /** A client that keeps reads as the app does, for the way back. */
+  const appClient = () => new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const shelf = (name: string, timeout?: number) => screen.findByRole("region", { name }, { timeout });
+
+  /** A class Save on the Taxonomy page whose papers re-sort until `settle` is called. */
+  function classSave(extra: Record<string, unknown>) {
+    const server = { rarities: { "2610.00001": "rare" } as Record<string, string>, resorting: false };
+    const settle = () => {
+      server.rarities = { "2610.00001": "epic" };
+      server.resorting = false;
+    };
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy/stats": () => ({ ...stats, resorting: server.resorting ? { mi: 1 } : {} }),
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/classes/mi": () => ((server.resorting = true), { taxonomy_class: { ...cls, threshold: 0.4 }, resorting: 1 }),
+      "GET /api/jobs/reruns/offer": { topic: { slug: "mi", name: "Mech interp", revision: 2 }, rows: [], papers: 1, estimate: null, missing: [], unpriced: [], ceiling: 5 },
+      "GET /api/papers": (c: Call) => collection(server.rarities)(c),
+      ...extra,
+    });
+    const save = async () => {
+      await userEvent.click(await screen.findByText("0.50"));
+      const threshold = screen.getByRole("textbox", { name: "Threshold" });
+      await userEvent.clear(threshold);
+      await userEvent.type(threshold, "0.4");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByText(/^Saved\./);
+    };
+    return { calls, settle, save };
+  }
+
+  it("shows Papers with the new rarity on Back after a move and its settling", async () => {
+    viewport(true);
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const moved = { ...topic, class: "probing" };
+    let rarity = "rare";
+    let resorting = false;
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { classes: [cls, { ...probing, description: topic.subject }], topics: [moved] } : { classes: [cls, probing], topics: [topic] }),
+      "GET /api/settings/taxonomy/stats": () => ({ ...stats, resorting: resorting ? { probing: 1 } : {} }),
+      "GET /api/settings/topics/mi/keywords": {},
+      "GET /api/settings/topics/probing/keywords": {},
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/topics/mi": () => ((resorting = true), { topic: moved, resorting: 1 }),
+      "GET /api/jobs/reruns/offer": { topic: { slug: "probing", name: "Probing", revision: 2 }, rows: [], papers: 1, estimate: null, missing: [], unpriced: [], ceiling: 5 },
+      "GET /api/papers": (c: Call) => collection({ "2610.00001": rarity })(c),
+    });
+    const { router } = renderApp("/papers", appClient());
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    await router.navigate({ to: "/settings/topics/$slug", params: { slug: "mi" } });
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/^Saved\./);
+    // The papers settle under their new class while the owner stays on Settings.
+    rarity = "epic";
+    resorting = false;
+    await waitFor(() => expect(calls.filter((c) => c.url.startsWith("/api/settings/taxonomy/stats")).length).toBeGreaterThan(2), { timeout: 4000 });
+    router.history.back(); // to the editor of the topic's old class, then to Papers
+    router.history.back();
+    expect(await within(await shelf("Epic and legendary")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Rare" })).toBeNull();
+  });
+
+  it("reads Papers again once the papers are settled, though the owner left Settings before", async () => {
+    viewport(true);
+    const { calls, settle, save } = classSave({});
+    const { router } = renderApp("/settings/taxonomy", appClient());
+    await save();
+    await router.navigate({ to: "/papers" });
+    // Read at once after the write: the papers have not moved yet.
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    const reads = calls.filter((c) => c.url.startsWith("/api/papers")).length;
+    settle();
+    expect(await within(await shelf("Epic and legendary", 5000)).findByText("Paper 2610.00001")).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.startsWith("/api/papers")).length).toBeGreaterThan(reads);
+  });
+
+  it("reads a paper's page and the summary again once the papers are settled", async () => {
+    viewport(true);
+    let rarity = "rare";
+    const { calls, settle, save } = classSave({ "GET /api/papers/2610.00001": () => ({ ...paper, rarity }) });
+    const { router } = renderApp("/settings/taxonomy", appClient());
+    await save();
+    await router.navigate({ to: "/paper/$", params: { _splat: "2610.00001" } });
+    await screen.findByRole("heading", { name: "A moved paper" });
+    const read = (url: string) => calls.filter((c) => c.method === "GET" && c.url === url).length;
+    const [paperReads, summaryReads] = [read("/api/papers/2610.00001"), read("/api/summary")];
+    rarity = "epic";
+    settle();
+    await waitFor(() => expect(read("/api/papers/2610.00001")).toBeGreaterThan(paperReads), { timeout: 5000 });
+    await waitFor(() => expect(read("/api/summary")).toBeGreaterThan(summaryReads));
+  });
+
+  it("reads Papers again after the topics are reordered", async () => {
+    viewport(true);
+    const two = (order: string[]) => ({ classes: ["a", "b"].map((slug) => ({ ...cls, slug, name: slug.toUpperCase() })), topics: order.map((slug) => ({ ...topic, class: slug, monogram: slug.toUpperCase() })) });
+    let order = ["a", "b"];
+    let rarity = "rare";
+    scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => two(order),
+      "PUT /api/settings/topics-order": (c: Call) => ((order = (c.body as { slugs: string[] }).slugs), (rarity = "epic"), new Response(null, { status: 204 })),
+      "GET /api/papers": (c: Call) => collection({ "2610.00001": rarity })(c),
+    });
+    const { router } = renderApp("/papers", appClient());
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    await router.navigate({ to: "/settings/$page", params: { page: "topics" } });
+    Element.prototype.setPointerCapture = () => {};
+    document.elementFromPoint = () => document.querySelector('[data-slug="b"]');
+    const grip = await screen.findByRole("button", { name: "Move A" });
+    fireEvent.pointerDown(grip, { pointerId: 1 });
+    fireEvent.pointerMove(grip, { pointerId: 1, clientX: 1, clientY: 1 });
+    fireEvent.pointerUp(grip, { pointerId: 1 });
+    await waitFor(() => expect(screen.getAllByRole("button", { name: /^Move/ })[0]).toHaveAccessibleName("Move B"));
+    router.history.back();
+    expect(await within(await shelf("Epic and legendary")).findByText("Paper 2610.00001")).toBeInTheDocument();
+  });
+
+  it("keeps the paper in view where it is when rows are added above it", async () => {
+    viewport(true);
+    let rarities: Record<string, string> = { "2610.00001": "epic", "2610.00002": "epic", "2610.00003": "rare", "2610.00004": "rare" };
+    scriptFetch({ ...common, "GET /api/papers": (c: Call) => collection(rarities)(c) });
+    // Rows 100px tall in the order they stand, under the page's scroll box.
+    const box = () => document.querySelector<HTMLElement>("main.main")!;
+    const real = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function (this: Element) {
+      const rows = Array.from(document.querySelectorAll("[data-paper]"));
+      const i = rows.indexOf(this);
+      const top = i < 0 ? 0 : i * 100 - box().scrollTop;
+      return { top, bottom: i < 0 ? 0 : top + 100, left: 0, right: 0, width: 0, height: i < 0 ? 0 : 100, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    };
+    try {
+      const client = appClient();
+      renderApp("/papers", client);
+      await within(await shelf("Rare")).findByText("Paper 2610.00004");
+      // The third paper at the top of the view, half of the second above it.
+      box().scrollTop = 150;
+      fireEvent.scroll(box());
+      rarities = { "2610.00005": "legendary", ...rarities };
+      await act(() => client.invalidateQueries({ queryKey: ["papers"] }));
+      await within(await shelf("Epic and legendary")).findByText("Paper 2610.00005");
+      expect(box().scrollTop).toBe(250);
+    } finally {
+      Element.prototype.getBoundingClientRect = real;
+    }
+  });
+});

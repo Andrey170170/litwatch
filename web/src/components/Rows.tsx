@@ -68,7 +68,7 @@ function linkProps(row: Row, topic: string | undefined, list: RowProps["list"]) 
 
 export function ReadingRow({ row, rarity, topic, list }: RowProps) {
   return (
-    <Link {...linkProps(row, topic, list)} className="row br" style={{ "--rc": rc(rarity) } as React.CSSProperties} data-state={row.state ?? undefined}>
+    <Link {...linkProps(row, topic, list)} className="row br" style={{ "--rc": rc(rarity) } as React.CSSProperties} data-paper={row.id} data-state={row.state ?? undefined}>
       <div className="l1">
         <span className="ti">{row.title}</span>
         <Star id={row.id} saved={row.saved} />
@@ -93,7 +93,7 @@ export function ReadingRow({ row, rarity, topic, list }: RowProps) {
 
 export function TableRow({ row, rarity, topic, list }: RowProps) {
   return (
-    <Link {...linkProps(row, topic, list)} className={`row tr${topic ? "" : " wb"}`} style={{ "--rc": rc(rarity) } as React.CSSProperties} data-state={row.state ?? undefined} title={row.gist ?? undefined}>
+    <Link {...linkProps(row, topic, list)} className={`row tr${topic ? "" : " wb"}`} style={{ "--rc": rc(rarity) } as React.CSSProperties} data-paper={row.id} data-state={row.state ?? undefined} title={row.gist ?? undefined}>
       <span className="ti">{row.title}</span>
       {!topic && (
         <span className="bs">

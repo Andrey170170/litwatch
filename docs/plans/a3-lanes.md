@@ -784,9 +784,15 @@ section 6's leases).
   API saved (history state `moved`); the first line "Saved. Re-sorting N
   papers; …" after a move or a class's Save that queued papers; the re-sorting chip on a Taxonomy row whose class a
   queued row names and on a topic's page when its class, one above it or one under it (whose standing it shows) is
-  named, red while `resort_failing`, the stats read every two seconds while anything re-sorts; a taxonomy write
-  invalidates every topic page at once, a topic page reads its shelves again once its chip clears, and one whose
-  topic is gone (moved, unfollowed) says so;
+  named, red while `resort_failing`, the stats read every two seconds while anything re-sorts (the chip on a topic's
+  page from the status the app shares, `resortingQuery`); every taxonomy write (a class's or topic's Save, a move,
+  an import, the topics' order) goes through one helper (`taxonomyWritten`) that reads again at once everything a
+  paper's standing or rarity shows (Papers, topic pages, the topic list, a paper's page, the summary, the Digest's
+  views; reads in flight cancelled first, views shown refetched) and arms one watch mounted in the shell
+  (`useResortWatch`), so it outlives Settings: it reads the shared status every two seconds until a read begun
+  after the write finds the queue empty, then reads that set again, once even when the first read finds it empty
+  (a read that finds papers re-sorting arms it too, a topic page after a reload); where rows move, the paper in
+  view stays where it is (`Shelves`' anchor); a topic page whose topic is gone (moved, unfollowed) says so;
   "re-run not run ›" in the topic editor's Save row while Jobs' Not run holds an offered re-run of the topic's
   current version, linking to Jobs.
 
