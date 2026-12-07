@@ -127,17 +127,6 @@ async def served(unit: ReadUnit, kind: str, fired: datetime) -> bool:
     return row["served"]
 
 
-async def first_since(unit: ReadUnit, kind: str, since: datetime) -> datetime | None:
-    """When the first run of `kind` started at or after `since`."""
-    row = await (
-        await unit.execute(
-            "SELECT min(started_at) AS at FROM runs WHERE kind = %s AND started_at >= %s",
-            (kind, since),
-        )
-    ).fetchone()
-    return row["at"]
-
-
 async def last_harvest_end(unit: ReadUnit, before: int) -> datetime | None:
     """The end of the window of the newest run before run `before` that harvested arXiv in
     full: it finished without an error, fetched papers, and its intake was complete. A read
@@ -188,12 +177,43 @@ async def finish(unit: WriteUnit, run_id: int, **fields: Any) -> None:
     await _set(unit, run_id, [sql.SQL("finished_at = clock_timestamp()")], fields)
 
 
-async def closed(unit: ReadUnit, run_id: int) -> bool:
-    """Whether the run has closed (`finish`)."""
+async def judged(
+    unit: WriteUnit, run_id: int, step: str, paper_id: str, *, failed: bool, topic: str = ""
+) -> None:
+    """Record that the run's judging `step` took on the paper (for grading, on `topic`), and
+    whether it `failed` there, in the unit that records its result (D8): a try again of the step
+    replaces it, so each paper counts once, as its latest try ended."""
+    await unit.execute(
+        "INSERT INTO judged (run_id, step, paper_id, topic, failed) VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (run_id, step, paper_id, topic) DO UPDATE SET failed = EXCLUDED.failed",
+        (run_id, step, paper_id, topic, failed),
+    )
+
+
+async def judged_shares(unit: ReadUnit, run_id: int) -> dict[str, tuple[int, int]]:
+    """For each judging step of the run, the papers it took on and those it failed on, each
+    once: a paper graded on several topics failed when any of its gradings did (`judged`)."""
+    rows = await (
+        await unit.execute(
+            "SELECT step, count(*) AS taken, count(*) FILTER (WHERE failed) AS failed FROM ("
+            "SELECT step, paper_id, bool_or(failed) AS failed FROM judged WHERE run_id = %s "
+            "GROUP BY step, paper_id) papers GROUP BY step",
+            (run_id,),
+        )
+    ).fetchall()
+    return {r["step"]: (r["taken"], r["failed"]) for r in rows}
+
+
+async def judging_failed(unit: ReadUnit, run_id: int) -> int:
+    """The papers the run's judging failed on, in any step, each once (`judged`)."""
     row = await (
-        await unit.execute("SELECT finished_at FROM runs WHERE id = %s", (run_id,))
+        await unit.execute(
+            "SELECT count(DISTINCT paper_id) AS n FROM judged WHERE run_id = %s AND failed",
+            (run_id,),
+        )
     ).fetchone()
-    return row is not None and row["finished_at"] is not None
+    assert row is not None  # an aggregate has its row
+    return row["n"]
 
 
 async def add_counts(unit: WriteUnit, run_id: int, counts: dict[str, int]) -> None:

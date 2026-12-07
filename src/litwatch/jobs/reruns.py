@@ -32,6 +32,7 @@ from litwatch.store import calls, quality
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import verdicts as verdicts_store
+from litwatch.store import work as work_store
 
 type Scope = Literal["labels", "members", "keywords", "range"]
 SCOPES: tuple[Scope, ...] = ("labels", "members", "keywords", "range")
@@ -195,14 +196,22 @@ async def work(
     """The re-run's next chunk: grade the next `size` papers of its scope that have no verdict
     under the topic's current version (D3), each recorded verdict settling its paper; once its
     scope is graded, work the text passes it queued. Calls go through the run's gateway, under
-    the job's ceiling."""
+    the job's ceiling.
+
+    The papers a started nightly grades or its digests could list (`steps.grade`: `night`,
+    `listing`) are left alone and kept (`deferred`) while the cursor moves on, so the rest of
+    the scope goes on beside the night. Once no nightly is open, the next chunk takes them
+    again: one the night gave a verdict under the topic's version is done, and the others are
+    graded, a grading that fails failing for Try again. The passes wait for them."""
     slug = job["scope"]["topic"]
     topic = active_topic(tree, slug)
     assert topic is not None  # the worker ends a re-run whose topic is not active
     counts: Counter[str] = Counter()
     papers = job["scope"]["papers"]
-    if job["done"] < len(papers):
-        ids = papers[job["done"] : job["done"] + size]
+    deferred: list[str] = list(job.get("deferred") or [])
+    resuming = bool(deferred) and not await _night_open(db)
+    if resuming or job["done"] < len(papers):
+        ids = deferred[:size] if resuming else papers[job["done"] : job["done"] + size]
         # The grade step's Service, for the topic (D3): its verdicts name the job, whose passes
         # their settles queue, and count on the run as each is recorded.
         before = run.tally()
@@ -215,6 +224,9 @@ async def work(
         # A paper the night has yet to classify keeps the cursor where it is: the chunk is
         # tried again once the night's classification has placed it (`steps.grade`).
         waiting = not reached and bool(graded_now["pending"])
+        held = [*graded_now["night"], *graded_now["listing"]]
+        kept = deferred if reached or waiting or not resuming else deferred[size:]
+        deferred_after = list(dict.fromkeys([*kept, *held]))
         # The coverage check and the cursor it moves, in one unit under the chunk's papers'
         # locks: a revision intake commits meanwhile is either seen here (its paper ungraded on
         # its current text) or settles after the cursor moved.
@@ -222,13 +234,14 @@ async def work(
             if not reached and not waiting:  # a grading the ceiling cut short is done on
                 # What the chunk leaves without a verdict under the version on its current text
                 # (a grading that failed, or one whose text changed meanwhile) fails, for Try
-                # again; but those left to the night (`steps.grade`), the night's to grade,
-                # counted so, and those whose grading the topic's edit made stale.
+                # again; but those it left alone beside the night, kept for after it, and those
+                # whose grading the topic's edit made stale.
                 ungraded = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
-                night, stale = set(graded_now["night"]), set(graded_now["stale"])
+                stale = set(graded_now["stale"])
                 left = {
-                    "grading_failed": len([p for p in ungraded if p not in night | stale]),
-                    "left_to_night": len([p for p in ungraded if p in night]),
+                    "grading_failed": len(
+                        [p for p in ungraded if p not in stale and p not in held]
+                    ),
                     "stale": len([p for p in ungraded if p in stale]),
                 }
                 for name, n in left.items():
@@ -238,14 +251,19 @@ async def work(
             # How far it is, from the verdicts themselves: Try again and a run taken back count
             # what earlier tries graded.
             graded = await verdicts_store.graded_under(unit, slug, topic.version, papers)
-            done_n = job["done"] + (0 if reached or waiting else len(ids))
+            moved = not (resuming or reached or waiting)
+            done_n = job["done"] + (len(ids) if moved else 0)
             merged = _merged(job, counts, graded)
-            after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder)
+            after = await jobs_store.progress(
+                unit, job["id"], done_n, merged, ladder, deferred_after
+            )
         if after is None:
             return Chunk("gone")
         if reached:
             return Chunk("stopped", f"stopped at the ceiling after {graded} of {len(papers)}")
         return Chunk("waiting" if waiting else "more")
+    if deferred:  # the scope's other papers graded: those left alone wait for the night's end
+        return Chunk("waiting")
     if archive is None:  # nothing reads the full text: the passes stay the job's, for Run now
         if left := await _open_passes(db, job):
             return Chunk("stopped", f"stopped with {left} full-text passes left: no archive")
@@ -269,6 +287,12 @@ async def work(
             return Chunk("more" if fulltext.worked(done) else "waiting")
     failed_n = job["counts"].get("grading_failed", 0) + counts["grading_failed"]
     return Chunk("done", failed=failed_n)
+
+
+async def _night_open(db: DatabaseGate) -> bool:
+    """Whether a nightly is started and not ended (`store.work.nights_open`)."""
+    async with db.read("re-run: a night open") as unit:
+        return bool(await work_store.nights_open(unit))
 
 
 async def _open_passes(db: DatabaseGate, job: dict[str, Any]) -> int:

@@ -21,22 +21,24 @@ taken while the night batches sent in the night's batches (`store.work.take`), e
 `[digests] wait_minutes` from the grade step's end, a failed one's too, never past the night's
 deadline (`jobs.steps.cutoff`), fixed in the parent's scope as grading ends.
 
-Before the digests, the parent waits for the Briefs and Weight re-checks queued since the
-night's first run that the digests read (`store.digests.waiting_passes`), whoever queued them:
-it looks every `WAIT_TICK`, each look a turn, until none is left or the cutoff; past the cutoff
-only for those already running, for at most the batches' drain (`DRAIN`). With no archive no
-pass can run, so it does not wait. How long it waited, and how many were left, are fixed in its
-scope (`waited`) and recorded on the digests step's result; when some were left,
-`digest_wait_ended` is counted on the run in the turn that fixes it.
+Before the digests, the parent waits for the open Briefs and Weight re-checks of the papers the
+night's digests would take, as their writer selects them (`digests.waiting`), whenever and by
+whomever they were queued: it looks every `WAIT_TICK`, each look a turn, until none is left or
+the cutoff; past the cutoff only for those running at it, for at most the batches' drain
+(`DRAIN`). With no archive no pass can run, so it does not wait. How long it waited, and how
+many were left, are fixed in its scope (`waited`) and recorded on the digests step's result;
+when some were left, `digest_wait_ended` is counted on the run in the turn that fixes it.
 
 A step that fails does not stop the night: the later steps run on what exists, and the nightly
 ends done, its run's error naming the step. The digests are written only when the night's
-judging held (D8): intake, classification, analysis and grading each ended done, and none failed
-for more than `FAILED_SHARE` of what it judged, counted over its tries (`_withheld`); otherwise
-the run's error names the step and its share, and it neither waits for the digests' passes nor
+judging held (D8): intake, classification, analysis and grading each ended done, intake covered
+the night's listing in every category, and none failed on more than `FAILED_SHARE` of the papers
+it took on, each paper once (`_withheld`, from what each result recorded with it); otherwise the
+run's error names the step and its share, and it neither waits for the digests' passes nor
 writes or records a digest: the papers stay due for the next night's dailies, and the next
 night whose judging holds writes the last full week's weekly a topic has none of
 (`digests.nightly`).
+
 Its last turn closes the run with the counts summed from its steps' results, and releases the
 jobs on tonight's run (`store.jobs.release`), in the unit that ends the parent, under the
 `tonight` lock.
@@ -53,13 +55,16 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from litwatch import digests
 from litwatch.config import Config
 from litwatch.core.work import NIGHTLY, STEPS, Child, Outcome, WorkItem, step, step_of
-from litwatch.gates.database import DatabaseGate, Named
+from litwatch.fulltext.brief import ROLE as BRIEF
+from litwatch.gates.database import DatabaseGate, Named, WriteUnit
 from litwatch.gates.work import Done, Settled
 from litwatch.jobs import steps
 from litwatch.jobs.context import ModelRun, on_run
@@ -67,9 +72,9 @@ from litwatch.jobs.orchestrator import OrchestratorWorker, Turn, Wait
 from litwatch.llm import ModelGate
 from litwatch.llm.batches import DRAIN
 from litwatch.llm.context import spending
-from litwatch.store import digests as digests_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import runs
+from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import work as queue
 from litwatch.store.calls import tally
 from litwatch.store.work import CANCELLED
@@ -79,19 +84,19 @@ log = logging.getLogger(__name__)
 OFF = "the schedule is off"  # why a fire runs nothing (`jobs.scheduler.unserved`)
 # How often the parent looks again at the passes the digests wait for.
 WAIT_TICK = timedelta(minutes=2)
-# The share of what a judging step judged that may fail with the digests still written (D8).
+# The share of the papers a judging step took on that may fail with the digests still written
+# (D8).
 FAILED_SHARE = 0.10
-# The judging steps whose failures withhold the digests, each with the counts its tries add of
-# what it judged, done and failed (`jobs.steps`); intake by its outcome alone.
-JUDGING: Mapping[str, tuple[str, str] | None] = {
-    "intake": None,
-    "classify": ("classified", "classification_failed"),
-    "analyse": ("analysed", "analysis_failed"),
-    "grade": ("graded", "grading_failed"),
-}
+# The judging steps whose failures withhold the digests: intake by its outcome and its coverage
+# of the night's listing, the others by the papers they took on (`store.runs.judged`).
+JUDGING = ("intake", "classify", "analyse", "grade")
 
 # What keeps a scheduled fire from running: why, or None (`jobs.scheduler`).
-type Check = Callable[[Turn], Awaitable[str | None]]
+# Why a scheduled fire runs nothing, or None, decided as its item is first claimed
+# (`NightlyWorker.admitted`), in the claim's unit.
+type Check = Callable[[WriteUnit, WorkItem], Awaitable[str | None]]
+# In a fire's scope: its first claim's `Check`, which every try of it reads ("" when it runs).
+UNRUN = "unrun"
 
 
 def _time(value: str | None) -> datetime | None:
@@ -111,17 +116,16 @@ async def _inputs(
     turn: Turn, config: Config, models: ModelGate, archived: bool = True
 ) -> dict[str, Any]:
     """The night's inputs, as its first turn fixes them from the parent's scope (the CLI's
-    flags; a test's `night` and `today`) and the clock: its window, its digest day, the night's
-    first run, its deadline, when it batches its batch deadline, and whether an archive reads
-    the passes' texts (`archived`)."""
+    flags; a test's `night` and `today`) and the clock: its window, its digest day, its
+    deadline, when it batches its batch deadline, and that deadline again for the
+    text passes when the Brief's route batches too (`passes_batch_until`, which `store.work.take`
+    admits their tries to; a Brief sent as a normal call takes a slot of the passes lane), and
+    whether an archive reads the passes' texts (`archived`)."""
     o = turn.item.scope
     until = datetime.now(UTC)
     since = until - timedelta(days=o.get("days") or config.intake.window_days)
     night = _night(o["night"]) if "night" in o else config.schedule.night(until)
     today = o.get("today") or until.astimezone(config.schedule.zone).date().isoformat()
-    first = until
-    if night:  # a run started in the night's window waits for the passes since its first run
-        first = await runs.first_since(turn.unit, "nightly", night[0]) or until
     # Outside the night's window, its own start: past, so it sends no batch, and a dead run's
     # batch it asks again is cancelled at once and waited for (`batches.DRAIN`).
     deadline = night[1] if night else until
@@ -130,10 +134,12 @@ async def _inputs(
         "since": since.isoformat(),
         "until": until.isoformat(),
         "today": today,
-        "first": first.isoformat(),
         "deadline": deadline.isoformat(),
         "night_deadline": night[1].isoformat() if night else None,
         "batch_until": deadline.isoformat() if batching else None,
+        "passes_batch_until": (
+            deadline.isoformat() if batching and models.role_batches(BRIEF) else None
+        ),
         "limit": o.get("limit"),
         "fetch": o.get("fetch", True),
         "digests": o.get("digests", True),
@@ -145,14 +151,20 @@ def body(
     config: Config, models: ModelGate, check: Check | None = None, *, archived: bool = True
 ) -> Callable[[Turn], Any]:
     """The nightly's turns, through `models`, the process's Model gate; `archived`: an archive
-    reads the passes' texts. A scheduled fire's first turn ends it unrun when `check` says why
-    (served already, too late)."""
+    reads the passes' texts. A scheduled fire's turn ends it unrun when its first claim's
+    `check` said why (served already, too late; `UNRUN`), whenever the turn runs: a try after a
+    restart past its catch-up, or after the schedule changed, reads the decision its claim made.
+    A fire claimed with no decision kept (an image before this one claimed it) decides now."""
 
     async def nightly(turn: Turn) -> list[dict[str, Any]]:
         fixed = "inputs" in turn.item.scope
-        if not fixed and check is not None and (why := await check(turn)) is not None:
-            log.info("nightly %s: not run, %s", turn.item.key, why)
-            return [{"say": f"not run: {why}"}]
+        if not fixed and check is not None:
+            why = turn.item.scope.get(UNRUN)
+            if why is None:
+                why = await check(turn.unit, turn.item) or ""
+            if why:
+                log.info("nightly %s: not run, %s", turn.item.key, why)
+                return [{"say": f"not run: {why}"}]
         night = await turn.fixed("inputs", lambda: _inputs(turn, config, models, archived))
         window = (datetime.fromisoformat(night["since"]), datetime.fromisoformat(night["until"]))
         run_id = await turn.run("nightly", window)
@@ -176,13 +188,13 @@ def body(
 
 async def _withheld(turn: Turn, run_id: int, done: Sequence[Child]) -> list[str] | None:
     """Why the night writes no digests (D8), or None when its judging held: a judging step
-    (`JUDGING`) that ended failed, or failed more than `FAILED_SHARE` of what it judged, counted
-    over its tries (what a try that raised kept on the run, `StepWorker._kept`, and the last
-    try's result; each step's counts are its own), fixed in the parent's scope as the passes
-    step has ended, so every later turn reads the same. Returns what to name on the run."""
-    run = await runs.get(turn.unit, run_id)
-    assert run is not None  # the run the parent opened
-    kept = Counter({k: v for k, v in (run["counts"] or {}).items() if isinstance(v, int)})
+    (`JUDGING`) that ended failed; intake that may have missed the night's listing in a category
+    (`coverage`, its result); or a step that failed on more than `FAILED_SHARE` of the papers it
+    took on, each paper once, as its latest try there ended (`store.runs.judged_shares`, written
+    with each result, so neither a step's tries nor a lost connection change it). Fixed in the
+    parent's scope as the passes step has ended, so every later turn reads the same. Returns
+    what to name on the run."""
+    shares = await runs.judged_shares(turn.unit, run_id)
     why: list[str] = []
     for c in done:
         name = step_of(c.kind)
@@ -191,12 +203,15 @@ async def _withheld(turn: Turn, run_id: int, done: Sequence[Child]) -> list[str]
         if c.outcome == Outcome.FAILED:
             why.append(f"{name} failed")
             continue
-        if (keys := JUDGING[name]) is None:
+        if name == "intake":
+            coverage = (c.result or {}).get("coverage") or {}
+            if missing := coverage.get("missed"):
+                listing = f"{coverage['day']}'s listing of {', '.join(missing)}"
+                why.append(f"intake may have missed {listing}")
             continue
-        counted = kept + _counts([c])
-        ok, bad = counted[keys[0]], counted[keys[1]]
-        if bad > FAILED_SHARE * (ok + bad):
-            why.append(f"{name} failed for {bad} of {ok + bad} ({bad / (ok + bad):.0%})")
+        taken, bad = shares.get(name, (0, 0))
+        if bad > FAILED_SHARE * taken:
+            why.append(f"{name} failed for {bad} of {taken} papers ({bad / taken:.0%})")
     return why or None
 
 
@@ -204,25 +219,26 @@ async def _waited(
     turn: Turn, run_id: int, night: dict[str, Any], cutoff: datetime
 ) -> dict[str, Any]:
     """The digests' wait for their passes (D2), fixed in the parent's scope once over: looked at
-    every `WAIT_TICK`, each look a turn of its own (`Wait`), until `store.digests.waiting_passes`
-    reads none or the cutoff; past it, while those already running are not done, for at most
-    `DRAIN`. With no archive, none. Returns how long it waited (`seconds`, from its first look)
-    and how many passes were left (`left`); when some were, the turn that fixes it counts
+    every `WAIT_TICK`, each look a turn of its own (`Wait`), until `digests.waiting` reads none
+    or the cutoff; past it, while those that were running at the cutoff are not done, for at
+    most `DRAIN`. With no archive, none. Returns how long it waited (`seconds`, from its first
+    look) and how many passes were left (`left`); when some were, the turn that fixes it counts
     `digest_wait_ended` on the run, in its unit, so a close by cancel, failure or rollback keeps
     it."""
-    unit = turn.unit
-    first = datetime.fromisoformat(night["first"])
+    unit, today = turn.unit, date.fromisoformat(night["today"])
     began = datetime.fromisoformat(await turn.fixed("wait_began", _now))
 
     async def over() -> dict[str, Any]:
         now = datetime.now(UTC)
-        left = await digests_store.waiting_passes(unit, first) if night["archived"] else 0
+        tree = await taxonomy_store.load(unit) if night["archived"] else None
+        left = 0 if tree is None else await digests.waiting(unit, tree, today)
         if left and now < cutoff:
             raise Wait(min(now + WAIT_TICK, cutoff))
         if (
-            left
+            tree is not None
+            and left
             and now < cutoff + DRAIN
-            and await digests_store.waiting_passes(unit, first, running=True)
+            and await digests.waiting(unit, tree, today, running_by=cutoff)
         ):
             raise Wait(min(now + WAIT_TICK, cutoff + DRAIN))
         if left:  # some passes still not run: the digests go on
@@ -322,7 +338,8 @@ def locks(item: WorkItem) -> list[Named]:
 
 class NightlyWorker:
     """The Worker of a nightly's parents, scheduled (with `check`) or the CLI's: each turn an
-    Orchestrator's (`jobs.orchestrator`), its unit opened with the item's `locks`."""
+    Orchestrator's (`jobs.orchestrator`), its unit opened with the item's `locks` and the
+    taxonomy lock shared, as the digests' wait reads the topics."""
 
     def __init__(
         self,
@@ -334,11 +351,23 @@ class NightlyWorker:
         archived: bool = True,
     ) -> None:
         self.db, self.body = db, body(config, models, check, archived=archived)
+        self.check = check
+
+    async def admitted(self, unit: WriteUnit, item: WorkItem) -> WorkItem:
+        """As a scheduled fire is first claimed (`gates.work.Admitting`): whether it runs,
+        decided by `check` and kept in its scope (`UNRUN`) with the claim, so a later try,
+        whatever the clock or the schedule says by then, reads the same."""
+        if self.check is None or UNRUN in item.scope or "inputs" in item.scope:
+            return item
+        kept = {UNRUN: await self.check(unit, item) or ""}
+        await queue.merge_scope(unit, item.id, kept)
+        return replace(item, scope={**item.scope, **kept})
 
     async def __call__(self, item: WorkItem) -> Settled:
         turns = OrchestratorWorker(
-            self.db, self.body, locks=locks(item), finish=failed, cancel=cancelled
-        )
+            self.db, self.body, locks=locks(item), taxonomy="shared", finish=failed,
+            cancel=cancelled,
+        )  # fmt: skip
         return await turns(item)
 
 
@@ -411,7 +440,8 @@ class StepWorker:
         db, config, limit = self.db, self.config, night["limit"]
         match self.name:
             case "intake":
-                await steps.collect(db, config, run, datetime.fromisoformat(night["since"]))
+                since, today = datetime.fromisoformat(night["since"]), night["today"]
+                return await steps.collect(db, config, run, since, date.fromisoformat(today))
             case "classify":
                 await steps.classify(db, config, run, limit)
             case "analyse":

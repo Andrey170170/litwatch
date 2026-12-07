@@ -8424,6 +8424,11 @@
             ],
             "title": "Waiting"
           },
+          "judging_failed": {
+            "type": "integer",
+            "title": "Judging Failed",
+            "default": 0
+          },
           "awaiting_classification": {
             "type": "integer",
             "title": "Awaiting Classification",

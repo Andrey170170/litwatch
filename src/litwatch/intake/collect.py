@@ -38,6 +38,23 @@ class IntakeResult:
         return self.fetched - self.inserted - self.updated
 
 
+def missed(details: dict[str, Any], day: date) -> list[str]:
+    """The categories whose listing of `day` an intake (its `details`) may have missed: not
+    harvested in full, with neither the live announcement feed nor a cached one of that day (a
+    failed category request with no feed, no feed live or cached, a cache of earlier days
+    only). A night's digests are withheld on any (docs/plans/a3-lanes.md, D8)."""
+    found = []
+    for category, info in sorted(details.get("categories", {}).items()):
+        if info.get("complete") or info.get("source") == "atom":
+            continue
+        if info.get("source") == "atom-cache" and day.isoformat() in info.get(
+            "cached_feed_dates", []
+        ):
+            continue
+        found.append(category)
+    return found
+
+
 async def _state(db: DatabaseGate, category: str, since: date, run_id: int) -> dict[str, Any]:
     """The category's checkpoint row, its first day persisted even if every source fails on
     the first attempt. A rolling three-day window must never erase an older unresolved gap."""

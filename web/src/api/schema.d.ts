@@ -3233,6 +3233,11 @@ export interface components {
             /** Waiting */
             waiting?: number | null;
             /**
+             * Judging Failed
+             * @default 0
+             */
+            judging_failed: number;
+            /**
              * Awaiting Classification
              * @default 0
              */

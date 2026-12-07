@@ -20,15 +20,16 @@ async def due(
     runs: int,
     limit: int | None = None,
     ids: list[str] | None = None,
-) -> list[Paper]:
+) -> list[tuple[Paper, int]]:
     """Papers with no classification of their current text, oldest first, among `ids` when
-    given. One that failed is tried again after the new ones, so it never takes a new paper's
-    place under `limit`, and after `runs` failed runs it is not tried at all: it waits for the
-    owner. A dismissed paper is never classified."""
+    given, each with its failed runs in a row, which its failure is recorded against
+    (`classification.record`). One that failed is tried again after the new ones, so it never
+    takes a new paper's place under `limit`, and after `runs` failed runs it is not tried at
+    all: it waits for the owner. A dismissed paper is never classified."""
     rows = await (
         await unit.execute(
             f"""
-            SELECT {COLUMNS} FROM papers p
+            SELECT {COLUMNS}, coalesce(f.failed_runs, 0) AS failed_runs FROM papers p
             LEFT JOIN step_failures f ON f.paper_id = p.id AND f.step = 'classification'
                  AND f.paper_revision = p.revision
             WHERE NOT p.dropped AND coalesce(f.failed_runs, 0) < %s
@@ -41,7 +42,7 @@ async def due(
             (runs, ids, ids, limit),
         )
     ).fetchall()
-    return [row_to_paper(r) for r in rows]
+    return [(row_to_paper(r), r["failed_runs"]) for r in rows]
 
 
 async def add(

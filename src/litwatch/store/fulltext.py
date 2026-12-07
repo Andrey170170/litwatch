@@ -551,12 +551,14 @@ async def claim(
 @dataclass(frozen=True)
 class Decision:
     """What a pass's work item finds to do with its pass (`decide`): work it, `claimed`; wait
-    for another owner's live claim to end at `held_until`; or nothing, as it is done, failed,
-    gone, not the regular queue's to take, or not the owner's while no nightly runs where only
-    a nightly's are worked (`nights_only`)."""
+    for another owner's live claim to end at `held_until`; be admitted again at once, `again`,
+    as a try admitted to a night's batches whose pass the owner asked for before it started;
+    or nothing, as it is done, failed, gone, not the regular queue's to take, or not the owner's
+    and not started while no nightly runs where only a nightly's are worked (`nights_only`)."""
 
     claimed: Claimed | None = None
     held_until: datetime | None = None
+    again: bool = False
 
 
 async def decide(
@@ -566,6 +568,7 @@ async def decide(
     *,
     deep: bool = False,
     nights_only: bool = False,
+    batched: bool = False,
 ) -> Decision:
     """Decide what the pass's work item does with it (`Decision`), claiming it for `lease` when
     a claim of `deep` passes or not takes it. The pass's row is locked first, a unit that holds
@@ -574,20 +577,27 @@ async def decide(
     runnable pass never ends untried. A text pass running under a claim longer than `LEASE` is
     taken over (`_TAKEABLE`): only an item of the pass sent in a night's batches claims one so,
     and this one is the pass's one item, so that one's process is gone. With `nights_only` (the
-    schedule off), a text pass not the owner's is claimed only while a nightly runs, as the base
-    nightly worked them inline; the owner's at once."""
+    schedule off), a text pass not the owner's and not started (no claim of it running, lapsed
+    or not) is claimed only while a nightly runs, as the base nightly worked them inline; the
+    owner's, and a started one, at once. A try admitted to a night's batches (`batched`) whose
+    pass is the owner's now (Run now, Use the PDF, a request, after the take admitted it) claims
+    nothing and is admitted again (`again`), as the owner's: a normal call in a slot of its
+    own."""
     wide = None if deep else LEASE
     await unit.execute("SELECT 1 FROM fulltext_passes WHERE id = %s FOR UPDATE", (pass_id,))
-    if nights_only and not deep:
+    if (nights_only or batched) and not deep:
         row = await (
             await unit.execute(
-                f"SELECT f.priority >= {TEXT_PRIORITY} AS automatic, EXISTS (SELECT 1 "
-                f"FROM work_items n WHERE {work.started('n')}) AS night "
+                f"SELECT f.priority >= {TEXT_PRIORITY} AS automatic, f.state = 'running' AS "
+                f"started, EXISTS (SELECT 1 FROM work_items n WHERE {work.started('n')}) AS night "
                 "FROM fulltext_passes f WHERE f.id = %s",
                 (pass_id,),
             )
         ).fetchone()
-        if row is not None and row["automatic"] and not row["night"]:
+        if row is not None and batched and not row["automatic"]:
+            return Decision(again=True)
+        fresh = row is not None and row["automatic"] and not row["started"]
+        if nights_only and fresh and not row["night"]:
             return Decision()
     # The claim is one statement; why it took nothing is read in another. What the two read
     # beside the pass's row (its paper: a withdrawal, say) may change between them: a pass
@@ -644,25 +654,31 @@ async def release_job(unit: WriteUnit, job_id: int) -> None:
             await submit(unit, r["id"])
 
 
-async def take_back(unit: WriteUnit, lease: timedelta) -> int:
+async def take_back(unit: WriteUnit, lease: timedelta, run_id: int) -> int:
     """End the leases on the regular queue's text passes taken for longer than `lease` that no
     item of theirs runs: an image before's batching nightly's, which claimed them inline and is
     dead once a nightly's passes step calls this (a try of this image sent in a night's batches
     runs under its item, `store.work.take`, and one whose process is gone its item takes over; a
-    re-run's are its job's). Each pass's item is submitted to take it over. Returns how many.
-    The unit holds the taxonomy lock shared, as in `retry_failed`."""
+    re-run's are its job's), their leases still in force (one ended is taken back already, or
+    free to any claim). Each pass's item is submitted to take it over, and how many were
+    taken back is counted on the night's run (`run_id`, `fulltext_taken_back`) in this unit, so
+    a step tried again neither loses nor repeats the count. Returns how many. The unit holds the
+    taxonomy lock shared, as in `retry_failed`."""
     require_lock(unit)
     rows = await (
         await unit.execute(
             "UPDATE fulltext_passes f SET lease_until = now() - interval '1 second' "
             "WHERE f.kind <> 'deep' AND f.state = 'running' AND f.job_id IS NULL "
-            "AND f.lease_until - f.tried_at > %s AND NOT EXISTS (SELECT 1 FROM work_items w "
-            "WHERE w.kind = %s AND w.key = f.id::text AND w.state = 'running') RETURNING f.id",
+            "AND f.lease_until > now() AND f.lease_until - f.tried_at > %s AND NOT EXISTS "
+            "(SELECT 1 FROM work_items w WHERE w.kind = %s AND w.key = f.id::text "
+            "AND w.state = 'running') RETURNING f.id",
             (lease, TEXT_WORK),
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order
         await submit(unit, r["id"])
+    if rows:
+        await runs_store.add_counts(unit, run_id, {"fulltext_taken_back": len(rows)})
     return len(rows)
 
 

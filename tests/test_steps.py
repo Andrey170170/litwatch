@@ -235,6 +235,20 @@ async def test_an_unusable_answer_moves_one_model_down_each_run_one_call_a_run(
     assert len(await calls_for(conn, A.id, "analyse")) == FAILED_RUNS  # left for the owner
 
 
+async def test_each_judging_step_records_what_it_took_on_with_its_results(conn: Session, models):
+    """A's analysis is unusable: the night records, with each result in its own unit, every
+    paper classify and analyse took on and whether it failed there, A failed in analysis, which
+    D8 reads whatever the run's counts kept (review round 1 of P3e, item 6)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    await night(conn, models, LISTED)
+    found = await rows(conn, "SELECT step, paper_id, failed FROM judged ORDER BY step, paper_id")
+    assert {(r["step"], r["paper_id"]) for r in found} >= {
+        ("classify", A.id), ("classify", B.id), ("analyse", A.id)
+    }  # fmt: skip
+    assert {(r["step"], r["paper_id"]) for r in found if r["failed"]} == {("analyse", A.id)}
+
+
 async def test_an_answer_further_down_is_kept_and_the_paper_settled(conn: Session, models):
     models.said[(ANALYSE[0], A.title)] = ANALYSIS | {"gist": "Too short."}
     await night(conn, models, LISTED)
@@ -334,12 +348,24 @@ async def test_two_failed_analyses_begun_on_one_rung_count_one_run(conn: Session
     assert row["failed_runs"] == 1
 
 
+async def test_two_failed_classifications_begun_on_one_rung_count_one_run(conn: Session, models):
+    """Two tries classify A at once from the same rung and both fail: the second's failure
+    finds the ladder moved and adds no run, as for analysis and grading (review round 1 of
+    P3e, item 10)."""
+    for landed in (True, False):
+        failed = classification.Classification(A, "x", {}, error="x", unusable=True)
+        async with settling.change(conn, A.id, cause=Cause.VERDICT) as change:
+            assert await classification.record(change.unit, failed) is landed
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
+
+
 async def test_a_retry_that_did_not_count_still_comes_after_new_papers(conn: Session, models):
     # A is older than B by id; a failure that adds no failed run still sends it to the back.
     await in_write(conn, failures.failed, A, "classification", "timeout: x", counts=False)
-    assert [p.id for p in await in_read(conn, classifications_store.due, FAILED_RUNS, limit=1)] == [
-        B.id
-    ]
+    assert [
+        p.id for p, _ in await in_read(conn, classifications_store.due, FAILED_RUNS, limit=1)
+    ] == [B.id]
 
 
 async def test_a_failing_record_stops_every_call_and_the_night_names_its_step(

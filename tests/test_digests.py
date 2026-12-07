@@ -1306,8 +1306,8 @@ async def ungraded(conn: Session) -> None:
 
 
 async def tonight(db: Session, gate) -> tuple[datetime, datetime]:
-    """A night under way, whose first run started before the test queues its passes: those are
-    the night's, which its digests wait for."""
+    """A night under way, begun an hour ago, an earlier run of it finished: its start and its
+    deadline."""
     now = datetime.now(UTC)
     await db.execute(
         "INSERT INTO runs (kind, started_at, finished_at) "
@@ -1348,6 +1348,7 @@ async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate,
 
     night = await tonight(db, gate)
     await ungraded(db)
+    await listed(db, TUE, P)  # due in tonight's daily
     graded_in_the_night(monkeypatch, [db])
     soon = timedelta(milliseconds=200)
     monkeypatch.setattr(fulltext_store, "TEXT_WAIT", soon)
@@ -1370,7 +1371,9 @@ async def test_the_wait_ends_when_the_passes_it_waits_for_end(db: Session, gate,
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     models = Both()
     arrives = asyncio.create_task(arriving())
-    run_id = await nightly_run(gate, config, fetch=False, models=models.gate(config), night=night)
+    run_id = await nightly_run(
+        gate, config, fetch=False, models=models.gate(config), night=night, today=TUE
+    )
     await arrives
     assert await briefs_written(db) == 1 and "digest_wait_ended" not in await counted(db, run_id)
     assert (await waited(db))["left"] == 0
@@ -1385,13 +1388,16 @@ async def test_the_wait_is_bounded_and_the_digests_go_on(db: Session, gate, monk
 
     night = await tonight(db, gate)
     await ungraded(db)
+    await listed(db, TUE, P)  # due in tonight's daily
     graded_in_the_night(monkeypatch, [db])
     monkeypatch.setattr(nightly, "WAIT_TICK", TICK)
     await db.execute("UPDATE papers SET version = 1 WHERE id = %s", (P.id,))  # its source asked
     pending = briefs.archive(FakeArchive("pending"))
     monkeypatch.setattr(fulltext, "archive_for", lambda config: pending)
     config = Config.model_validate({"digests": {"wait_minutes": 0}})
-    run_id = await nightly_run(gate, config, fetch=False, models=Writer().gate(config), night=night)
+    run_id = await nightly_run(
+        gate, config, fetch=False, models=Writer().gate(config), night=night, today=TUE
+    )
     assert (await counted(db, run_id))["digest_wait_ended"] == 1
     assert (await waited(db))["left"] == 1
     steps = await (
@@ -1399,10 +1405,9 @@ async def test_the_wait_is_bounded_and_the_digests_go_on(db: Session, gate, monk
     ).fetchall()
     assert [s["outcome"] for s in steps] == ["done"]
     # A pass that failed in this run is not waited for: it is tried on the next one.
-    since = night[0]
-    assert await in_read(db, store_.waiting_passes, since) == 1
+    assert await in_read(db, store_.waiting_passes, [P.id]) == 1
     await db.execute("UPDATE fulltext_passes SET state = 'failed', failed_runs = 1")
-    assert await in_read(db, store_.waiting_passes, since) == 0
+    assert await in_read(db, store_.waiting_passes, [P.id]) == 0
 
 
 async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
@@ -1432,6 +1437,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
 
     night = await tonight(db, gate)
     await ungraded(db)
+    await listed(db, TUE, P)  # due in tonight's daily
     graded_in_the_night(monkeypatch, [db])
     monkeypatch.setattr(nightly, "WAIT_TICK", TICK)
     texts = FakeArchive()
@@ -1441,7 +1447,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     providers = {n: Held(n, Both().respond) for n in ("anthropic", "openrouter")}
     models = ModelGate(config.models, providers, retry_delays=(0.0,))
-    run_id = await nightly_run(gate, config, fetch=False, models=models, night=night)
+    run_id = await nightly_run(gate, config, fetch=False, models=models, night=night, today=TUE)
     assert await briefs_written(db) == 1 and "digest_wait_ended" not in await counted(db, run_id)
     found = await waited(db)
     assert found["left"] == 0 and found["seconds"] >= 1  # it waited past the cutoff
@@ -1486,6 +1492,65 @@ async def test_a_weekly_a_failed_monday_withheld_is_written_by_the_next_good_nig
     (after,) = await (await db.execute(weekly, (FAITH.slug, last_week))).fetchall()
     assert after["written_at"] == before["written_at"]
     assert (await shown(db, FAITH.slug, "day", WED))[0] == "written"
+
+
+async def test_the_digests_wait_for_the_passes_of_the_papers_they_would_take(db: Session):
+    """Tuesday's night: P's Focus Brief, queued yesterday, awaits its text; Q, graded must read
+    on the Area, awaits its Weight re-check, which keeps it out of the Area's daily until done;
+    R's Brief is for a paper listed long ago, which no digest takes. The digests' wait counts
+    P's and Q's, whenever queued, read as their writer selects the papers, an Area's readiness
+    aside; each one done leaves the other (review round 1, item 3)."""
+    await focus(db, P, "central")
+    await area(db, Q, "central")  # central and solid: must read, its re-check open
+    await focus(db, R, "central")
+    await listed(db, TUE, P, Q)
+    await listed(db, TUE - timedelta(days=40), R)
+    await db.execute(
+        "UPDATE fulltext_passes SET state = 'awaiting_text', queued_at = now() - interval '1 day' "
+        "WHERE paper_id = ANY(%s)",
+        ([P.id, R.id],),
+    )
+    tree = await in_read(db, taxonomy_store.load)
+    assert tree is not None
+    assert await in_read(db, digests.waiting, tree, TUE) == 2
+    await db.execute("UPDATE fulltext_passes SET state = 'done' WHERE paper_id = %s", (P.id,))
+    assert await in_read(db, digests.waiting, tree, TUE) == 1
+    await db.execute("UPDATE fulltext_passes SET state = 'done' WHERE paper_id = %s", (Q.id,))
+    assert await in_read(db, digests.waiting, tree, TUE) == 0
+
+
+async def test_a_weekly_written_late_recaps_the_dailies_up_to_its_day(
+    db: Session, gate, monkeypatch
+):
+    """Friday's daily lists Q; R, announced Friday too, becomes due after it. Monday's night is
+    withheld, so Tuesday's daily lists R, and the week before's weekly, written after it that
+    night, recaps both: the dailies up to the day it is written, Sunday still the week's last
+    listing, so Monday's P is not in it (review round 1, item 7)."""
+    from litwatch.jobs import steps  # noqa: PLC0415
+
+    friday, last_week = MON - timedelta(days=3), MON - timedelta(days=7)
+    for p in (P, Q, R, S):
+        await focus(db, p, "central")
+        await in_write(db, verdicts.passed, [(p.id, 1)])
+    w = Writer()
+    await listed(db, friday, Q)
+    await day(db, w, friday)
+    await listed(db, friday, R)  # due after Friday's daily
+    await listed(db, MON, P)
+    await listed(db, TUE, S)
+
+    async def broken(*args, **kwargs) -> None:
+        raise RuntimeError("grading broke")
+
+    config = Config()
+    with monkeypatch.context() as patched:
+        patched.setattr(steps, "grade", broken)
+        await nightly_run(gate, config, fetch=False, models=w.gate(config), today=MON, night=None)
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=TUE, night=None)
+    state, papers = await shown(db, FAITH.slug, "day", TUE)
+    assert state == "written" and {p for p, _ in papers} == {P.id, R.id, S.id}
+    state, papers = await shown(db, FAITH.slug, "week", last_week)
+    assert state == "written" and sorted(p for p, _ in papers) == sorted([Q.id, R.id])
 
 
 async def test_a_nightly_run_past_midnight_writes_the_digests_of_the_day_it_started(

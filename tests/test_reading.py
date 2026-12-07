@@ -568,6 +568,7 @@ async def test_the_status_line_follows_the_latest_nightly_run(client, conn: Sess
         "waiting": None,
         "awaiting_classification": 0,
         "analysis_failed": 0,
+        "judging_failed": 0,
         "ungraded": 0,
         "fulltext_failed": 0,
         "digests_failed": 0,
@@ -589,6 +590,15 @@ async def test_the_status_line_follows_the_latest_nightly_run(client, conn: Sess
     await conn.execute("UPDATE runs SET finished_at = now()")
     done = (await client.get("/api/summary")).json()["status"]
     assert (done["state"], done["papers"], done["waiting"]) == ("quiet", 1, None)
+    # Its judging failed on P under the bar, P not stopped: quiet, the failure named apart
+    # (review round 1 of P3e, item 13).
+    await conn.execute(
+        "INSERT INTO judged (run_id, step, paper_id, topic, failed) SELECT id, 'grade', %s, t, "
+        "true FROM runs, unnest(ARRAY['a', 'b']) t",
+        (P.id,),
+    )
+    done = (await client.get("/api/summary")).json()["status"]
+    assert (done["state"], done["judging_failed"], done["ungraded"]) == ("quiet", 1, 0)
     await conn.execute("UPDATE runs SET error = 'boom'")
     status = (await client.get("/api/summary")).json()["status"]
     assert (status["state"], status["error"]) == ("failed", "boom")

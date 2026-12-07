@@ -1125,12 +1125,6 @@
         "lineCount": 1
       },
       {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 12,
         "endColumn": 15,
@@ -1356,12 +1350,6 @@
       }
     ],
     "src/litwatch/store/runs.py": [
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 11,
-        "endColumn": 20,
-        "lineCount": 1
-      },
       {
         "rule": "not-subscriptable",
         "startColumn": 11,
@@ -1842,12 +1830,6 @@
         "rule": "not-subscriptable",
         "startColumn": 37,
         "endColumn": 55,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 12,
-        "endColumn": 64,
         "lineCount": 1
       },
       {

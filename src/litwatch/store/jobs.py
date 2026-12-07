@@ -348,16 +348,18 @@ async def progress(
     done: int,
     counts: dict[str, int],
     ladder: dict[str, Any] | None = None,
+    deferred: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Record how far the running job got and what its steps recorded so far (a re-run's
-    `ladder` too, when given); None when it is no longer running (the owner ended it). Its
-    chunk's unit is fenced on its item's lease, so a chunk whose item was taken back writes
-    nothing. Its next chunk is arranged (`arrange`)."""
+    `ladder` and `deferred` papers too, when given); None when it is no longer running (the
+    owner ended it). Its chunk's unit is fenced on its item's lease, so a chunk whose item was
+    taken back writes nothing. Its next chunk is arranged (`arrange`)."""
     row = await (
         await unit.execute(
             """
             UPDATE jobs SET done = %(done)s, counts = %(counts)s,
-                   ladder = coalesce(%(ladder)s, ladder)
+                   ladder = coalesce(%(ladder)s, ladder),
+                   deferred = coalesce(%(deferred)s, deferred)
             WHERE id = %(id)s AND state = 'running'
             RETURNING *
             """,
@@ -365,6 +367,7 @@ async def progress(
                 "done": done,
                 "counts": Jsonb(counts),
                 "ladder": Jsonb(ladder) if ladder is not None else None,
+                "deferred": Jsonb(deferred) if deferred is not None else None,
                 "id": job_id,
             },
         )

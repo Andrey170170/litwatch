@@ -454,9 +454,12 @@ async def state_of(conn: Session, item_id: int) -> dict[str, Any]:
     return found
 
 
-async def take(gate: WorkGate, kinds: list[str]) -> WorkItem | None:
-    """The gate's next claim, leased as `run` leases it."""
-    taken = await gate._take(kinds)
+async def take(
+    gate: WorkGate, kinds: list[str], workers: Mapping[str, Worker] | None = None
+) -> WorkItem | None:
+    """The gate's next claim, leased as `run` leases it, kept by its Worker in `workers` as
+    `run` keeps it (`gates.work.Admitting`)."""
+    taken = await gate._take(kinds, workers or {})
     return None if taken is None else taken[0]
 
 

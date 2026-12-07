@@ -56,7 +56,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import psycopg
 
@@ -134,6 +134,16 @@ class TerminalError(Exception):
 type Result = Done | Later | Settled
 # A Worker runs one item of its kind and says how it ended; None is `Done()`.
 type Worker = Callable[[WorkItem], Awaitable[Result | None]]
+
+
+@runtime_checkable
+class Admitting(Protocol):
+    """A Worker that keeps, in the unit that claims its item, what every try of it must read
+    the same (`WorkGate._take`): a scheduled fire's first decision whether it runs
+    (`jobs.nightly.NightlyWorker`). Returns the item as it now stands."""
+
+    async def admitted(self, unit: WriteUnit, item: WorkItem) -> WorkItem: ...
+
 
 # The database errors that say the database went away, whatever class psycopg gives them: an
 # idle-in-transaction and a transaction timeout end the session (`InternalError`).
@@ -278,16 +288,22 @@ class WorkGate:
             async with self.db.write(f"work: {name}", work_gate=True) as unit:
                 yield unit
 
-    async def _take(self, kinds: list[str]) -> tuple[WorkItem, float] | None:
+    async def _take(
+        self, kinds: list[str], workers: Mapping[str, Worker]
+    ) -> tuple[WorkItem, float] | None:
         """Lease the next item of `kinds` that is due and admitted, if any, with a time on the
-        event loop's clock no later than its lease's start: the lease runs from it."""
+        event loop's clock no later than its lease's start: the lease runs from it. Its Worker,
+        if `Admitting`, keeps what it decides in the same unit, so it commits with the claim."""
         try:
             async with self._write("take") as unit:
                 claimed = await queue.take(unit, kinds, self.lease, self._keys)
                 if claimed is None:
                     return None
                 since = asyncio.get_running_loop().time()
-                return await queue.stamp(unit, claimed, self.lease), since
+                item = await queue.stamp(unit, claimed, self.lease)
+                if isinstance(worker := workers.get(item.kind), Admitting):
+                    item = await worker.admitted(unit, item)
+                return item, since
         except psycopg.errors.UniqueViolation:
             # One of the same admission was claimed past the claim lock (an image before
             # declared work); its settling wakes us.
@@ -389,7 +405,7 @@ class WorkGate:
         """Take the next claim, through its commit, and hand it to a supervisor of its own;
         whether there was one to take. Stopped meanwhile, a claim that committed is given
         back."""
-        taking = asyncio.create_task(self._take(kinds))
+        taking = asyncio.create_task(self._take(kinds, workers))
         try:
             await _finished(taking)
         except asyncio.CancelledError:

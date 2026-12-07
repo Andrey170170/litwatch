@@ -14,7 +14,8 @@ processes or restarts look at it.
 The nightly's next fire is submitted ahead, its `not_before` the fire's time (docs/plans/
 a3-lanes.md, P3), so a due fire is always a row, with no gap before the scheduler publishes it.
 A fire's item is a parent run in turns (`jobs.nightly`), holding `nightly` and `digests` from
-its first claim to its end (`core.work.DECLARED`). Its first turn runs nothing when a run
+its first claim to its end (`core.work.DECLARED`). It runs nothing, as its first claim decides
+and keeps for its every try, when a run
 served the fire meanwhile (`store.runs.served`: one of its kind started after the fire that
 closed without an error, a nightly run by hand while the fire waited), or when it came due too
 late, past `CATCH_UP` (its `serve` down), or is no fire of the schedule's expression now
@@ -39,7 +40,6 @@ from litwatch.core.work import SCHEDULE as SCHEDULE_WORK
 from litwatch.gates.database import DatabaseGate, LeaseLostError, WriteUnit
 from litwatch.gates.work import Later, retryable
 from litwatch.jobs import nightly, publications
-from litwatch.jobs.orchestrator import Turn
 from litwatch.llm import ModelGate
 from litwatch.publications import Dblp, PublicationSource
 from litwatch.store import runs, work
@@ -183,20 +183,21 @@ async def _served(db: DatabaseGate, kind: str, item: WorkItem) -> bool:
 
 
 def unserved(config: Config) -> nightly.Check:
-    """Why a nightly fire's first turn runs nothing, or None: the schedule is off (every `serve`
+    """Why a nightly fire runs nothing, or None, decided as it is first claimed and kept for its
+    every try (`jobs.nightly.NightlyWorker.admitted`): the schedule is off (every `serve`
     runs the fires, so one a killed `serve` left started goes on, and holds its admission no
     longer than it runs); a run served it meanwhile (under the `nightly` admission, which every
     nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`, unless the
     image before had started it; or the schedule's expression no longer fires then."""
 
-    async def check(turn: Turn) -> str | None:
+    async def check(unit: WriteUnit, item: WorkItem) -> str | None:
         if not config.schedule.enabled:
             return nightly.OFF
-        fired = datetime.fromisoformat(turn.item.key)
-        if await runs.served(turn.unit, NIGHTLY.kind, fired):
+        fired = datetime.fromisoformat(item.key)
+        if await runs.served(unit, NIGHTLY.kind, fired):
             return "a run served it"
         # One the image before had started is not new to catch up (`EARLIER_ATTEMPT`).
-        started = turn.item.scope.get(work.EARLIER_ATTEMPT, False)
+        started = item.scope.get(work.EARLIER_ATTEMPT, False)
         if datetime.now(UTC) - fired > CATCH_UP and not started:
             return f"due more than {CATCH_UP} ago"
         last = _last(config.schedule.nightly, fired.astimezone(config.schedule.zone))

@@ -20,13 +20,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from litwatch.core import FAILED_RUNS, Cause, Depth, Rarity, Status, Taxonomy, Topic
-from litwatch.core.digests import DAILY, PUBLISHED, DigestPeriod, DigestRole, DigestState, marked
+from litwatch.core.digests import (
+    DAILY,
+    DUE_WINDOW,
+    PUBLISHED,
+    DigestPeriod,
+    DigestRole,
+    DigestState,
+    marked,
+)
 from litwatch.digests import writer
 from litwatch.feedback import word
-from litwatch.gates.database import DatabaseGate
+from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.jobs.context import ModelRun
 from litwatch.llm import CallError, Request
 from litwatch.store import digests as store_
@@ -126,6 +134,34 @@ class _Writer:
         return self.labels[min(self.start, len(self.labels) - 1)]
 
 
+async def selection(
+    unit: ReadUnit,
+    tree: Taxonomy,
+    topic: Topic,
+    period: DigestPeriod,
+    day: date,
+    through: date | None = None,
+    *,
+    ready: bool = True,
+) -> tuple[list[Due], list[Due]]:
+    """The papers the topic's digest of `period` on `day` takes now, and its updated papers: a
+    weekly of a topic with dailies recaps them, up to `through` (`store.digests.of_week`); any
+    other takes its due papers. Not `ready`: an Area's papers whose re-check is still to finish
+    too, which the digests' wait waits for (`waiting`); its writer reads them `ready`."""
+    weekly = period == DigestPeriod.WEEK
+    last = day + timedelta(days=6) if weekly else day
+    recap = weekly and topic.depth in DAILY
+    if recap:  # its week's daily digests' papers
+        found = await store_.of_week(unit, tree, topic, day, through)
+    else:
+        found = await store_.due(unit, tree, topic, period, last, FAILED_RUNS, ready=ready)
+    back = await store_.due_updated(
+        unit, tree, topic, period, last, FAILED_RUNS, week=day if recap else None,
+        through=through, ready=ready,
+    )  # fmt: skip
+    return found, back
+
+
 async def compose(
     db: DatabaseGate,
     run: ModelRun,
@@ -133,27 +169,23 @@ async def compose(
     topic: Topic,
     period: DigestPeriod,
     day: date,
+    through: date | None = None,
 ) -> Outcome:
     """The topic's digest of `period` on `day` (a week's Monday) over the papers due now, not
     stored. With nothing due it is nothing new, without a call; a failed call, or an answer
     that does not parse, makes it failed. Its updated papers are listed after the rest, and
-    the writer is not given them: alone, they make a nothing new digest. What it is written
-    from is read in one read unit, before the writer is called."""
+    the writer is not given them: alone, they make a nothing new digest. A weekly that recaps
+    its dailies recaps those written up to `through`, the day it is written (`store.digests.
+    of_week`). What it is written from is read in one read unit, before the writer is
+    called."""
     name = tree.get(topic.slug).name
     weekly = period == DigestPeriod.WEEK
-    last = day + timedelta(days=6) if weekly else day
     recap = weekly and topic.depth in DAILY
     dailies: list[dict] = []
     carried: list[Due] = []
     earlier: list[Due] = []
     async with db.read(f"digest {topic.slug}: papers") as unit:
-        if recap:  # its week's daily digests' papers
-            found = await store_.of_week(unit, tree, topic, day)
-        else:
-            found = await store_.due(unit, tree, topic, period, last, FAILED_RUNS)
-        back = await store_.due_updated(
-            unit, tree, topic, period, last, FAILED_RUNS, week=day if recap else None
-        )
+        found, back = await selection(unit, tree, topic, period, day, through)
         if found:
             failed = await store_.failed_writer(unit, topic.slug)
             if weekly:
@@ -232,14 +264,16 @@ async def write(
     day: date,
     *,
     rules: word.Rules,
+    through: date | None = None,
 ) -> DigestState | None:
     """Write and store the digest, unless it is published already (None: a re-run of the same
     day rewrites nothing), as one change of its picks (`word.change`): an Area pick's Deep pass
-    is queued with it, as `rules` say. Returns the state stored."""
+    is queued with it, as `rules` say; a weekly recapping its dailies up to `through`
+    (`compose`). Returns the state stored."""
     async with db.read(f"digest {topic.slug}: state") as unit:
         if await store_.state_of(unit, topic.slug, period, day) in PUBLISHED:
             return None
-    o = await compose(db, run, tree, topic, period, day)
+    o = await compose(db, run, tree, topic, period, day, through)
     picks = {s.due.paper_id for s in o.papers if s.role == DigestRole.PICK}
     async with word.change(  # its picks locked together, in id order
         db, *picks, cause=Cause.VERDICT, rules=rules, name="record digest"
@@ -296,36 +330,74 @@ async def retry_failed(
         await write(db, run, tree, active[row["topic"]], period, row["day"], rules=rules)
 
 
+async def tonight(
+    unit: ReadUnit, tree: Taxonomy, today: date
+) -> list[tuple[Topic, DigestPeriod, date]]:
+    """The digests the night of `today` writes (`nightly`), not published yet, each active
+    topic's in order: its failed ones again, oldest first, today's daily when arXiv listed papers
+    on it, and the weekly of the last full week (Monday to Sunday) when the topic has none yet:
+    on a Monday the week before's, and on a later day one a night whose judging failed withheld
+    (docs/plans/a3-lanes.md, D8)."""
+    monday = today - timedelta(days=today.weekday() + 7)
+    failed = await store_.failed(unit)
+    released = await store_.released(unit, today)
+    planned: list[tuple[Topic, DigestPeriod, date]] = []
+    for topic in _active(tree):
+        wanted = [(DigestPeriod(r["period"]), r["day"]) for r in failed if r["topic"] == topic.slug]
+        if released and topic.depth in DAILY:
+            wanted.append((DigestPeriod.DAY, today))
+        if (DigestPeriod.WEEK, monday) not in wanted:  # a failed one is written again first
+            wanted.append((DigestPeriod.WEEK, monday))
+        for period, day in wanted:
+            if await store_.state_of(unit, topic.slug, period, day) not in PUBLISHED:
+                planned.append((topic, period, day))
+    return planned
+
+
+async def windows(
+    unit: ReadUnit, tree: Taxonomy, topic: str, today: date
+) -> list[tuple[date, date]]:
+    """The listing days each digest of `topic` the night of `today` writes (`tonight`) takes its
+    papers from, first and last (`DUE_WINDOW` up to its day, or its week's Sunday): a re-run of
+    the topic leaves alone the papers listed within them till the night ends (`jobs.steps`)."""
+    spans = []
+    for t, period, day in await tonight(unit, tree, today):
+        if t.slug == topic:
+            last = day + timedelta(days=6) if period == DigestPeriod.WEEK else day
+            spans.append((last - DUE_WINDOW, last))
+    return spans
+
+
+async def waiting(
+    unit: ReadUnit, tree: Taxonomy, today: date, *, running_by: datetime | None = None
+) -> int:
+    """The Briefs and Weight re-checks the night's digests wait for (D2): those of the papers
+    each digest it writes (`tonight`) would take (`selection`), an Area's waiting for its
+    re-check included, whenever they were queued (`store.digests.waiting_passes`; with
+    `running_by`, only those running under a claim made by then). Each digest's writer reads its
+    papers again as it writes, ready or not."""
+    ids: set[str] = set()
+    for topic, period, day in await tonight(unit, tree, today):
+        found, back = await selection(unit, tree, topic, period, day, today, ready=False)
+        ids.update(d.paper_id for d in (*found, *back))
+    return await store_.waiting_passes(unit, sorted(ids), running_by=running_by)
+
+
 async def nightly(
     db: DatabaseGate, run: ModelRun, tree: Taxonomy, today: date, *, rules: word.Rules
 ) -> None:
-    """The night's digests: the failed ones again, today's daily digests, and the weekly
-    digests of the last full week (Monday to Sunday) a topic has none of yet: on a Monday the
-    week before's, and on a later day one a night whose judging failed withheld
-    (docs/plans/a3-lanes.md, D8). Each topic's are written in that order, the topics
+    """The night's digests (`tonight`): each topic's written in that order, the topics
     concurrently, each in units of its own, so a batching run's writer calls go out together
-    (digests.md, writing)."""
-    monday = today - timedelta(days=today.weekday() + 7)
-    topics = _active(tree)
+    (digests.md, writing). A weekly written tonight recaps the dailies written up to today,
+    tonight's included, so a late one keeps the papers they took (`compose`)."""
     async with db.read("digests: the night") as unit:
-        failed = await store_.failed(unit)
-        released = await store_.released(unit, today)
-        weekly = {
-            t.slug
-            for t in topics
-            if await store_.state_of(unit, t.slug, DigestPeriod.WEEK, monday) is None
-        }
+        planned = await tonight(unit, tree, today)
 
     async def topic_night(topic: Topic) -> None:
-        for row in failed:
-            if row["topic"] == topic.slug:
-                period = DigestPeriod(row["period"])
-                await write(db, run, tree, topic, period, row["day"], rules=rules)
-        if released and topic.depth in DAILY:
-            await write(db, run, tree, topic, DigestPeriod.DAY, today, rules=rules)
-        if topic.slug in weekly:
-            await write(db, run, tree, topic, DigestPeriod.WEEK, monday, rules=rules)
+        for t, period, day in planned:
+            if t.slug == topic.slug:
+                await write(db, run, tree, topic, period, day, rules=rules, through=today)
 
     async with asyncio.TaskGroup() as group:
-        for topic in topics:
+        for topic in {t.slug: t for t, _, _ in planned}.values():
             group.create_task(topic_night(topic))

@@ -29,7 +29,7 @@ condition `take` reads (`NEEDS`). Claims run one at a time, under the claim lock
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, LiteralString
 from uuid import UUID
@@ -154,20 +154,22 @@ def _holds_of(item: LiteralString) -> LiteralString:
 # The holds in force, as rows `active` (id, resource, exclusive), for a query that admits (`WITH
 # {_ACTIVE} ...`): those of each running item, and of each parent run in turns from its first
 # claim to its end, between its turns too. The items are found by partial indexes over running
-# items and started parents, their holds by item, once per query: a claim costs what is held
-# now, never the history of what was.
+# items and started parents, their holds by item, once per query, and a candidate's holds are
+# looked up in them by resource (`_admitted`): a claim costs what is held now, never the history
+# of what was, nor a comparison of each pending item with each running one.
 _ACTIVE: LiteralString = (
     "active AS MATERIALIZED (SELECT r.id, o.resource, o.exclusive FROM work_items r, "
     f"LATERAL ({_holds_of('r.id')}) o "
     "WHERE r.state = 'running' OR (r.turns AND r.state <> 'ended' AND r.attempts > 0))"
 )
 # What a query that admits reads (`WITH {_WITH} ...`): the holds in force, and the started
-# nightly while it batches (`night`, at most one: its batch deadline ahead, its owner's cancel not
-# asked), whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
+# nightly while it batches the text passes (`night`, at most one: their batch deadline ahead,
+# fixed only when the Brief's route batches, `jobs.nightly`; its owner's cancel not asked),
+# whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
 _WITH: LiteralString = (
-    f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'batch_until')"
+    f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'passes_batch_until')"
     f"::timestamptz AS until FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
-    "AND (n.scope -> 'inputs' ->> 'batch_until')::timestamptz > now())"
+    "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > now())"
 )
 
 
@@ -204,8 +206,10 @@ def _admitted() -> LiteralString:
     as what waits on its holds would wait for it forever."""
     return (
         "(w.turns AND w.attempts > 0 OR NOT EXISTS "
-        f"(SELECT 1 FROM ({_holds_of('w.id')}) c JOIN active a ON a.resource = c.resource "
-        f"WHERE c.exclusive OR a.exclusive) AND {_needs()}) "
+        f"(SELECT 1 FROM ({_holds_of('w.id')}) c WHERE c.resource IN "
+        "(SELECT a.resource FROM active a WHERE a.exclusive) "
+        "OR c.exclusive AND c.resource IN (SELECT a.resource FROM active a)) "
+        f"AND {_needs()}) "
         f"AND ({_batched('w')} IS NOT NULL OR w.lane IN (SELECT l.name FROM lanes l "
         "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
         "AND r.state = 'running' AND r.batch_until IS NULL)))"
@@ -299,12 +303,14 @@ def _declaration(work: WorkClass, key: str) -> tuple[Declaration, dict[str, Any]
 
 async def _declare(unit: WriteUnit, item_id: int, work: WorkClass, key: str) -> WorkItem:
     """Make the pending item of `key` one of class `work`: its lane, level, priority, needs,
-    admission and holds as `work` declares them. A resubmission that changes its class."""
+    admission and holds as `work` declares them. A resubmission that changes its class (the
+    owner's request of an automatic pass): a batch deadline its earlier take gave it, kept as it
+    was taken back (`batch_until`), goes, so its next take decides afresh as its class."""
     declaration, columns = _declaration(work, key)
     row = await (
         await unit.execute(
             "UPDATE work_items SET work_class = %(class)s, wanted_class = NULL, "
-            "admission = %(admission)s, lane = %(lane)s, level = %(level)s, "
+            "batch_until = NULL, admission = %(admission)s, lane = %(lane)s, level = %(level)s, "
             f"priority = %(priority)s, needs = %(needs)s WHERE id = %(id)s RETURNING {_COLUMNS}",
             columns | {"id": item_id},
         )
@@ -644,6 +650,22 @@ async def night_grading(unit: ReadUnit) -> bool:
     return row["grading"]
 
 
+async def nights_open(unit: ReadUnit) -> list[date | None]:
+    """The digest day (`inputs.today`) of each nightly started and not ended, none asked to
+    cancel: what its digests list, a re-run leaves alone till it ends (`jobs.steps.grade`); None
+    for one whose first turn has not fixed its inputs yet. Read by the started parents' index
+    (`work_items_turns`)."""
+    rows = await (
+        await unit.execute(
+            "SELECT n.scope -> 'inputs' ->> 'today' AS today FROM work_items n "
+            "WHERE n.kind = ANY(%s) AND n.turns AND n.state <> 'ended' AND n.attempts > 0 "
+            "AND n.cancel_asked IS NULL",
+            (list(NIGHTLIES),),
+        )
+    ).fetchall()
+    return [date.fromisoformat(r["today"]) if r["today"] else None for r in rows]
+
+
 async def forget_resubmission(unit: WriteUnit, item: WorkItem) -> None:
     """Forget the submissions of the running item's key made while it ran, its row locked to
     the end of the unit, which is the item's own (fenced on it): a Worker that reads what
@@ -793,7 +815,8 @@ async def take(
     `not_before`. None when there is none. Once claimed it holds all it holds.
 
     Claims run one at a time: each first takes the claim lock (`work_claims`' one row, to this
-    unit's commit), then decides in a statement of its own, which sees every claim committed
+    unit's commit), then decides in a statement of its own, walking the line of pending items in
+    order (`work_items_line`) up to the first it may admit, which sees every claim committed
     while it waited for the lock: nothing claims between that decision and the commit, so a
     lane is never overfilled and a hold never won twice. The decision reads its candidate's
     row, and what it holds, as they stood when it began; a resubmission that committed before
@@ -1034,11 +1057,12 @@ async def wait_seconds(
     less when it is due already."""
     row = await (
         await unit.execute(
-            f"WITH {_WITH} SELECT EXTRACT(EPOCH FROM min(at) - now())::float AS seconds FROM ("
-            "SELECT w.not_before AS at FROM work_items w "
+            f"WITH {_WITH} SELECT EXTRACT(EPOCH FROM LEAST("
+            "(SELECT w.not_before FROM work_items w "
             f"WHERE {_served('w')} AND w.state = 'pending' AND {_admitted()} "
-            "UNION ALL SELECT l.lease_until FROM work_items l "
-            f"WHERE {_served('l')} AND l.state = 'running') due",
+            "ORDER BY w.not_before LIMIT 1), "
+            "(SELECT min(l.lease_until) FROM work_items l "
+            f"WHERE {_served('l')} AND l.state = 'running')) - now())::float AS seconds",
             _serving(kinds, keys),
         )
     ).fetchone()

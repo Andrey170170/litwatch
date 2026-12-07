@@ -1090,7 +1090,7 @@ async def test_any_four_due_text_passes_run_at_once_whatever_their_ids(db: Sessi
         )
         await in_write(db, fulltext_store.submit, pass_id)
     work_gate = WorkGate(gate)
-    taken = [await work_gate._take([fulltext_store.TEXT_WORK]) for _ in range(TEXT_WAVE + 1)]
+    taken = [await work_gate._take([fulltext_store.TEXT_WORK], {}) for _ in range(TEXT_WAVE + 1)]
     assert [int(t[0].key) for t in taken if t] == ids[:TEXT_WAVE]
     assert taken[-1] is None
 

@@ -18,7 +18,9 @@ and its lease carries it (`WorkItem.batch_until`, kept when the item is taken ba
 process died). The Worker reads it there, never the night: it claims the pass until that
 deadline, and the batches' drain, is past, and sends its calls in the batches for it, on a
 `fulltext` run of its own as every try's. A claim that takes over a pass a try sent in batches
-left (its process gone) finds the batch the earlier try left.
+left (its process gone) finds the batch the earlier try left. A try admitted so whose pass the
+owner asked for before it claimed it is admitted again at once, as the owner's: its gate puts it
+back, the deadline dropped and its class the owner's (`store.work.again`).
 
 A pass awaiting its text is tried again after `TEXT_WAIT`, and a Deep pass the service failed
 after its pause, as the same item. An item whose
@@ -86,9 +88,9 @@ async def _tried_again(db: DatabaseGate, item: WorkItem, c: Claimed) -> AsyncGen
 class TextPassWorker:
     """Works text passes, reading their texts from `archive`, through `models`, the process's
     Model gate. With `nights_only` (the schedule off: only a CLI nightly runs), a pass not the
-    owner's only while a nightly runs (`store.fulltext.decide`), the owner's at once; another
-    ends with nothing done, and the next nightly's passes step, or the startup sweep of a
-    `serve` with the schedule on, submits it again."""
+    owner's and not started only while a nightly runs (`store.fulltext.decide`), the owner's and
+    a started one at once; another ends with nothing done, and the next nightly's passes step,
+    or the startup sweep of a `serve` with the schedule on, submits it again."""
 
     def __init__(
         self,
@@ -110,7 +112,11 @@ class TextPassWorker:
         until = item.batch_until
         lease = LEASE if until is None else _wide(until)
         async with self.db.write("claim a text pass") as unit:
-            decision = await store_.decide(unit, int(item.key), lease, nights_only=self.nights_only)
+            decision = await store_.decide(
+                unit, int(item.key), lease, nights_only=self.nights_only, batched=until is not None
+            )
+        if decision.again:  # the owner's now: admitted again, as theirs
+            return Later(datetime.now(UTC))
         if (c := decision.claimed) is None:
             return _unclaimed(decision)
         with spending(deadline=until) if until is not None else nullcontext():

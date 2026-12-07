@@ -420,6 +420,11 @@ class ModelGate:
         """Whether some provider of the gate batches: calls under a deadline ahead batch."""
         return any(isinstance(p, BatchProvider) for p in self.providers.values())
 
+    def role_batches(self, role: str) -> bool:
+        """Whether the calls of `role` batch under a deadline ahead: its provider batches (its
+        fallbacks are batched as its model is, `_batchable`)."""
+        return isinstance(self.providers.get(self.models.role(role).provider), BatchProvider)
+
     async def settle(self, deadline: datetime) -> None:
         """Wait until the batches of calls with `deadline` are read or given up on."""
         for (_, until), batcher in list(self._batchers.items()):

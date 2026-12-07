@@ -72,3 +72,25 @@ SELECT w.id, w.admission, true FROM work_items w WHERE w.state <> 'ended'
     AND (w.kind IN ('job', 'deep') OR w.kind IN ('command:intake', 'command:intake-catalog',
         'command:intake-archive', 'command:digests'))
 ON CONFLICT DO NOTHING;
+
+-- The line of pending items, in the order a claim takes them (`store.work.take`): a claim walks
+-- it from its head and stops at the first item it may admit.
+CREATE INDEX IF NOT EXISTS work_items_line ON work_items (level, priority, not_before, id)
+    WHERE state = 'pending';
+
+-- What each run's judging steps took on, one row per paper (and topic, for grading), with how
+-- its latest try there ended (docs/plans/a3-lanes.md, D8): written in the unit that records the
+-- result, so a lost connection cannot drop it, and once per paper however often a step is tried
+-- again. The nightly decides from it whether its judging held.
+CREATE TABLE IF NOT EXISTS judged (
+    run_id    bigint NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+    step      text NOT NULL,
+    paper_id  text NOT NULL,
+    topic     text NOT NULL DEFAULT '',
+    failed    boolean NOT NULL,
+    PRIMARY KEY (run_id, step, paper_id, topic)
+);
+
+-- A re-run's papers it left alone beside a started night, a paper it grades or its digests could
+-- list, which it grades once the night has ended (`jobs.reruns.work`, docs/plans/a3-lanes.md, P3).
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deferred jsonb NOT NULL DEFAULT '[]';

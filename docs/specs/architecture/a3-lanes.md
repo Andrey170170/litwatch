@@ -59,9 +59,8 @@ pattern, built on the Work gate's own rows.
 - **The nightly's text passes are ordinary pass items,** worked by the passes lane, not inline, batched while the
   night batches. Its text-passes step reconciles the queue and makes failed passes ready again, as today, and the
   digests then wait as digests.md's "Timing" sets out, checking the queue on a timer: for the Focus Briefs and Area
-  Weight re-checks queued since the night's first run began, whoever queued them (today's
-  `store.digests.waiting_passes`), until none is left or the deadline, passes already running at it finishing
-  first. The 30-second polling loop inside the step goes.
+  Weight re-checks of the papers the digests being written would take, whenever and by whomever they were queued,
+  until none is left or the deadline, passes already running at it finishing first. The 30-second polling loop inside the step goes.
 - **A failed step does not stop the night** (Q8). A step that ends failed is recorded, the later steps run on what exists, and the
   nightly ends done with failures, naming the step. The digests are written only if the night's judging held:
   intake, classify, analyse and grade each ended done, none failing more than 10% of its papers (amended

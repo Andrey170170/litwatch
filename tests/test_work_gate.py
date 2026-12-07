@@ -7,7 +7,7 @@ durable state, under a timeout, never on time alone."""
 import asyncio
 import contextlib
 import functools
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import LiteralString, cast
@@ -572,7 +572,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
             decided,
             decided_with,
             (
-                "work_items_pending",  # the due items
+                "work_items_line",  # the due items, in line
                 "work_holds_pkey",  # what each holds, by item
                 "work_items_lane_running",  # the running items, and how many of a lane's run
                 "work_items_turns",  # the parents between turns
@@ -618,6 +618,106 @@ def _read_of(node: dict, table: str) -> float:
         )
         read += node.get("Actual Loops", 0) * per_loop
     return read + sum(_read_of(child, table) for child in node.get("Plans", []))
+
+
+def _compared(node: dict) -> float:
+    """The rows a plan's nodes produced or dropped, all tables and loops: what it walked."""
+    per_loop = sum(
+        node.get(count, 0)
+        for count in (
+            "Actual Rows", "Rows Removed by Filter", "Rows Removed by Join Filter",
+            "Rows Removed by Index Recheck",
+        )
+    )  # fmt: skip
+    return node.get("Actual Loops", 0) * per_loop + sum(
+        _compared(child) for child in node.get("Plans", [])
+    )
+
+
+async def test_a_claim_walks_what_is_held_now_and_the_line_up_to_its_pick(
+    conn: Session, db, monkeypatch
+):
+    """P26 at a batching night's width (review round 1, item 1): 100,000 items ever run, those
+    holding a shared resource (`deep`, `deliver:archive`) among them, 1,100 text passes running
+    batched and 1,100 pending, one running Deep pass holding `deep`, so the 1,100 pending Deep
+    passes ahead of the text passes in the line are held back. The claim's decision, its
+    decision again once locked and the gate's wait each look up what is held now by resource
+    and walk the line only up to what they pick: their rows walked stay far below one
+    comparison of every held-back item with every running one."""
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
+        "SELECT CASE WHEN n % 2 = 0 THEN 'fulltext' ELSE 'deep' END, 'old ' || n, "
+        "CASE WHEN n % 2 = 0 THEN 'fulltext:old ' || n ELSE 'deep' END, 'passes', 'ended', "
+        "'done', now() FROM generate_series(1, 100000) n"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until, "
+        "batch_until, level, priority, work_class) SELECT 'fulltext', 'run ' || n, "
+        "'fulltext:run ' || n, 'passes', 'running', gen_random_uuid(), now() + interval '1 hour', "
+        "now() + interval '2 hours', 1, 0, 'fulltext/automatic' FROM generate_series(1, 1100) n"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until, "
+        "level, work_class) VALUES ('deep', 'reading', 'deep', 'passes', 'running', "
+        "gen_random_uuid(), now() + interval '1 hour', 1, 'deep/automatic')"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, level, priority, work_class, "
+        "not_before) SELECT 'deep', 'held ' || n, 'deep', 'passes', 1, 0, 'deep/automatic', "
+        "now() - interval '1 day' FROM generate_series(1, 1100) n"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, level, priority, work_class, "
+        "not_before) SELECT 'fulltext', 'due ' || n, 'fulltext:due ' || n, 'passes', 1, 0, "
+        "'fulltext/automatic', now() - interval '1 minute' * n FROM generate_series(1, 1100) n"
+    )
+    await conn.execute(
+        "INSERT INTO work_holds (item_id, resource, exclusive) "
+        "SELECT id, admission, true FROM work_items UNION ALL "
+        "SELECT id, 'deliver:archive', false FROM work_items WHERE kind = 'deep'"
+    )
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, turns, attempts, not_before, scope, "
+        "level) VALUES ('nightly', 'a fire', 'nightly', 'nightly', true, 1, "
+        "now() + interval '1 hour', jsonb_build_object('inputs', jsonb_build_object("
+        "'batch_until', now() + interval '2 hours', 'passes_batch_until', "
+        "now() + interval '2 hours')), 1)"
+    )
+    await conn.execute("ANALYZE work_items")
+    await conn.execute("ANALYZE work_holds")
+
+    asked: list[tuple[LiteralString, Params | None]] = []
+    execute = WriteUnit.execute
+
+    async def recording(self: WriteUnit, query: Query, params: Params | None = None, **kwargs):
+        if isinstance(query, str) and query.startswith("WITH"):
+            asked.append((cast(LiteralString, query), params))
+        return await execute(self, query, params, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(WriteUnit, "execute", recording)
+        async with db.write("take") as unit:
+            taken = await queue.take(unit, ["fulltext", "deep"], LONG)
+        async with db.write("wait") as unit:
+            await queue.wait_seconds(unit, ["fulltext", "deep"])
+    assert taken is not None and taken.key == "due 1100"  # waited longest
+    await conn.execute(  # pending again, as the statements found it
+        "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
+        "batch_until = NULL WHERE id = %s",
+        (taken.id,),
+    )
+    assert len(asked) == 3  # decided, decided again, the wait
+    walks = []
+    for query, params in asked:
+        async with db.write("run") as unit:
+            rows = await (
+                await unit.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", params)
+            ).fetchall()
+        run = rows[0]["QUERY PLAN"][0]
+        walked = _compared(run["Plan"])
+        print(f"walked {walked:.0f} in {run['Execution Time']:.1f} ms")  # noqa: T201
+        walks.append(walked)
+    assert max(walks) < 20_000, walks  # 1,100 x 1,100 is 1,210,000
 
 
 # -- the pool's shares (docs/plans/a3-lanes.md, V1) ------------------------------------------------
@@ -1245,8 +1345,10 @@ async def test_a_gate_stopped_as_its_claim_commits_gives_it_back(conn: Session, 
     gate = WorkGate(db, poll=60)
     take, committed, handed = gate._take, asyncio.Event(), asyncio.Event()
 
-    async def slow_take(kinds: list[str]) -> tuple[WorkItem, float] | None:
-        claimed = await take(kinds)
+    async def slow_take(
+        kinds: list[str], workers: Mapping[str, Worker]
+    ) -> tuple[WorkItem, float] | None:
+        claimed = await take(kinds, workers)
         if claimed is not None:
             committed.set()
             await handed.wait()  # committed, not yet handed to the runner

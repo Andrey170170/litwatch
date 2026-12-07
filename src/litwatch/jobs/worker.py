@@ -77,7 +77,7 @@ from litwatch.store.calls import EVAL
 
 log = logging.getLogger(__name__)
 
-CHUNK = 50  # papers a chunk takes: the most the nightly waits behind a background job
+CHUNK = 50  # papers a chunk takes, each chunk a claim of its own
 # How long a chunk that cannot start (this process holding its most runs open) waits before it
 # looks again.
 WAIT = timedelta(seconds=30)

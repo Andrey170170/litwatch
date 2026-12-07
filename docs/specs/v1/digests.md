@@ -125,8 +125,8 @@ digests are read a day. It is written in the same call.
 ## Timing
 
 The nightly run ends with grading. Digests are written after a **bounded wait**, which starts when that run's grading
-ends, for the full-text passes queued since the night's first run began that digests depend on, whoever queued
-them (an owner's Run now included; a re-run's passes, which only its job works, excluded): Focus Briefs and the Area Weight re-checks.
+ends, for the full-text passes of the papers the night's digests would take, whenever and by whomever they were
+queued (an owner's Run now included; a re-run's passes, which only its job works, excluded): Focus Briefs and the Area Weight re-checks.
 The wait ends when each of them has finished, has failed in this run (it is retried on the next run, so waiting longer
 gains nothing), or is terminal (three failed runs; refused by every model of `brief`'s list; text awaited for more than seven days), or at the nightly run's deadline (`[schedule] deadline`, default 07:30; [models.md](models.md), batches), whichever
 comes first. Passes already running at the deadline finish first, for at most 30 minutes (their cancelled batch's requests go as normal

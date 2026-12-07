@@ -18,7 +18,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from litwatch import fulltext
-from litwatch.config import Config, Schedule
+from litwatch.config import Config, Models, RoleConfig, Schedule
 from litwatch.core import Cause, Fit, Verdict
 from litwatch.core.fulltext import LEASE
 from litwatch.core.work import (
@@ -52,7 +52,7 @@ from litwatch.store import work as queue
 from litwatch.store.calls import tally
 from tests import briefs, settling
 from tests.conftest import TREE, paper
-from tests.fakes import ScriptedProvider
+from tests.fakes import BatchingProvider, ScriptedProvider
 from tests.fakes_http import FakeArchive
 from tests.scripted import CLASSIFY, CONFIG, Scripted
 from tests.sessions import Session, in_write
@@ -308,8 +308,10 @@ async def open_night(
     inputs = {
         "first": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
         "batch_until": None if batch_until is None else batch_until.isoformat(),
+        "passes_batch_until": None if batch_until is None else batch_until.isoformat(),
         "archived": True,
         "digests": True,
+        "today": TODAY.isoformat(),
     }
     await conn.execute(
         "UPDATE work_items SET attempts = 1, run_id = %s, scope = %s, "
@@ -326,6 +328,17 @@ async def queued_brief(conn: Session) -> int:
     await briefs.analysed(conn, "solid")
     await briefs.graded(conn, "central")
     return await pass_id(conn)
+
+
+async def due_tonight(conn: Session, paper_id: str = briefs.P.id) -> None:
+    """The paper, graded central on the Focus topic, a member of its class and listed on the
+    night's day (`TODAY`): due in tonight's daily."""
+    await conn.execute(
+        "INSERT INTO memberships (paper_id, class, member, source, class_version, "
+        "paper_revision) VALUES (%s, %s, true, 'classifier', 'x', 1)",
+        (paper_id, briefs.FAITH.slug),
+    )
+    await conn.execute("UPDATE papers SET announced = %s WHERE id = %s", (TODAY, paper_id))
 
 
 async def pass_id(conn: Session, paper_id: str = briefs.P.id) -> int:
@@ -443,6 +456,130 @@ async def test_a_batched_try_taken_back_keeps_its_deadline_and_its_next_try_deci
     assert last is not None and last.id == taken.id and last.batch_until is None
 
 
+@pytest.mark.parametrize("brief_on", ["anthropic", "openrouter"])
+async def test_a_night_admits_passes_to_its_batches_only_when_the_briefs_route_batches(
+    conn: Session, db, brief_on
+):
+    """Anthropic batches and serves the night's other roles; the Brief routed to it, or only to
+    OpenRouter, which does not batch: the night batches either way, but only with the first are
+    its automatic Briefs admitted to its batches, outside the passes lane's slots. A Brief sent
+    as a normal call waits for a slot like any other (review round 1, item 20)."""
+    config = Config(models=Models(brief=RoleConfig(provider=brief_on, model="test-brief")))
+    providers = {
+        "anthropic": BatchingProvider("anthropic", lambda *_: "{}"),
+        "openrouter": ScriptedProvider("openrouter", lambda *_: "{}"),
+    }
+    models = ModelGate(config.models, providers)
+    start, end = datetime.now(UTC) - timedelta(hours=1), datetime.now(UTC) + timedelta(hours=2)
+    parent, _ = await open_night(conn, db)
+    async with db.write("test: the first turn") as unit:
+        turn = cast(Any, SimpleNamespace(
+            unit=unit, item=SimpleNamespace(scope={"night": [start.isoformat(), end.isoformat()]})
+        ))  # fmt: skip
+        inputs = await nightly._inputs(turn, config, models)
+    assert inputs["batch_until"] == end.isoformat()
+    await conn.execute(
+        "UPDATE work_items SET scope = %s WHERE id = %s", (Jsonb({"inputs": inputs}), parent.id)
+    )
+    pid = await queued_brief(conn)
+    await lane_full(conn)
+    taken = await take(WorkGate(db), ["fulltext"])
+    if brief_on == "anthropic":
+        assert taken is not None and taken.key == str(pid) and taken.batch_until == end
+    else:
+        assert inputs["passes_batch_until"] is None and taken is None
+
+
+@pytest.mark.parametrize("when", ["taken", "taken back"])
+async def test_the_owners_request_voids_a_batched_admission_not_yet_started(
+    conn: Session, db, when
+):
+    """P's automatic Brief admitted to the night's batches, the passes lane's slots full; the
+    owner asks for P before its try claims the pass: taken, its Worker claims nothing and has it
+    admitted again (the gate's `Later`), as the owner's; taken back after its process died, the
+    request redeclares it pending. Either way its deadline goes, and it waits for a normal slot
+    (review round 1, item 2)."""
+    deadline = datetime.now(UTC) + timedelta(hours=2)
+    await open_night(conn, db, batch_until=deadline)
+    pid = await queued_brief(conn)
+    await lane_full(conn)
+    gate = WorkGate(db)
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None and taken.batch_until == deadline
+    if when == "taken back":
+        await conn.execute(
+            "UPDATE work_items SET lease_until = now() - interval '1 minute' WHERE id = %s",
+            (taken.id,),
+        )
+        async with db.write("test: lapsed leases") as unit:
+            await queue.take_back(unit, ["fulltext"])
+    async with db.write("test: the owner asks") as unit:
+        await fulltext_store.owners_first(unit, [briefs.P.id])
+    if when == "taken":
+        writer = briefs.Writer()
+        w = TextPassWorker(
+            db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())),
+            writer.gate(briefs.CONFIG),
+        )  # fmt: skip
+        with working(Work(taken)):
+            later = await w(taken)
+        assert later is not None and writer.asked == []
+        async with db.write("test: the gate puts it back") as unit:
+            assert await queue.again(unit, taken, later.at)
+    (item,) = await rows(
+        conn, "SELECT state, batch_until, work_class FROM work_items WHERE id = %s", taken.id
+    )
+    assert (item["state"], item["batch_until"]) == ("pending", None)
+    assert item["work_class"] == "fulltext/request"
+    (found,) = await rows(conn, "SELECT state FROM fulltext_passes WHERE id = %s", pid)
+    assert found["state"] != "running"
+    assert await take(gate, ["fulltext"]) is None  # no slot
+    await a_slot_freed(conn)
+    again = await take(gate, ["fulltext"])
+    assert again is not None and again.id == taken.id and again.batch_until is None
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_with_the_schedule_off_a_started_try_resumes_after_its_night(
+    conn: Session, db, started
+):
+    """The schedule off: a CLI night's batched try of P's Brief claimed the pass, and its
+    `serve` died; the night ended meanwhile. Taken back and taken again, it resumes and writes
+    the Brief. A try that never claimed its pass, with no night, does nothing (`nights_only`
+    gates fresh automatic work only; review round 1, item 12)."""
+    deadline = datetime.now(UTC) + timedelta(hours=2)
+    parent, _ = await open_night(conn, db, batch_until=deadline)
+    pid = await queued_brief(conn)
+    gate = WorkGate(db)
+    taken = await take(gate, ["fulltext"])
+    assert taken is not None
+    if started:
+        await conn.execute(
+            "UPDATE fulltext_passes SET state = 'running', tried_at = now() - interval '3 hours', "
+            "lease_until = now() - interval '1 minute' WHERE id = %s",
+            (pid,),
+        )
+    await conn.execute(
+        "UPDATE work_items SET lease_until = now() - interval '1 minute' WHERE id = %s",
+        (taken.id,),
+    )
+    await conn.execute(
+        "UPDATE work_items SET state = 'ended', outcome = 'done' WHERE id = %s", (parent.id,)
+    )
+    async with db.write("test: lapsed leases") as unit:
+        await queue.take_back(unit, ["fulltext"])
+    again = await take(gate, ["fulltext"])
+    assert again is not None and again.id == taken.id
+    writer = briefs.Writer()
+    w = TextPassWorker(
+        db, briefs.CONFIG, briefs.archive(briefs.ready(FakeArchive())), writer.gate(briefs.CONFIG),
+        nights_only=True,
+    )  # fmt: skip
+    with working(Work(again)):
+        await w(again)
+    assert len(writer.asked) == (1 if started else 0)
+
+
 @pytest.mark.parametrize("batched", [True, False])
 async def test_the_worker_sends_a_batched_try_to_its_deadline_on_a_run_of_its_own(
     conn: Session, db, monkeypatch, batched
@@ -543,12 +680,13 @@ async def test_the_passes_step_counts_its_retries_once_they_commit(conn: Session
 
 
 async def test_the_passes_step_takes_back_an_earlier_images_long_claims_not_a_batched_try(
-    conn: Session, db
+    conn: Session, db, monkeypatch
 ):
     """An image before batched the night's passes inline, claiming each past its batch
-    deadline with no item running it: the passes step ends those claims, counted as the base's
-    nightly did, their retry data kept, and the pass's item takes it over. A try of this image
-    sent in a night's batches, its item running, it leaves to its try."""
+    deadline with no item running it: the passes step ends those claims, counted on the night's
+    run as they end, so the step failing after and tried again counts them once, their retry
+    data kept, and the pass's item takes it over. A try of this image sent in a night's
+    batches, its item running, it leaves to its try."""
     parent, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
     await conn.execute(
@@ -557,10 +695,20 @@ async def test_the_passes_step_takes_back_an_earlier_images_long_claims_not_a_ba
         "lease_until = now() + interval '5 hours' WHERE id = %s",
         (pid,),
     )
-    added: list[tuple[Any, ...]] = []
-    run = cast(Any, SimpleNamespace(run_id=run_id, add=lambda *a: added.append(a)))
+    run = cast(Any, SimpleNamespace(run_id=run_id, add=lambda *a: None))
+    candidates = steps.fulltext_store.candidates
+
+    async def dropped(*args: Any, **kwargs: Any) -> Any:
+        raise psycopg.OperationalError("the connection dropped")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(steps.fulltext_store, "candidates", dropped)
+        with pytest.raises(psycopg.OperationalError):
+            await steps.text_passes(db, CONFIG, run, night=parent.id, archived=False)
+    assert steps.fulltext_store.candidates is candidates
     await steps.text_passes(db, CONFIG, run, night=parent.id, archived=False)
-    assert ("fulltext_taken_back", 1) in added
+    (counted,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
+    assert counted["counts"]["fulltext_taken_back"] == 1
     taken = await take(WorkGate(db), ["fulltext"])
     assert taken is not None and taken.key == str(pid)
     assert (await decided(db, pid)).claimed is not None  # its item takes it over
@@ -573,9 +721,9 @@ async def test_the_passes_step_takes_back_an_earlier_images_long_claims_not_a_ba
         "WHERE id = %s",
         (pid,),
     )
-    added.clear()
     await steps.text_passes(db, CONFIG, run, night=parent.id, archived=False)
-    assert ("fulltext_taken_back", 0) in added
+    (counted,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
+    assert counted["counts"]["fulltext_taken_back"] == 1
 
 
 @pytest.mark.parametrize("whose", ["automatic, no night", "automatic, a night", "the owner's"])
@@ -623,7 +771,7 @@ async def looked(db, parent: WorkItem, run_id: int, cutoff: datetime) -> dict[st
     """One turn of the parent's wait for the digests' passes against `cutoff`, in a unit of its
     own that commits: what it fixed, or the `Wait` it raised to look again."""
     item = await a_turn(db, parent)
-    async with db.write("test: the parent's turn") as unit:
+    async with db.write("test: the parent's turn", taxonomy="shared") as unit:
         turn = await Turn.begin(unit, item)
         try:
             return await nightly._waited(turn, run_id, item.scope["inputs"], cutoff)
@@ -639,6 +787,7 @@ async def test_the_digests_wait_looks_again_until_the_passes_it_waits_for_have_r
     fixed for every later turn, and nothing counted on the run (D2)."""
     parent, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
+    await due_tonight(conn)
     cutoff = datetime.now(UTC) + timedelta(hours=1)
     first = await looked(db, parent, run_id, cutoff)
     assert isinstance(first, Wait) and first.until is not None
@@ -655,23 +804,28 @@ async def test_the_digests_wait_looks_again_until_the_passes_it_waits_for_have_r
     assert "digest_wait_ended" not in (run["counts"] or {})
 
 
-@pytest.mark.parametrize("pass_", ["still to start", "running", "running past the drain"])
+@pytest.mark.parametrize(
+    "pass_", ["still to start", "running", "started after the cutoff", "running past the drain"]
+)
 async def test_past_the_cutoff_the_digests_wait_only_for_passes_already_running(
     conn: Session, db, pass_
 ):
-    """Past the cutoff the parent waits no longer for a pass still to start: the digests go on,
-    with it counted left and `digest_wait_ended` on the run. One already running it waits for,
-    looking again, for at most `DRAIN` past the cutoff (D2)."""
+    """Past the cutoff the parent waits no longer for a pass still to start, nor for one whose
+    try started after the cutoff: the digests go on, with it counted left and
+    `digest_wait_ended` on the run. One running at the cutoff it waits for, looking again, for
+    at most `DRAIN` past the cutoff (D2; review round 1, item 16)."""
     parent, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
-    if pass_ != "still to start":
-        await conn.execute(
-            "UPDATE fulltext_passes SET state = 'running', tried_at = now(), "
-            "lease_until = now() + interval '30 minutes' WHERE id = %s",
-            (pid,),
-        )
+    await due_tonight(conn)
     ago = timedelta(minutes=1) + (DRAIN if pass_ == "running past the drain" else timedelta(0))
     cutoff = datetime.now(UTC) - ago
+    if pass_ != "still to start":
+        tried = cutoff + (timedelta(seconds=30) if pass_ == "started after the cutoff" else -ago)
+        await conn.execute(
+            "UPDATE fulltext_passes SET state = 'running', tried_at = %s, "
+            "lease_until = now() + interval '30 minutes' WHERE id = %s",
+            (tried, pid),
+        )
     found = await looked(db, parent, run_id, cutoff)
     (run,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
     if pass_ == "running":
@@ -694,11 +848,17 @@ async def test_a_mixed_night_tries_its_passes_as_queue_work_each_on_a_run_of_its
     step queues; the owner's Run now on another paper, during the night; a standalone try begun
     before the night that failed, which the night's retry sweep makes ready, counted once on the
     night's run. Each pass is worked by its item, each try on a `fulltext` run of its own, the
-    owner's at once; the digests wait for the passes queued since the night's first run, the
-    owner's too, and go on once they have run. Without digests the night does not wait."""
+    owner's at once; the digests wait for the passes of the papers they take, listed on the
+    night's day, whenever queued, the owner's too, and go on once they have run. Without
+    digests the night does not wait."""
     digests = variant == "digests"
     await seeded(conn)
     await central(conn, ALONE)
+    today = datetime.now(briefs.CONFIG.schedule.zone).date()
+    await conn.execute(
+        "UPDATE papers SET announced = %s WHERE id = ANY(%s)",
+        (today, [briefs.P.id, ALONE.id, OLDER.id, OWNERS.id]),
+    )
     failing = briefs.archive(FakeArchive(status="failed"))
     tried_alone = await fulltext.work(
         db, briefs.CONFIG, failing, models=briefs.Writer().gate(briefs.CONFIG), limit=1
@@ -767,12 +927,13 @@ async def test_a_mixed_night_tries_its_passes_as_queue_work_each_on_a_run_of_its
     (step_,) = found
     assert step_["result"]["waited"]["left"] == 0 and "digest_wait_ended" not in tally_
     assert {states[p.id] for p in (briefs.P, ALONE, OWNERS)} == {"done"}
+    # Finished, as the wait reads it, before the digests step began: the pass's own end, which
+    # commits before its item's.
     tried = await rows(
-        conn, "SELECT w.ended_at FROM work_items w JOIN fulltext_passes f ON w.key = f.id::text "
-        "WHERE w.kind = 'fulltext' AND f.paper_id = ANY(%s) AND w.outcome = 'done'",
-        [briefs.P.id, ALONE.id],
+        conn, "SELECT finished_at FROM fulltext_passes WHERE paper_id = ANY(%s) "
+        "AND kind <> 'deep'", [briefs.P.id, ALONE.id],
     )  # fmt: skip
-    assert tried and all(t["ended_at"] < step_["started_at"] for t in tried)
+    assert tried and all(t["finished_at"] < step_["started_at"] for t in tried)
 
 
 @pytest.mark.parametrize("grading", ["done", "failed"])
@@ -1251,24 +1412,45 @@ async def a_quiet_listing(conn: Session) -> None:
     await conn.execute("UPDATE papers SET announced = %s, dismissed_at = now()", (TODAY,))
 
 
+async def judging(db, run: Any, gradings: list[tuple[str, str, bool]]) -> None:
+    """What a grade step records with its results: each (paper, topic, failed) of the run's
+    grading, in `judged` (D8's evidence), and nothing in the run's counts."""
+    async with db.write("test: graded") as unit:
+        for paper, topic, failed in gradings:
+            await runs.judged(unit, run.run_id, "grade", paper, failed=failed, topic=topic)
+
+
+GRADINGS = {
+    "failed for 2 of 10": [(f"p{n}", "t", n < 2) for n in range(10)],
+    "failed for 1 of 10": [(f"p{n}", "t", n < 1) for n in range(10)],
+    # one of five papers, graded on two topics each: 1 of 10 gradings, but 1 of 5 papers
+    "failed for 1 of 5": [(f"p{n}", t, n == 0 and t == "a") for n in range(5) for t in "ab"],
+}
+
+
 @pytest.mark.parametrize(
     ("grading", "withheld"),
-    [("failed", True), ("failed for 2 of 10", True), ("failed for 1 of 10", False)],
+    [
+        ("failed", True),
+        ("failed for 2 of 10", True),
+        ("failed for 1 of 10", False),
+        ("failed for 1 of 5", True),
+    ],
 )
 async def test_a_night_whose_grading_failed_writes_no_digests(
     conn: Session, db, monkeypatch, grading, withheld
 ):
-    """The grade step ended failed, or failed for more than 10% of what it graded: the night
-    writes and records no digest, runs no digests step, and ends done, its error naming the
-    step and its share. At 10% the bar holds and the digests are written (D8)."""
+    """The grade step ended failed, or failed on more than 10% of the papers it graded, each
+    paper once however many topics it was graded on: the night writes and records no digest,
+    runs no digests step, and ends done, its error naming the step and its share. At 10% the bar
+    holds and the digests are written (D8). The share is read from what the step recorded with
+    its results, not from the run's counts, which it leaves alone here."""
     await a_quiet_listing(conn)
 
     async def grade(*args: Any, **kwargs: Any) -> None:
         if grading == "failed":
             raise RuntimeError("grading broke")
-        bad = 2 if grading == "failed for 2 of 10" else 1
-        args[2].add("graded", 10 - bad)
-        args[2].add("grading_failed", bad)
+        await judging(db, args[2], GRADINGS[grading])
 
     monkeypatch.setattr(steps, "grade", grade)
     run_id = await nightly_run(
@@ -1287,32 +1469,85 @@ async def test_a_night_whose_grading_failed_writes_no_digests(
         assert run["error"] is None and stepped
         return
     assert found == [] and stepped == []
-    share = "grade failed" if grading == "failed" else "grade failed for 2 of 10 (20%)"
+    share = {
+        "failed": "grade failed",
+        "failed for 2 of 10": "grade failed for 2 of 10 papers (20%)",
+        "failed for 1 of 5": "grade failed for 1 of 5 papers (20%)",
+    }[grading]
     assert share in run["error"] and "no digests written" in run["error"]
 
 
-async def test_the_share_counts_the_failures_of_every_try_of_the_step(
-    conn: Session, db, monkeypatch
+@pytest.mark.parametrize(("regraded", "withheld"), [(False, True), (True, False)])
+async def test_the_share_counts_each_paper_as_its_latest_try_ended(
+    conn: Session, db, monkeypatch, regraded, withheld
 ):
-    """The grade step fails for two papers, then loses the database and is tried again,
-    grading eight more with none failed: two of ten is over the bar, though its last try's own
-    counts failed none, so no digest is written (D8: the share is exact)."""
+    """The grade step fails on two papers, then loses the database and is tried again, grading
+    eight more: two of ten is over the bar, though the second try failed none, so no digest is
+    written. When the second try grades one of the two again, and it holds, that paper counts
+    once, as graded: one of ten, and the digests are written (D8)."""
     await a_quiet_listing(conn)
     tries = iter([True, False])
 
     async def grade(*args: Any, **kwargs: Any) -> None:
         if next(tries):
-            args[2].add("grading_failed", 2)
+            await judging(db, args[2], [("p0", "t", True), ("p1", "t", True)])
             raise psycopg.OperationalError("the connection dropped")
-        args[2].add("graded", 8)
+        again = [("p0", "t", False)] if regraded else []
+        await judging(db, args[2], again + [(f"p{n}", "t", False) for n in range(2, 10)])
 
     monkeypatch.setattr(steps, "grade", grade)
     run_id = await nightly_run(
         db, CONFIG, models=Scripted().gate(CONFIG), fetch=False, night=None, today=TODAY
     )
     (run,) = await rows(conn, "SELECT error FROM runs WHERE id = %s", run_id)
-    assert "grade failed for 2 of 10 (20%)" in run["error"]
-    assert await rows(conn, "SELECT 1 FROM digests") == []
+    if withheld:
+        assert "grade failed for 2 of 10 papers (20%)" in run["error"]
+        assert await rows(conn, "SELECT 1 FROM digests") == []
+    else:
+        assert run["error"] is None
+        assert await rows(conn, "SELECT 1 FROM digests") != []
+
+
+@pytest.mark.parametrize(
+    ("category", "withheld"),
+    [
+        ({"complete": False, "source": "unavailable", "cached_feed_dates": []}, True),
+        ({"complete": False, "source": "atom-cache", "cached_feed_dates": ["2026-12-07"]}, True),
+        ({"complete": False, "source": "atom-cache", "cached_feed_dates": ["2026-12-08"]}, False),
+        ({"complete": False, "source": "atom", "cached_feed_dates": []}, False),
+        ({"complete": True}, False),
+    ],
+)
+async def test_a_night_whose_intake_may_have_missed_the_listing_writes_no_digests(
+    conn: Session, db, monkeypatch, category, withheld
+):
+    """Intake harvested cs.CL only in part, and holds neither the live feed nor a cached one of
+    the night's day: what arrived is still judged, but the night writes no digest, its error
+    naming the day and the category. A cached feed of that day, the live feed or a complete
+    harvest covers it, and the digests are written (D8)."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    await a_quiet_listing(conn)
+
+    async def collect(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        details = {"status": "partial", "categories": {"cs.CL": category}}
+        return SimpleNamespace(fetched=0, inserted=0, updated=0, details=details, rewritten=[])
+
+    monkeypatch.setattr(steps.intake, "collect", collect)
+    monkeypatch.setattr(steps.archive_integration, "harvester", lambda config: None)
+    run_id = await nightly_run(
+        db, CONFIG, models=Scripted().gate(CONFIG), fetch=True, night=None, today=TODAY
+    )
+    (run,) = await rows(conn, "SELECT error FROM runs WHERE id = %s", run_id)
+    kinds = {r["kind"] for r in await rows(conn, "SELECT kind FROM work_items")}
+    assert {"nightly:classify", "nightly:grade"} <= kinds
+    if withheld:
+        assert "intake may have missed 2026-12-08's listing of cs.CL" in run["error"]
+        assert await rows(conn, "SELECT 1 FROM digests") == []
+        assert "nightly:digests" not in kinds
+    else:
+        assert run["error"] is None
+        assert await rows(conn, "SELECT 1 FROM digests") != []
 
 
 # -- Review rounds: the night's passes, its close and its records ---------------------------------
@@ -1446,6 +1681,7 @@ async def test_the_digests_cutoff_count_is_on_the_run_as_the_parent_fixes_it(
     night closed by its cancel or by the rollback keeps it (review round 1 of P3c, item 14)."""
     parent, run_id = await open_night(conn, db)
     await queued_brief(conn)
+    await due_tonight(conn)
     for _ in range(2):  # the turn, and a replay
         found = await looked(db, parent, run_id, datetime.now(UTC) - timedelta(minutes=5))
         assert isinstance(found, dict) and found["left"] == 1
@@ -1517,9 +1753,40 @@ async def test_an_upgraded_fire_the_image_before_attempted_is_not_dropped_as_too
     said = []
     for r in found:
         item = await a_turn(db, cast(Any, SimpleNamespace(id=r["id"])))
-        async with db.write("test: the fire's first turn") as unit:
-            said.append(await check(await Turn.begin(unit, item)))
+        async with db.write("test: the fire's first claim") as unit:
+            said.append(await check(unit, item))
     assert said[0] is None and said[1] == f"due more than {scheduler.CATCH_UP} ago"
+
+
+@pytest.mark.parametrize("later", ["past its catch-up", "after the schedule changed"])
+async def test_a_fire_claimed_in_time_runs_on_a_try_after_a_restart(
+    conn: Session, db, monkeypatch, later
+):
+    """A fire due five hours ago is claimed, and its process dies before its first turn
+    commits. Its next try comes past its catch-up, or after the schedule changed: it reads the
+    decision its claim kept and runs, where deciding again would end it unrun (review round 1
+    of P3e, item 11)."""
+    fired = (datetime.now(UTC) - timedelta(hours=5)).replace(second=0, microsecond=0)
+    schedule = Schedule(enabled=True, timezone="UTC", nightly=f"{fired.minute} {fired.hour} * * *")
+    config = CONFIG.model_copy(update={"schedule": schedule})
+    async with db.write("test: the fire") as unit:
+        fire = await scheduler._submit(unit, NIGHTLY, fired)
+    worker = scheduler.nightly_worker(db, config, Scripted().gate(config))
+    taken = await take(WorkGate(db), [NIGHTLY.kind], {NIGHTLY.kind: worker})
+    assert taken is not None and taken.id == fire.id
+    assert (await a_turn(db, taken)).scope[nightly.UNRUN] == ""  # kept with the claim
+    if later == "past its catch-up":
+        monkeypatch.setattr(scheduler, "CATCH_UP", timedelta(hours=1))
+    else:
+        other = (fired.hour + 3) % 24
+        config = config.model_copy(
+            update={"schedule": schedule.model_copy(update={"nightly": f"0 {other} * * *"})}
+        )
+    body = nightly.body(config, Scripted().gate(config), scheduler.unserved(config))
+    item = await a_turn(db, taken)
+    async with db.write("test: the next try", taxonomy="shared") as unit:
+        with pytest.raises(Wait):  # it runs: its first step submitted, waited on
+            await body(await Turn.begin(unit, item))
 
 
 async def test_a_parent_keeps_alive_only_the_run_it_owns_now(conn: Session, db):

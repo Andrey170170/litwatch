@@ -39,7 +39,7 @@ from datetime import datetime
 from typing import Any
 
 from litwatch.core.work import NEVER, Child, Outcome, Waited, WorkClass, WorkItem
-from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, WriteUnit
+from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, TaxonomyLock, WriteUnit
 from litwatch.gates.work import Settled, TryAgain, failure, retryable
 from litwatch.store import runs
 from litwatch.store import work as queue
@@ -184,9 +184,11 @@ type Finish = Callable[[Turn, Exception], Awaitable[None]]
 class OrchestratorWorker:
     """Runs a parent's turns by `body`, which returns the parent's result once it is done. Each
     turn's unit opens with `locks` (`DatabaseGate.write`): those what the last turn writes with
-    the parent's end needs (the nightly's release of its `tonight` jobs). A turn that fails for
-    good ends the parent failed, after `finish` (when given) has written what that end needs
-    (closing its run, releasing those jobs), in one unit of its own opened with `locks`. A parent
+    the parent's end needs (the nightly's release of its `tonight` jobs), and the taxonomy lock
+    when `taxonomy` says (a turn that reads the topics: the nightly's digests' wait). A turn
+    that fails for good ends the parent failed, after `finish` (when given) has written what
+    that end needs (closing its run, releasing those jobs), in one unit of its own opened with
+    the same locks. A parent
     whose owner asked to cancel it (the CLI's nightly, `store.work.cancel`) ends failed
     (`CANCELLED`) in a turn that finds none of its steps running (`store.work.retire_steps`:
     those pending end unstarted, those running were asked to stop, and their ends wake it),
@@ -198,11 +200,12 @@ class OrchestratorWorker:
         body: Body,
         *,
         locks: Iterable[Named] = (),
+        taxonomy: TaxonomyLock | None = None,
         finish: Finish | None = None,
         cancel: Body | None = None,
     ) -> None:
         self.db, self.body, self.locks = db, body, tuple(locks)
-        self.finish, self.cancel = finish, cancel
+        self.taxonomy, self.finish, self.cancel = taxonomy, finish, cancel
 
     async def __call__(self, item: WorkItem) -> Settled:
         try:
@@ -214,7 +217,9 @@ class OrchestratorWorker:
         return Settled()
 
     async def _turn(self, item: WorkItem) -> None:
-        async with self.db.write(f"{item.kind}: turn", locks=self.locks) as unit:
+        async with self.db.write(
+            f"{item.kind}: turn", taxonomy=self.taxonomy, locks=self.locks
+        ) as unit:
             turn = await Turn.begin(unit, item)
             item = turn.item  # its cancel as read under its lock, which `again` compares
             try:
@@ -243,7 +248,9 @@ class OrchestratorWorker:
         log.error("work: %s %s (item %s) failed", item.kind, item.key, item.id, exc_info=error)
         failed, spent = failure(error)
         try:
-            async with self.db.write(f"{item.kind}: failed", locks=self.locks) as unit:
+            async with self.db.write(
+                f"{item.kind}: failed", taxonomy=self.taxonomy, locks=self.locks
+            ) as unit:
                 turn = await Turn.begin(unit, item)
                 if self.finish is not None:
                     await self.finish(turn, error)

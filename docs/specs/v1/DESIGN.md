@@ -52,9 +52,11 @@ Everything else opens as a page with "‹ Back" at its top.
   the miss lookup (spec, first v1 decision 4).
 
 **Run status**, in the wordmark on both: the papers read last night when the run went well ("530", a cyan square);
-the progress while it runs ("212/530", amber, pulsing); the problem when something failed ("2 failed", red); the spend when a provider's month is projected over its budget
-("530 · $ over", amber, steady). Failed outranks running, running outranks over budget. It opens Settings: Needs you
-when something failed, Runs and cost when over budget, Overview otherwise. What counts as a problem is the spec's:
+the progress while it runs ("212/530", amber, pulsing); the problem when something failed ("2 failed", red); the papers
+last night's judging failed on, not yet stopped ("530 · 3 not judged", amber, steady); the spend when a provider's month
+is projected over its budget ("530 · $ over", amber, steady). Failed outranks running, running outranks papers not
+judged, which outrank over budget. It opens Settings: Needs you when something failed, Runs and cost when papers went
+unjudged or over budget, Overview otherwise. What counts as a problem is the spec's:
 the red items on Needs you (stopped papers and passes, failed digests) and a failed nightly; the yellow groups, waiting
 for the owner's Fit, are not counted. Items the owner acknowledged don't count, so with all of them acknowledged it shows
 the night's papers again. A failed nightly run can't be acknowledged.

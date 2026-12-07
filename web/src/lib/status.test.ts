@@ -6,6 +6,7 @@ const base: RunStatus = {
   papers: 212,
   awaiting_classification: 0,
   analysis_failed: 0,
+  judging_failed: 0,
   ungraded: 0,
   fulltext_failed: 0,
   digests_failed: 0,
@@ -30,6 +31,11 @@ describe("statusLine", () => {
   });
   it("names over budget after a quiet run", () => {
     expect(statusLine({ ...base, over_budget: ["deep"] })).toMatchObject({ text: "212 · $ over", tone: "budget", page: "runs" });
+  });
+  it("names papers last night's judging failed on, under failed and running, over budget", () => {
+    expect(statusLine({ ...base, judging_failed: 1, over_budget: ["deep"] })).toMatchObject({ text: "212 · 1 not judged", tone: "unjudged", page: "runs" });
+    expect(statusLine({ ...base, judging_failed: 1, ungraded: 1 })).toMatchObject({ text: "1 failed" });
+    expect(statusLine({ ...base, state: "running", waiting: 1, judging_failed: 1 })).toMatchObject({ tone: "running" });
   });
   it("a failed run outranks everything", () => {
     expect(statusLine({ ...base, state: "failed", ungraded: 4, error: "boom" })).toMatchObject({ text: "run failed", tone: "failed" });

@@ -1125,20 +1125,16 @@ async def test_a_batched_night_records_what_an_unbatched_one_does(conn: Session,
         assert anthropic.batches == {} and len(anthropic.calls) == len(plain.calls)
 
 
-async def test_a_run_whose_deadline_passed_waits_from_the_nights_first_run_unbatched(
-    conn: Session, db
-):
-    """A run started in the window after its deadline does not batch, and its digests wait for
-    the passes queued since the night's first run: what its first turn fixed."""
+async def test_a_run_whose_deadline_passed_does_not_batch(conn: Session, db):
+    """A run started in the window after its deadline does not batch: what its first turn
+    fixed."""
     night = tonight(late=True)
-    first = await started(conn, "nightly")
     anthropic = BatchingProvider("anthropic", respond)
     async with factory(respond, anthropic, db, steps.CONFIG) as gate:
         await nightly_run(db, steps.CONFIG, fetch=False, models=gate, night=night)
-    began = (await in_read(conn, runs.get, first))["started_at"]
     (parent,) = await (await conn.execute("SELECT scope FROM work_items WHERE turns")).fetchall()
     inputs = parent["scope"]["inputs"]
-    assert datetime.fromisoformat(inputs["first"]) == began and inputs["batch_until"] is None
+    assert inputs["batch_until"] is None and inputs["passes_batch_until"] is None
     assert anthropic.batches == {}
 
 
