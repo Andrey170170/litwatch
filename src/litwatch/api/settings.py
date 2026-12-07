@@ -141,6 +141,14 @@ def _invalid(exc: ValidationError) -> HTTPException:
     )
 
 
+def _topic(body: dict[str, Any]) -> Topic | None:
+    """`body` as a topic, or None when it is not one."""
+    try:
+        return Topic.model_validate(body)
+    except ValidationError:
+        return None
+
+
 # What the topic's Save answers besides success, for the API schema.
 TOPIC_REFUSED: dict[int | str, dict[str, Any]] = {
     404: {"description": "No such class"},
@@ -164,6 +172,9 @@ async def save_topic(slug: str, body: dict[str, Any], db: Db) -> Saved:
         if tree is None or slug not in classes or to not in classes:
             raise HTTPException(status_code=404, detail="no such class")
         if to != slug and tree.topic(slug) is None:
+            # The same move asked for again after a lost reply: it is done already.
+            if (moved := tree.topic(to)) is not None and moved == _topic(body | {"class": to}):
+                return Saved(topic=moved, resorting=0)
             raise HTTPException(status_code=409, detail="only a followed topic moves")
         if to != slug and tree.topic(to) is not None:
             raise HTTPException(status_code=409, detail="a topic follows that class already")
@@ -246,7 +257,11 @@ async def import_taxonomy(body: YamlIn, db: Db) -> Imported:
     try:
         tree = seeds.taxonomy_from_spec(yaml.safe_load(body.text) or {})
     except ValidationError as exc:
-        raise _invalid(exc) from exc
+        # As one line, for the toast that says it.
+        problems = (
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}".lstrip(": ") for e in exc.errors()
+        )
+        raise HTTPException(status_code=422, detail="; ".join(problems)) from exc
     except (ValueError, yaml.YAMLError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     async with db.write("import taxonomy", taxonomy="exclusive") as unit:

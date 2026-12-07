@@ -1,12 +1,17 @@
 /** Taxonomy (DESIGN.md, "Taxonomy"): the tree as rows with a caret that folds a branch, the badge of the topic
- * following a class, members and threshold; a row opens the class in place. */
+ * following a class, a re-sorting chip while an edit's papers settle, members and threshold; a row opens the class's
+ * editor in place, whose Save brings the class re-run offer. Export and Import YAML in the head. */
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { Schemas } from "@/api/client";
+import { useImportTaxonomy, useSaveClass } from "@/api/mutations";
 import { settingsTaxonomyQuery, taxonomyStatsQuery } from "@/api/queries";
 import { Badge } from "@/components/Badge";
-import { Failed, Field, Later, Load, PageHead } from "./parts";
+import { Resorting } from "@/components/Resorting";
+import { classSavedLine } from "@/lib/settings";
+import { Failed, Field, Load, PageHead } from "./parts";
+import { RerunOffer } from "./rerun";
 
 type Class = Schemas["TaxonomyClass"];
 type Tree = Schemas["Taxonomy"];
@@ -58,9 +63,7 @@ export function TaxonomyPage() {
         <a className="btn" href="/api/settings/taxonomy.yaml" download="taxonomy.yaml">
           Export YAML
         </a>
-        <button className="btn" disabled title="Import comes with the taxonomy write API; until then, litwatch taxonomy import on the command line">
-          Import YAML
-        </button>
+        <ImportYaml />
       </PageHead>
       <Load q={tree} />
       <Failed q={stats} what="the members and thresholds" />
@@ -90,41 +93,119 @@ export function TaxonomyPage() {
                     {r.cls.name}
                   </button>
                   {topic && <Badge topic={{ name: r.cls.name, depth: topic.depth, monogram: topic.monogram, colour: topic.colour }} size="sm" />}
+                  <Resorting stats={stats.data} slugs={[r.cls.slug]} />
                   <span className="mono faint mem">{stats.data ? (stats.data.members[r.cls.slug] ?? 0).toLocaleString("en") : ""}</span>
                   <span className={`mono th${r.cls.threshold == null ? " faint" : ""}`}>{th}</span>
                 </div>
-                {on && (
-                  <div className="clsed">
-                    <div className="form">
-                      <Field label="Name">
-                        <div className="tin one">{r.cls.name}</div>
-                      </Field>
-                      <Field label="Description" hint="says what is out as well as what is in">
-                        <div className="tin">{r.cls.description}</div>
-                      </Field>
-                      <Field label="Threshold" hint="a paper is a member at or above it">
-                        <div className="tin one sm mono">
-                          {th}
-                          {r.cls.threshold == null && <span className="faint"> · the default for its depth</span>}
-                        </div>
-                      </Field>
-                    </div>
-                    <div className="nact">
-                      <Link to="/settings/topics/$slug" params={{ slug: r.cls.slug }} className="btn pri">
-                        {topic ? "Edit the topic" : "Follow this class"}
-                      </Link>
-                      <button className="btn" onClick={() => setOpen(null)}>
-                        Close
-                      </button>
-                    </div>
-                    <Later>Editing a class (name, description, threshold) comes with the taxonomy write API; the YAML import changes it meanwhile.</Later>
-                  </div>
-                )}
+                {on && <ClassEditor key={r.cls.slug} cls={r.cls} followed={!!topic} onClose={() => setOpen(null)} />}
               </div>
             );
           })}
         </div>
       )}
     </>
+  );
+}
+
+/** Import YAML: a file of the tree, as Export YAML writes it, saved at once; the toast says what it changed. */
+function ImportYaml() {
+  const run = useImportTaxonomy();
+  const file = useRef<HTMLInputElement>(null);
+  const picked = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = ""; // the same file picked again imports again
+    if (f) run.mutate(await f.text());
+  };
+  return (
+    <>
+      <button className="btn" disabled={run.isPending} onClick={() => file.current?.click()}>
+        Import YAML
+      </button>
+      <input ref={file} type="file" accept=".yaml,.yml,application/yaml,text/yaml" hidden aria-label="Taxonomy YAML" onChange={(e) => void picked(e)} />
+    </>
+  );
+}
+
+type ClassForm = { name: string; description: string; threshold: string };
+
+const formOf = (c: Class): ClassForm => ({ name: c.name, description: c.description, threshold: c.threshold == null ? "" : String(c.threshold) });
+
+/** A threshold as typed: null for blank (the default for its depth), the number when strictly between 0 and 1, else
+ * undefined (not one). */
+export function thresholdOf(typed: string): number | null | undefined {
+  if (!typed.trim()) return null;
+  const x = Number(typed);
+  return Number.isFinite(x) && x > 0 && x < 1 ? x : undefined;
+}
+
+/** The class's editor in place under its row: name, description and threshold, Save once something changed, then
+ * the class re-run offer in Save's place. A followed class's description is its topic's subject. */
+function ClassEditor({ cls, followed, onClose }: { cls: Class; followed: boolean; onClose: () => void }) {
+  const save = useSaveClass();
+  const [base, setBase] = useState(() => formOf(cls));
+  const [form, setForm] = useState(base);
+  // The papers the last Save here queued to re-sort, for the offer's first line; null while Save shows.
+  const [saved, setSaved] = useState<number | null>(null);
+  const set = (patch: Partial<ClassForm>) => {
+    setForm((f) => ({ ...f, ...patch }));
+    setSaved(null);
+  };
+  // The tree refreshed behind a pristine form (an import, an edit elsewhere): the form follows it. An edited one
+  // keeps its edits.
+  const loaded = JSON.stringify(formOf(cls));
+  const pristine = JSON.stringify(form) === JSON.stringify(base);
+  useEffect(() => {
+    if (pristine && saved == null && loaded !== JSON.stringify(base)) {
+      const next = JSON.parse(loaded) as ClassForm;
+      setBase(next);
+      setForm(next);
+    }
+  }, [loaded, pristine, saved, base]);
+  const th = thresholdOf(form.threshold);
+  // What the API would refuse is not offered to save: a name of 2 to 80 characters, a description of 10 (a followed
+  // class's, its topic's subject, of 20), a threshold between 0 and 1 or blank.
+  const valid = form.name.trim().length >= 2 && form.name.trim().length <= 80 && form.description.trim().length >= (followed ? 20 : 10) && th !== undefined;
+  const dirty = !pristine;
+  const onSave = () =>
+    th !== undefined &&
+    save.mutate(
+      { slug: cls.slug, edit: { name: form.name.trim(), description: form.description.trim(), threshold: th } },
+      {
+        onSuccess: (done) => {
+          setBase(form);
+          setSaved(done.resorting);
+        },
+      },
+    );
+  return (
+    <div className="clsed">
+      <div className="form">
+        <Field label="Name">
+          <input className="tin one" value={form.name} maxLength={80} onChange={(e) => set({ name: e.target.value })} aria-label="Name" />
+        </Field>
+        <Field label="Description" hint={followed ? "says what is out as well as what is in; it is the topic's subject" : "says what is out as well as what is in"}>
+          <textarea className="tin" rows={3} value={form.description} onChange={(e) => set({ description: e.target.value })} aria-label="Description" />
+        </Field>
+        <Field label="Threshold" hint="a paper is a member at or above it; blank for the default for its depth">
+          <input className="tin one sm mono" value={form.threshold} placeholder="default" inputMode="decimal" onChange={(e) => set({ threshold: e.target.value })} aria-label="Threshold" aria-invalid={th === undefined} />
+        </Field>
+      </div>
+      {saved != null ? (
+        // Run or Not now puts the offer away; the form stays as saved.
+        <RerunOffer of="class" slug={cls.slug} line={classSavedLine(saved)} onDone={() => setSaved(null)} />
+      ) : (
+        <div className="nact">
+          <button className="btn pri" disabled={!valid || !dirty || save.isPending} title={!valid ? "A name of 2 to 80 characters, a description, and a threshold between 0 and 1 or blank" : dirty ? undefined : "Nothing changed"} onClick={onSave}>
+            Save
+          </button>
+          <Link to="/settings/topics/$slug" params={{ slug: cls.slug }} className="btn">
+            {followed ? "Edit the topic" : "Follow this class"}
+          </Link>
+          <button className="btn" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

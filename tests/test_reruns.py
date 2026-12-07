@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from litwatch import fulltext
+from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.api import jobs as jobs_api
 from litwatch.archive import ArchiveClient
@@ -1709,7 +1710,7 @@ async def test_the_rollback_holds_class_reruns_from_the_image_before_and_gives_t
         listed = (await http.get("/api/jobs")).json()
     assert [r["id"] for g in listed.values() for r in g] == [topic]
 
-    assert await in_write(conn, jobs_store.unhold) == 2
+    await app_module._unhold(db)  # as `serve` starts
     back = [await job_of(conn, j) for j in (queued_, offered)]
     assert [(b["state"], "held" in b["scope"]) for b in back] == [
         ("queued", False),

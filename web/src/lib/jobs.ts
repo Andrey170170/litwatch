@@ -24,10 +24,10 @@ export const jobTone = (s: JobState) => ({ offered: "ask", stopped: "ask", tonig
 export const jobStatus = (s: JobState) =>
   ({ offered: "not run", stopped: "stopped", tonight: "with tonight's run", queued: "queued", running: "running", failed: "failed", done: "done" })[s];
 
-export const jobKind = (j: Job) => ({ deep: "Deep card", process: "Process", rerun: "Re-run", replay: "Replay", digest: "Digest" })[j.kind];
+export const jobKind = (j: Job) => ({ deep: "Deep card", process: "Process", rerun: j.of === "class" ? "Class re-run" : "Re-run", replay: "Replay", digest: "Digest" })[j.kind];
 
-/** What a row is about: a Process job's or a card's paper (linked by the page), a re-run's topic, its version and
- * scopes. */
+/** What a row is about: a Process job's or a card's paper (linked by the page), a re-run's topic or class, its
+ * version and scopes. */
 export function rerunWhat(j: Job): string | null {
   if (!j.topic) return null;
   const version = j.topic.revision == null ? "" : ` · version ${j.topic.revision}`;
@@ -88,12 +88,22 @@ export const processing = (job: Schemas["ProcessJob"] | null | undefined) => und
 
 export type RerunScope = Schemas["RerunScopeRow"]["scope"];
 export type RerunOffer = Schemas["RerunOffer"];
+/** What a re-run is of: a topic, graded again, or a class, classified again and then graded for what it reaches. */
+export type RerunOf = "topic" | "class";
 
 /** The offer's rows, in the spec's order: what each re-runs, and its aside. */
 export const SCOPES: [RerunScope, string, string][] = [
   ["labels", "Labelled papers and reported misses", "does the edit help"],
   ["members", "The topic's existing members", ""],
   ["keywords", "Papers matching its keywords", "last 90 days"],
+  ["range", "A date range", ""],
+];
+
+/** A class's offer's rows: the same scopes, its members those of its subtree, its keywords its topic's. */
+export const CLASS_SCOPES: [RerunScope, string, string][] = [
+  ["labels", "Labelled papers and reported misses", "of the topics under it"],
+  ["members", "The class's existing members", ""],
+  ["keywords", "Papers matching its topic's keywords", "last 90 days"],
   ["range", "A date range", ""],
 ];
 

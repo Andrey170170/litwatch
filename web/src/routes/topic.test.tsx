@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { json, renderApp, scriptFetch, viewport } from "@/test/harness";
@@ -21,6 +21,25 @@ const row = (id: string, title: string) => ({
 afterEach(() => sessionStorage.clear());
 
 describe("A topic page", () => {
+  it("shows the re-sorting chip while papers re-sort through a class above it, then reads its shelves again", async () => {
+    viewport(true);
+    const interp = { slug: "interp", name: "Interpretability", description: "How models work inside.", parent: null, threshold: null };
+    const mi = { slug: "mi", name: "Mech interp", description: "Circuits and features.", parent: "interp", threshold: null };
+    let stats = 0;
+    const calls = scriptFetch({
+      "GET /api/topics": [],
+      "GET /api/topics/mi": { topic, rows: [], total: 0, counts, grades },
+      "GET /api/settings/taxonomy": { classes: [interp, mi], topics: [] },
+      "GET /api/settings/taxonomy/stats": () => ({ members: {}, thresholds: {}, topic_revisions: {}, resorting: ++stats === 1 ? { interp: 4 } : {}, resort_failing: null }),
+    });
+    renderApp("/topics/mi");
+    expect(await screen.findByText("re-sorting")).toHaveClass("st", "running");
+    const shelves = () => calls.filter((c) => c.url.startsWith("/api/topics/mi")).length;
+    const before = shelves();
+    await waitFor(() => expect(screen.queryByText("re-sorting")).toBeNull(), { timeout: 4000 });
+    await waitFor(() => expect(shelves()).toBeGreaterThan(before));
+  });
+
   it("counts the papers under the rarity filter, not the whole topic", async () => {
     viewport(true);
     scriptFetch({

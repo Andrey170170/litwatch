@@ -787,6 +787,7 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
 
     monkeypatch.setattr(SettleWorker, "sweep", settle_sweep)
     monkeypatch.setattr(app_module, "_relevel", sweep)  # no database here either
+    monkeypatch.setattr(app_module, "_unhold", sweep)
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
@@ -831,6 +832,7 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
     monkeypatch.setattr(DeliveryWorker, "sweep", sweep)
     monkeypatch.setattr(SettleWorker, "sweep", relevel)  # no database here
     monkeypatch.setattr(app_module, "_relevel", relevel)
+    monkeypatch.setattr(app_module, "_unhold", relevel)
     monkeypatch.setattr(nightly, "sweep", no_sweep)
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})

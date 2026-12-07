@@ -78,7 +78,7 @@ html[data-theme="light"] { color-scheme: light; --gk: 0.75; }
   }
   a { color: inherit; text-decoration: none; }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
-  input, textarea { font: inherit; color: inherit; }
+  input, textarea, select { font: inherit; color: inherit; }
   :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
   p { margin: 0; }
 }
@@ -994,7 +994,7 @@ button.car:hover { color: var(--fg); background: var(--line2); }
   .sws button { width: 40px; height: 40px; }
   .trow .grip, .crow .car { width: 40px; }
   .ngrp > .caprow > .tpfold, .dgfull .dfold > .tpfold, .rung.pnotes .tpfold { min-height: 40px; }
-  .tin.sm { min-height: 40px; }
+  .tin.sm, :is(input, select).tin.one { min-height: 40px; }
   .rseg { min-width: 40px; }
   /* the Brief rung's switch sits in its name's line: a 40px hit area drawn around it, the line unmoved */
   .rsw button { padding: 13px 0; margin: -13px 0; }

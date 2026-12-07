@@ -347,13 +347,48 @@ export function differs(item: SessionItem): boolean {
   return side === "relevant or above" ? !admits(fit) : side === "below" ? admits(fit) : false;
 }
 
-/** The first line of the re-run offer after a save (DESIGN.md, "The re-run offer"). */
-export function savedLine(before: Schemas["Topic"] | null, after: Schemas["Topic"], version: number | undefined): string {
+/** The first line of the re-run offer after a save (DESIGN.md, "The re-run offer"); `resorting` is how many papers
+ * the save queued to re-sort. Moving the topic to another class changes at once how its memberships resolve. */
+export function savedLine(before: Schemas["Topic"] | null, after: Schemas["Topic"], version: number | undefined, resorting = 0): string {
   if (!before) return "Followed. Its papers show ungraded until a run grades them.";
+  if (before.class !== after.class) return resortLine(resorting);
   if (before.depth !== after.depth) return "Saved. Topic pages and rarity follow the new depth as its papers re-sort; the Fits already given stand until a re-run is asked for.";
   const read = (t: Schemas["Topic"]) => JSON.stringify([t.subject, t.rubric ?? "", t.interests ?? "", t.keywords ?? []]);
   if (read(before) !== read(after)) return `Saved as ${version == null ? "a new version" : `version ${version}`}. It applies to papers classified or graded from now on.`;
   return "Saved.";
+}
+
+/** "Saved. Re-sorting 953 papers; …": a save that changes at once how memberships resolve. */
+export function resortLine(resorting: number): string {
+  const brings = "papers it brings in show ungraded until a re-run grades them.";
+  return resorting > 0 ? `Saved. Re-sorting ${resorting.toLocaleString("en")} ${resorting === 1 ? "paper" : "papers"}; ${brings}` : `Saved. The ${brings}`;
+}
+
+/** The first line of the offer after a class's Save: the papers it re-sorts, or that it applies forward. */
+export function classSavedLine(resorting: number): string {
+  return resorting > 0 ? resortLine(resorting) : "Saved. It applies to papers classified from now on.";
+}
+
+/** What an import changed, in a line: the classes and topics revised, retired or unfollowed, and the papers it
+ * re-sorts. */
+export function importLine(i: Schemas["Imported"]): string {
+  const n = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
+  const changes = [
+    i.revised_classes.length && `${n(i.revised_classes.length, "class", "classes")} revised`,
+    i.retired_classes.length && `${n(i.retired_classes.length, "class", "classes")} retired`,
+    i.revised_topics.length && `${n(i.revised_topics.length, "topic")} revised`,
+    i.unfollowed_topics.length && `${n(i.unfollowed_topics.length, "topic")} unfollowed`,
+  ].filter(Boolean);
+  const resort = i.resorting > 0 ? ` Re-sorting ${n(i.resorting, "paper")}.` : "";
+  return changes.length ? `Imported: ${changes.join(", ")}.${resort}` : `Imported; nothing changed.${resort}`;
+}
+
+/** A re-sorting chip's state for what reaches through `slugs` (a class, or a topic's class and those above it):
+ * "running" while a taxonomy edit's papers queued through one of them wait to settle, "failed" while that settling
+ * keeps failing, null once settled. */
+export function resortChip(stats: Schemas["TaxonomyStats"] | undefined, slugs: string[]): "running" | "failed" | null {
+  if (!stats || !slugs.some((s) => (stats.resorting[s] ?? 0) > 0)) return null;
+  return stats.resort_failing ? "failed" : "running";
 }
 
 /** `litwatch.toml` as text from the masked configuration the API returns: one table per section, nested tables

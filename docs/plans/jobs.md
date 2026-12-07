@@ -250,5 +250,5 @@ asked for shown in Jobs; the Jobs page, Runs and cost's latest three, the topic 
 replay; the spec amendments above; [`docs/backlog.md`](../backlog.md).
 
 **Out, on the backlog:** re-runs after a class edit (they need the taxonomy write API); a "re-run not run" hint in the
-topic editor (an open question from the sketch); backfill over older windows (after v1, decision 48). **Out for
+topic editor (an open question from the sketch) (both built in A3's P5, `docs/plans/a3-lanes.md`); backfill over older windows (after v1, decision 48). **Out for
 good:** moving Grade it now and the other per-paper actions onto the queue.

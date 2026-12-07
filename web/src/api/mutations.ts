@@ -7,10 +7,10 @@
 import { useMutation, useMutationState, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useSyncExternalStore } from "react";
 import { ApiError, api, ok, type Schemas } from "./client";
-import { digestQuery, JOBS_PAGES, jobsQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
+import { digestQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
 import { type Job, type JobAction, underWay } from "@/lib/jobs";
 import { rememberCard } from "@/lib/remember";
-import { acknowledged, labelled, noted, type Quality, type Seen, type Session, type SessionRow, sessionRow, settle, type Settled, settleFromPaper, type Waiting } from "@/lib/settings";
+import { acknowledged, importLine, labelled, noted, type Quality, type Seen, type Session, type SessionRow, sessionRow, settle, type Settled, settleFromPaper, type Waiting } from "@/lib/settings";
 import { plural } from "@/lib/format";
 import { toast } from "@/lib/toast";
 
@@ -199,7 +199,8 @@ export function useProcessAgain(paperId: string) {
 /** The jobs pages' reads after a write that changed the jobs: read again, never patched from an answer, which may
  * arrive after a later action's and would undo it. */
 function jobsChanged(qc: QueryClient) {
-  return Promise.all(JOBS_PAGES.map((page) => qc.invalidateQueries({ queryKey: jobsQuery(page).queryKey, exact: true })));
+  // Runs and cost's and the Jobs page's, and a topic editor's (for the re-run it keeps under Not run).
+  return qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "settings" && q.queryKey[2] === "jobs" });
 }
 
 /** A replay started, gone on or ended: Overview's offer and then its recall are reread. A replay may end before the
@@ -593,22 +594,53 @@ export async function copyText(text: string, done: string) {
 // -- Settings (DESIGN.md, "Settings") ---------------------------------------------------------------------------
 
 /** Follow a class, or save its topic's edit. The tree and the topic lists are refetched; the pages show the offer. */
+/** Everything that shows the tree or what it sorts, after a write to it. */
+function treeChanged(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: ["taxonomy"] }),
+    qc.invalidateQueries({ queryKey: ["topics"] }),
+    qc.invalidateQueries({ queryKey: ["summary"] }),
+    // A topic page's re-sorting chip; its shelves are read again once the chip clears.
+    qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "topic" && q.queryKey[2] === "resorting" }),
+    digestsStale(qc),
+    qc.invalidateQueries(settingsReads("topics")),
+    qc.invalidateQueries(settingsReads("taxonomy")),
+    jobsChanged(qc), // a paused topic may settle a failed Process job
+  ]);
+}
+
+/** A topic's Save, or its move to the class `topic.class` names when that is not `slug`. */
 export function useSaveTopic() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ slug, topic }: { slug: string; topic: Schemas["Topic"] }) =>
       ok(await api.PUT("/api/settings/topics/{slug}", { params: { path: { slug } }, body: topic })),
-    onSuccess: (_, { slug }) =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ["taxonomy"] }),
-        qc.invalidateQueries({ queryKey: ["topics"] }),
-        qc.invalidateQueries({ queryKey: ["summary"] }),
-        digestsStale(qc),
-        qc.invalidateQueries(settingsReads("topics")),
-        qc.invalidateQueries(settingsReads("taxonomy")),
-        jobsChanged(qc), // a paused topic may settle a failed Process job
-      ]),
+    onSuccess: () => treeChanged(qc),
     onError: (e) => toast(said(e, "Could not save it"), "error"),
+  });
+}
+
+/** A class's Save in place on the Taxonomy page: its name, description and threshold. */
+export function useSaveClass() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ slug, edit }: { slug: string; edit: Schemas["ClassIn"] }) =>
+      ok(await api.PUT("/api/settings/classes/{slug}", { params: { path: { slug } }, body: edit })),
+    onSuccess: () => treeChanged(qc),
+    onError: (e) => toast(said(e, "Could not save the class"), "error"),
+  });
+}
+
+/** Import YAML: the file's tree saved at once, what it changed said in the toast; its papers re-sort after. */
+export function useImportTaxonomy() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (text: string) => ok(await api.POST("/api/settings/taxonomy/import", { body: { text } })),
+    onSuccess: (imported) => {
+      toast(importLine(imported));
+      return treeChanged(qc);
+    },
+    onError: (e) => toast(said(e, "Could not import it"), "error"),
   });
 }
 

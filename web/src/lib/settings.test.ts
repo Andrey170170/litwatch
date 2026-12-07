@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "@/api/client";
-import { ACKNOWLEDGEABLE, acknowledged, acknowledgedCount, answerOf, any, differs, labelled, level, nightCost, noted, openSplits, runFailed, savedLine, sessionRow, settle, settleFromPaper, spendBar, spendTotals, toAcknowledge, toToml, took, waiting, type Quality, type Seen, type Session, type SessionItem } from "./settings";
+import { ACKNOWLEDGEABLE, acknowledged, acknowledgedCount, answerOf, any, differs, labelled, level, nightCost, noted, openSplits, resortChip, runFailed, savedLine, classSavedLine, importLine, sessionRow, settle, settleFromPaper, spendBar, spendTotals, toAcknowledge, toToml, took, waiting, type Quality, type Seen, type Session, type SessionItem } from "./settings";
 
 const night: Quality["night"] = { run: 1, error: null, splits: [], awaiting_classification: [], analysis_failed: [], ungraded: [], fulltext: [], digests: [], deep_notes: [] };
 const pass = { id: 7, paper_id: "3", revision: 1, title: "t", kind: "brief", state: "failed", failed_runs: 3, last_error: null, queued_at: "2026-10-01", since: "2026-10-03T03:00:00Z" } as const;
@@ -309,6 +309,32 @@ describe("savedLine", () => {
     expect(savedLine(t, { ...t, depth: "area" }, 3)).toMatch(/new depth as its papers re-sort; the Fits already given stand/);
     expect(savedLine(t, { ...t, colour: "#fff" }, 3)).toBe("Saved.");
     expect(savedLine(null, t, 1)).toMatch(/Followed/);
+  });
+  it("counts the papers a move re-sorts, as a class's Save does", () => {
+    const line = "Saved. Re-sorting 953 papers; papers it brings in show ungraded until a re-run grades them.";
+    expect(savedLine(t, { ...t, class: "b" }, 3, 953)).toBe(line);
+    expect(savedLine(t, { ...t, class: "b" }, 3, 1)).toMatch(/^Saved\. Re-sorting 1 paper;/);
+    expect(classSavedLine(953)).toBe(line);
+    expect(classSavedLine(0)).toBe("Saved. It applies to papers classified from now on.");
+  });
+});
+
+describe("importLine", () => {
+  const none = { classes: 4, topics: 3, revised_classes: [], retired_classes: [], revised_topics: [], unfollowed_topics: [], resorting: 0 };
+  it("says what an import changed and the papers it re-sorts", () => {
+    expect(importLine({ ...none, revised_classes: ["a", "b"], unfollowed_topics: ["c"], resorting: 12 })).toBe("Imported: 2 classes revised, 1 topic unfollowed. Re-sorting 12 papers.");
+    expect(importLine(none)).toBe("Imported; nothing changed.");
+  });
+});
+
+describe("resortChip", () => {
+  const stats = { members: {}, thresholds: {}, topic_revisions: {}, resorting: { mi: 3 }, resort_failing: null };
+  it("is running while papers queued through one of the classes re-sort, failed while it keeps failing, gone after", () => {
+    expect(resortChip(stats, ["sae", "mi"])).toBe("running");
+    expect(resortChip({ ...stats, resort_failing: { failures: 5, error: "boom", failed_at: "2026-12-07T10:00:00Z" } }, ["mi"])).toBe("failed");
+    expect(resortChip(stats, ["agents"])).toBeNull();
+    expect(resortChip({ ...stats, resorting: {} }, ["mi"])).toBeNull();
+    expect(resortChip(undefined, ["mi"])).toBeNull();
   });
 });
 

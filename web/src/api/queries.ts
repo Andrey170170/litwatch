@@ -1,7 +1,7 @@
 /** TanStack Query options over the typed client: one per endpoint, and one per shelf of a list. */
 import { infiniteQueryOptions, queryOptions, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import { api, ok } from "./client";
-import type { RerunScope } from "@/lib/jobs";
+import { api, ok, type Schemas } from "./client";
+import type { RerunOf, RerunScope } from "@/lib/jobs";
 import type { RarityLevel, Shelf } from "@/lib/rarity";
 import type { Quality, Run, Session, SessionRow } from "@/lib/settings";
 import { sortOf, type ListSearch } from "@/lib/search";
@@ -210,24 +210,23 @@ export const runsQuery = (page: "overview" | "runs") => settingsRead(page, "runs
 
 export const scheduleQuery = settingsRead("runs", "schedule", async ({ signal }) => ok(await api.GET("/api/settings/schedule", { signal })));
 
-/** The jobs in their groups, for Runs and cost (`page` "runs") and the Jobs page ("runs/jobs"). */
-export const jobsQuery = (page: "runs" | "runs/jobs") => settingsRead(page, "jobs", async ({ signal }) => ok(await api.GET("/api/jobs", { signal })));
+/** The jobs in their groups, for Runs and cost (`page` "runs"), the Jobs page ("runs/jobs") and a topic's editor
+ * (`topics/<slug>`, for the re-run it keeps under Not run). */
+export const jobsQuery = (page: string) => settingsRead(page, "jobs", async ({ signal }) => ok(await api.GET("/api/jobs", { signal })));
 
-/** The re-run offer for a topic just saved, for the scopes ticked (and the date range when it is one of them). */
-export const rerunOfferQuery = (slug: string, scopes: RerunScope[], since: string | null, until: string | null) =>
+/** The re-run offer for a topic or a class just saved (`of`), for the scopes ticked (and the date range when it is
+ * one of them); a class's is read on the Taxonomy page. */
+export const rerunOfferQuery = (of: RerunOf, slug: string, scopes: RerunScope[], since: string | null, until: string | null) =>
   queryOptions({
-    queryKey: ["settings", `topics/${slug}`, "rerun-offer", scopes, since, until],
-    queryFn: async ({ signal }) => ok(await api.GET("/api/jobs/reruns/offer", { signal, params: { query: { topic: slug, scopes, since, until } } })),
+    queryKey: of === "class" ? ["settings", "taxonomy", "rerun-offer", slug, scopes, since, until] : ["settings", `topics/${slug}`, "rerun-offer", scopes, since, until],
+    queryFn: async ({ signal }) => ok(await api.GET("/api/jobs/reruns/offer", { signal, params: { query: { ...(of === "class" ? { class: slug } : { topic: slug }), scopes, since, until } } })),
     // Read afresh each time the offer opens: the save it follows changes the counts (keywords) and versions.
     staleTime: 0,
     refetchOnWindowFocus: false,
   });
 
-/** Both pages' reads of the jobs, for a write that changes them. */
 /** What Overview's Run replay would do: the replay running, or what a new or stopped one leaves to do and costs. */
 export const replayOfferQuery = settingsRead("overview", "replay-offer", async ({ signal }) => ok(await api.GET("/api/jobs/replays/offer", { signal })));
-
-export const JOBS_PAGES = ["runs", "runs/jobs"] as const;
 
 export const configQuery = settingsRead("configuration", "config", async ({ signal }) => ok(await api.GET("/api/settings/config", { signal })) as Record<string, unknown>);
 
@@ -238,7 +237,19 @@ export const integrationsQuery = (page: string) => settingsRead(page, "cards", a
  * paper's page and the labels elsewhere read `taxonomyQuery`. */
 export const settingsTaxonomyQuery = (page: string) => settingsRead(page, "taxonomy", async ({ signal }) => ok(await api.GET("/api/settings/taxonomy", { signal })));
 
-export const taxonomyStatsQuery = (page: string) => settingsRead(page, "stats", async ({ signal }) => ok(await api.GET("/api/settings/taxonomy/stats", { signal })));
+/** How often a read is asked again while a taxonomy edit's papers re-sort. */
+export const RESORT_POLL = 2000;
+
+type Stats = Schemas["TaxonomyStats"];
+const statsRead = async ({ signal }: { signal: AbortSignal }) => ok(await api.GET("/api/settings/taxonomy/stats", { signal }));
+/** Read again every `RESORT_POLL` while any class re-sorts, so its chip clears once it is done. */
+const whileResorting = (q: { state: { data?: Stats } }) => (Object.keys(q.state.data?.resorting ?? {}).length ? RESORT_POLL : false);
+
+export const taxonomyStatsQuery = (page: string) => queryOptions({ queryKey: ["settings", page, "stats"], queryFn: statsRead, ...listOptions, refetchInterval: whileResorting });
+
+/** The stats as a topic's page reads them, for its re-sorting chip: under the page's key, so a fresh visit reads them
+ * again. */
+export const topicResortingQuery = (slug: string) => queryOptions({ queryKey: ["topic", slug, "resorting"], queryFn: statsRead, ...listOptions, refetchInterval: whileResorting });
 
 /** How many papers of the last 90 days each of a topic's keywords matches, for the editor. */
 export const keywordsQuery = (slug: string, enabled = true) => ({

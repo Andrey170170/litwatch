@@ -117,6 +117,9 @@ async def test_moving_a_topic_repoints_the_following_and_settles_both_classes_pa
     saved_rows = await (await conn.execute("SELECT saved FROM library")).fetchall()
     assert [r["saved"] for r in saved_rows] == [False]
 
+    # The same move asked for again after a lost reply finds it done.
+    again = await client.put(f"/api/settings/topics/{FAITH.slug}", json=body)
+    assert again.status_code == 200 and again.json()["resorting"] == 0
     # Only a followed topic moves, and only to a class no topic follows.
     to_agents = body | {"class": AGENTS.slug}
     assert (await client.put("/api/settings/topics/other", json=to_agents)).status_code == 409
@@ -153,4 +156,4 @@ async def test_an_api_import_commits_queues_and_answers_without_settling(client,
     assert unknown.status_code == 422 and "unknown taxonomy keys" in unknown.json()["detail"]
     twice = "classes:\n" + "  - {slug: a, name: Aa, description: A class of its own.}\n" * 2
     refused = await client.post("/api/settings/taxonomy/import", json={"text": twice})
-    assert refused.status_code == 422 and "appears 2 times" in str(refused.json()["detail"])
+    assert refused.status_code == 422 and "appears 2 times" in refused.json()["detail"]

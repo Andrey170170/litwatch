@@ -4,11 +4,11 @@
  * changed, and after a save the offer in place of Save and Cancel.
  */
 import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { Schemas } from "@/api/client";
 import { usePendingOrder, useReorderTopics, useSaveTopic } from "@/api/mutations";
-import { keywordsQuery, settingsTaxonomyQuery, taxonomyStatsQuery } from "@/api/queries";
+import { jobsQuery, keywordsQuery, settingsTaxonomyQuery, taxonomyStatsQuery } from "@/api/queries";
 import { Badge } from "@/components/Badge";
 import { Seg } from "@/components/Seg";
 import { DEPTH_NAME, type Depth } from "@/lib/rarity";
@@ -167,11 +167,15 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
   // not reopen it.
   const [base, setBase] = useState(() => asForm(current ?? fresh(cls)));
   const [form, setForm] = useState(base);
-  // What the last save here sent and replaced: the offer reads these, not the form, which may be edited again.
-  const [saved, setSaved] = useState<{ before: Topic | null; after: Topic } | null>(null);
+  // What the last save here sent and replaced, and the papers it queued to re-sort: the offer reads these, not the
+  // form, which may be edited again. A topic just moved here opens on its move's.
+  const moved = useLocation({ select: (l) => l.state.moved });
+  const [saved, setSaved] = useState<{ before: Topic | null; after: Topic; resorting: number } | null>(() => (moved?.after.class === cls.slug ? moved : null));
   // The keyword being typed, or null while the "+ keyword" button shows.
   const [typing, setTyping] = useState<string | null>(null);
   const matches = useQuery(keywordsQuery(cls.slug, !!current));
+  // A re-run of this version kept under Jobs' Not run (its offer put away with Not now), which the Save row links to.
+  const jobs = useQuery({ ...jobsQuery(`topics/${cls.slug}`), enabled: !!current });
   const path = classPath(tree, cls.slug);
   const dirty = JSON.stringify(form) !== JSON.stringify(base);
   // What the API would refuse (a subject under 20 characters, no monogram, a Focus topic without a rubric) is not
@@ -193,6 +197,10 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
   }, [loaded, dirty, saved, base]);
   // The topic's version once the stats arrive; until then the head leaves it out and a save says "a new version".
   const version = stats.data?.topic_revisions[cls.slug];
+  const kept = jobs.data?.not_run.find((j) => j.kind === "rerun" && j.of !== "class" && j.state === "offered" && j.topic?.slug === cls.slug && version != null && j.topic.revision === version);
+  // A followed topic moves to any class no topic follows; the class it follows is the first choice.
+  const followed = new Set((tree.topics ?? []).map((t) => t.class));
+  const classes = current ? tree.classes.filter((c) => c.slug === cls.slug || !followed.has(c.slug)) : [];
   // An edit after a save brings Save back in the offer's place.
   const set = (patch: Partial<Topic>) => {
     setForm((f) => ({ ...f, ...patch }));
@@ -212,9 +220,14 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
     save.mutate(
       { slug: cls.slug, topic: body },
       {
-        onSuccess: () => {
+        onSuccess: ({ resorting }) => {
+          // Moved: the topic's editor is now its new class's, opened on the move's offer.
+          if (form.class !== cls.slug) {
+            void navigate({ to: "/settings/topics/$slug", params: { slug: form.class }, state: (s) => ({ ...s, moved: { before: current!, after: form, resorting } }), replace: true });
+            return;
+          }
           setBase(form);
-          if (latest.current === form) setSaved({ before: current, after: form });
+          if (latest.current === form) setSaved({ before: current, after: form, resorting });
         },
       },
     );
@@ -224,8 +237,18 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
       <PageHead title={cls.name} sub={current ? `${version == null ? "" : `Version ${version} · `}follows ${path.join(" › ")}` : `Not followed yet · ${path.join(" › ")}`} deeper />
       <Failed q={stats} what="the topic's version" />
       <div className="form">
-        <Field label="Class">
-          <div className="tin one faint">{path.join(" › ")}</div>
+        <Field label="Class" hint={form.class !== cls.slug ? "moving it re-sorts both classes' papers; the new class takes its subject as description" : undefined}>
+          {current ? (
+            <select className="tin one" value={form.class} onChange={(e) => set({ class: e.target.value })} aria-label="Class">
+              {classes.map((c) => (
+                <option key={c.slug} value={c.slug}>
+                  {classPath(tree, c.slug).join(" › ")}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="tin one faint">{path.join(" › ")}</div>
+          )}
         </Field>
         <Field label="Depth" hint="Focus is graded by two labs, Area checked, Field graded once">
           <Seg values={DEPTHS} value={form.depth} onPick={(depth) => depth && set({ depth })} label="Depth" />
@@ -292,10 +315,10 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
       <div className="mt-4">
         {saved && saved.after.status === "active" ? (
           // The offer's Run or Not now puts it away; the form stays as saved.
-          <RerunOffer slug={cls.slug} line={savedLine(saved.before, saved.after, version)} onDone={() => setSaved(null)} />
+          <RerunOffer slug={cls.slug} line={savedLine(saved.before, saved.after, version, saved.resorting)} onDone={() => setSaved(null)} />
         ) : saved ? (
           <div className="offer">
-            <div className="oh">{savedLine(saved.before, saved.after, version)}</div>
+            <div className="oh">{savedLine(saved.before, saved.after, version, saved.resorting)}</div>
             <div className="nsub">A {saved.after.status} topic grades nothing, so there is nothing to re-run.</div>
             <div className="nact">
               <Link to="/settings/$page" params={{ page: "topics" }} className="btn pri">
@@ -314,6 +337,14 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
             <button className="btn" onClick={() => void navigate({ to: "/settings/$page", params: { page: "topics" } })}>
               Cancel
             </button>
+            {kept && (
+              <>
+                <span className="sp" />
+                <Link to="/settings/runs/jobs" className="lnk">
+                  re-run not run ›
+                </Link>
+              </>
+            )}
           </div>
         )}
       </div>

@@ -80,12 +80,6 @@ Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and 
   scheduler submitting it (a retried submission widens it). A Deep pass started then holds the one `deep` admission,
   up to an hour, beside that nightly and delays its Deep reads. Deep reads are off in production. Lanes give the
   nightly its own share (found in A2 P3's review, and by Codex on #188).
-- **The taxonomy write API:** edit a class's name, description and threshold in place, with Save and the re-run
-  offer (DESIGN.md, "Taxonomy"); Import YAML from Settings (only the CLI imports now); move a followed topic to
-  another class (the topic save endpoint binds it to the URL's class). Re-runs after a class edit (classification,
-  then grading) come with it. Placeholder: `web/src/routes/settings/taxonomy.tsx`.
-- **The topic editor says a re-run of its version was not run** ("Version 4 has a re-run not run ›"), linking to
-  it: an open question from the settings sketch, settled in A3's spec.
 - **Weekly recap anchored on the daily's date:** choose a weekly's recap papers by the day of the daily that showed
   them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no late paper
   (A3 P3 review, 2026-12-06; accepted edge).

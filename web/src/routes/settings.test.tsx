@@ -1682,3 +1682,116 @@ describe("Jobs", () => {
     expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/runs/jobs");
   });
 });
+
+describe("The taxonomy write API", () => {
+  const resortLine = (n: number) => `Saved. Re-sorting ${n} papers; papers it brings in show ungraded until a re-run grades them.`;
+  const offer = (slug: string, name: string) => ({ topic: { slug, name, revision: 2 }, rows: [], papers: 12, estimate: 0.02, missing: [], unpriced: [], ceiling: 5 });
+
+  it("shows a row's re-sorting chip red while the settling keeps failing, and takes it away once settled", async () => {
+    viewport(true);
+    let reads = 0;
+    const failing = { failures: 5, error: "the database went away", failed_at: "2026-12-07T10:00:00Z" };
+    scriptFetch({ ...common, "GET /api/settings/taxonomy/stats": () => (++reads === 1 ? { ...stats, resorting: { mi: 3 }, resort_failing: failing } : stats) });
+    renderApp("/settings/taxonomy");
+    const chip = await screen.findByText("re-sorting");
+    expect(chip).toHaveClass("st", "failed");
+    expect(chip).toHaveAttribute("title", expect.stringContaining("the database went away"));
+    // Read again while anything re-sorts: settled, the chip goes.
+    await waitFor(() => expect(screen.queryByText("re-sorting")).toBeNull(), { timeout: 4000 });
+  });
+
+  it("edits a class in place, then offers the class re-run with the papers its Save re-sorts", async () => {
+    viewport(true);
+    const description = "Circuits, features and the mechanisms behind them.";
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy/stats": () => (calls.some((c) => c.method === "PUT") ? { ...stats, resorting: { mi: 3 } } : stats),
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/classes/mi": { taxonomy_class: { ...cls, description }, resorting: 3 },
+      "GET /api/jobs/reruns/offer": offer("mi", "Mech interp"),
+      "POST /api/jobs/reruns": { not_run: [], running: [], failed: [], done: [] },
+    });
+    renderApp("/settings/taxonomy");
+    await userEvent.click(await screen.findByRole("button", { name: "Mech interp" }));
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    const text = screen.getByRole("textbox", { name: "Description" });
+    await userEvent.clear(text);
+    await userEvent.type(text, "Too short.");
+    expect(save).toBeDisabled(); // a followed class's description is its topic's subject: 20 characters at least
+    await userEvent.clear(text);
+    await userEvent.type(text, description);
+    await userEvent.type(screen.getByRole("textbox", { name: "Threshold" }), "1.5");
+    expect(save).toBeDisabled();
+    await userEvent.clear(screen.getByRole("textbox", { name: "Threshold" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Threshold" }), "0.4");
+    await userEvent.click(save);
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ name: "Mech interp", description, threshold: 0.4 }));
+    expect(await screen.findByText(resortLine(3))).toBeInTheDocument();
+    expect(await screen.findByText("re-sorting")).toHaveClass("st", "running");
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/jobs/reruns/offer?class=mi"))).toBe(true));
+    expect(screen.getByRole("checkbox", { name: /The class's existing members/ })).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "Run · 12 papers ≈ $0.02" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ class: "mi", scopes: ["labels", "members"], since: null, until: null, ceiling: 5, run: true }));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("imports a YAML file of the tree and says what it changed", async () => {
+    viewport(true);
+    const imported = { classes: 1, topics: 1, revised_classes: ["mi"], retired_classes: [], revised_topics: ["mi"], unfollowed_topics: [], resorting: 3 };
+    const calls = scriptFetch({ ...common, "POST /api/settings/taxonomy/import": imported });
+    renderApp("/settings/taxonomy");
+    await screen.findByRole("button", { name: "Mech interp" });
+    const yaml = "classes:\n  - slug: mi\n";
+    await userEvent.upload(screen.getByLabelText("Taxonomy YAML"), new File([yaml], "taxonomy.yaml", { type: "application/yaml" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ text: yaml }));
+    expect(await screen.findByText("Imported: 1 class revised, 1 topic revised. Re-sorting 3 papers.")).toBeInTheDocument();
+  });
+
+  it("moves a followed topic to a class no topic follows, and opens that class's editor on the move's offer", async () => {
+    viewport(true);
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const agents = { slug: "agents", name: "Agents", description: "Models that act with tools over many steps.", parent: null, threshold: null };
+    const followsAgents = { ...topic, class: "agents", monogram: "AG", subject: agents.description };
+    const before = { classes: [cls, probing, agents], topics: [topic, followsAgents] };
+    const moved = { ...topic, class: "probing" };
+    const after = { classes: [cls, { ...probing, description: topic.subject }, agents], topics: [moved, followsAgents] };
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? after : before),
+      "GET /api/settings/topics/mi/keywords": {},
+      "GET /api/settings/topics/probing/keywords": {},
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/topics/mi": { topic: moved, resorting: 5 },
+      "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+    });
+    const { router } = renderApp("/settings/topics/mi");
+    const field = await screen.findByRole("combobox", { name: "Class" });
+    // Its own class, and the classes no other topic follows.
+    expect(within(field).getAllByRole("option").map((o) => o.textContent)).toEqual(["Mech interp", "Probing"]);
+    await userEvent.selectOptions(field, "probing");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({ url: "/api/settings/topics/mi", body: { class: "probing" } }));
+    expect(await screen.findByText(resortLine(5))).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/settings/topics/probing");
+    expect(document.querySelector(".sethd .h1")).toHaveTextContent("Probing");
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/jobs/reruns/offer?topic=probing"))).toBe(true));
+  });
+
+  it("links the re-run of the topic's version kept under Not run, and no older or class re-run", async () => {
+    viewport(true);
+    const job = { key: "job:4", id: 4, kind: "rerun", of: "topic", pass_id: null, state: "offered", paper: null, topic: { slug: "mi", name: "Mech interp", revision: 2 }, scopes: ["members"], papers: 12, done: 0, cost: null, ceiling: 5, estimate: 0.02, error: null, at: "2026-12-07T10:00:00Z", actions: ["run", "tonight", "discard"] };
+    const stale = { ...job, key: "job:3", id: 3, topic: { ...job.topic, revision: 1 } };
+    const ofClass = { ...job, key: "job:5", id: 5, of: "class" };
+    let kept = [stale, ofClass];
+    scriptFetch({ ...common, "GET /api/settings/topics/mi/keywords": {}, "GET /api/jobs": () => ({ not_run: kept, running: [], failed: [], done: [] }) });
+    const first = renderApp("/settings/topics/mi");
+    await screen.findByRole("button", { name: "Save" });
+    await waitFor(() => expect(screen.getByText(/^Version 2/)).toBeInTheDocument());
+    expect(screen.queryByRole("link", { name: "re-run not run ›" })).toBeNull();
+    first.unmount();
+    kept = [stale, job];
+    renderApp("/settings/topics/mi");
+    expect(await screen.findByRole("link", { name: "re-run not run ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+  });
+});

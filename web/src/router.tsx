@@ -13,6 +13,7 @@ import { JobsPage } from "@/routes/settings/runs";
 import { TopicEditorPage } from "@/routes/settings/topics";
 import { TopicPage } from "@/routes/topic";
 import { TopicsPage } from "@/routes/topics";
+import type { Schemas } from "@/api/client";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -22,6 +23,8 @@ declare module "@tanstack/react-router" {
     settings?: boolean;
     /** A Day or Week opened from History: a page with ‹ back on the phone, not the tab's view (DESIGN.md, "History"). */
     page?: boolean;
+    /** A topic just moved to this class: its editor opens on the move's re-run offer (DESIGN.md, "The re-run offer"). */
+    moved?: { before: Schemas["Topic"]; after: Schemas["Topic"]; resorting: number };
   }
 }
 

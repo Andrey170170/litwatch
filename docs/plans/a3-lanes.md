@@ -719,6 +719,45 @@ section 6's leases).
   their chunk. The owner accepted this (2026-12-07) over consuming the queue at every change's start.
 - Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
 
+**P5, as built** (where it differs from the choices above or adds to them):
+- The API, each a taxonomy edit under P4's flow (the taxonomy lock exclusive, its papers queued, `resorting` the
+  count): `PUT /settings/classes/{slug}` takes a class's name, description and threshold (`ClassIn`) and answers
+  `ClassSaved`; `POST /settings/taxonomy/import` takes the file as JSON (`{text}`), queues and answers `Imported` (what
+  changed, by slug), leaving the settling to the `settle` item, where the CLI's import still drains it; a problem
+  with the file is a 422 with it. `PUT /settings/topics/{slug}` with a `class` other than the slug moves the topic
+  (`Taxonomy.moving`): its place in the owner's order kept, the new class described by its subject, the old one
+  keeping its description and left unfollowed; 404 for a class not in the tree, 409 unless the topic is followed and
+  the new class followed by no other.
+- A followed class's description is its topic's subject, one text: editing it revises the topic too
+  (`Taxonomy.editing`).
+- The class re-run is a `rerun` job whose scope names a `class` in place of a topic, with the tree's
+  `classes_version` it was offered under (`taxonomy`) and the topics at or under the class then (`topics`, which
+  `rerunning` reads). Offered by `GET /jobs/reruns/offer?class=` and made by `POST /jobs/reruns` with `class`; asked
+  for again with the same tree version, scopes and range, it is the one still open (`open_rerun`, under the class's
+  re-run lock), as a topic's is with its version. It waits (409) while its subtree re-sorts. Its scopes: the labels
+  and misses of the
+  topics under it, the members of its subtree, the keyword matches of the topic following it (none when none does),
+  a date range.
+- A chunk classifies the papers not yet classified under `taxonomy` (`steps.reclassify`: recorded once per tree,
+  `classification.record(versioned=True)`; a failed call records nothing and is the job's `classification_failed`),
+  then grades each for the topics it newly reaches (`grading.reached`: the active topics its memberships reach or a
+  miss names, less those with a verdict on its current text, since verdicts outlive the tree), each pair a rung of
+  its own, under the one ceiling. The offer's estimate is of the classifications alone. A paper whose tree changed
+  is held back as a stale one is for a topic re-run; the job fails at its next chunk once its class is gone or the
+  tree edited since ("re-run it from there"). It ends failed, with Try again, when a classification or grading
+  failed, as a topic re-run does.
+- The Jobs listing gains `of` ("topic" or "class"); a class re-run's `topic` names its class, and the page calls it a
+  Class re-run.
+- The web: the class editor in place under its row (Save once something changed and the API would take it, then the
+  class's offer in Save's place, `RerunOffer` with `of`); Import YAML as a file picked in the head, its result in the
+  toast; the topic editor's Class field, a choice of its own class and every class no topic follows, whose Save
+  opens the new class's editor on the move's offer (history state `moved`); the first line "Saved. Re-sorting N
+  papers; …" after a move or a class's Save that queued papers; the re-sorting chip on a Taxonomy row whose class a
+  queued row names and on a topic's page when its class or one above it is named, red while `resort_failing`, the
+  stats read every two seconds while anything re-sorts, and the topic's shelves read again once its chip clears;
+  "re-run not run ›" in the topic editor's Save row while Jobs' Not run holds an offered re-run of the topic's
+  current version, linking to Jobs.
+
 ## Rolling back from P3
 
 The image before P3 runs no parent turns: its nightly is one item under the run lock, its job chunks one admission
