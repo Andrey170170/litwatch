@@ -447,8 +447,8 @@ export function useRunPassNow(paperId: string) {
 }
 
 /** Write a failed digest again, as a job (DESIGN.md, Jobs): the API queues it, and the jobs worker writes it as soon
- * as the run lock is free. The digest is read until its job ends, each read landing where the digest is open (so its
- * button tells queued from being written) and its Needs you row noted with where the job is. The job ended, the
+ * as no nightly run or other digest writing holds the digests. The digest is read until its job ends, each read landing where the digest is
+ * open (so its button tells queued from being written) and its Needs you row noted with where the job is. The job ended, the
  * digest is as it now stands: written, its row settles; not written, the row stays to be written, with the reason.
  * A job that ended because the digest no longer waits (its topic paused or unfollowed meanwhile) settles the row
  * with that reason. The API answers 409 when it no longer waits (written meanwhile, its topic paused: the row
@@ -468,7 +468,7 @@ export function useWriteAgain() {
         await qc.cancelQueries({ queryKey: key, exact: true });
         qc.setQueryData(key, d);
         if (!underWay(d.job)) return d;
-        const where = d.job!.state === "running" ? "Being written now; it shows in Jobs." : "Queued: it is written once the run lock is free; it shows in Jobs.";
+        const where = d.job!.state === "running" ? "Being written now; it shows in Jobs." : "Queued: it is written once tonight's run, or another digest being written, is done; it shows in Jobs.";
         await settleNeeds(qc, (q) => noted(q, digestId, where));
         await new Promise((r) => setTimeout(r, wait));
         try {

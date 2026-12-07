@@ -201,29 +201,38 @@ async def test_a_freed_hold_shared_across_lanes_goes_to_the_highest_level_waitin
     assert await keys(gate, ["test:deep"]) == ["request", None]
 
 
-def test_every_declared_level_is_its_prioritys_so_the_order_is_todays():
-    """Until P3, a class's level is a function of its priority alone, the same for every kind,
-    and nondecreasing in it: ordering by level and then priority orders every pair of declared
-    classes as today's priority alone does (the tests' own classes aside)."""
-    production = {
-        work: d for work, d in DECLARED.items() if not (work.purpose or "").startswith("test ")
-    }
-    for work, declaration in production.items():
-        assert declaration.level == by_priority(declaration.priority), work
-    for a in production.values():
-        for b in production.values():
-            assert (a.order < b.order) == (a.priority < b.priority), (a, b)
-    levels = [by_priority(p) for p in range(-5, 8)]
-    assert levels == sorted(levels)
+def test_every_declared_level_is_the_structure_tables():
+    """P3 sets levels by whose work it is (docs/plans/a3-lanes.md, Structure): the owner's
+    first, then the night's (its parents and steps, the intake commands, automatic
+    passes, deliveries), then background work (re-runs, replays and their passes)."""
+    levels = {
+        classes.NIGHTLY: Level.NIGHTLY,
+        classes.NIGHTLY_COMMAND: Level.NIGHTLY,
+        classes.DELIVERY: Level.NIGHTLY,
+        classes.command("intake"): Level.NIGHTLY,
+        classes.TEXT_AUTOMATIC: Level.NIGHTLY,
+        classes.DEEP_AUTOMATIC: Level.NIGHTLY,
+        classes.command("digests"): Level.OWNER,
+        classes.job("digest"): Level.OWNER,
+        classes.job("process"): Level.OWNER,
+        classes.TEXT_REQUEST: Level.OWNER,
+        classes.DEEP_REQUEST: Level.OWNER,
+        classes.FIND: Level.OWNER,
+        classes.job("rerun"): Level.BACKGROUND,
+        classes.job("replay"): Level.BACKGROUND,
+        classes.TEXT_BACKGROUND: Level.BACKGROUND,
+        classes.DEEP_BACKGROUND: Level.BACKGROUND,
+    } | {classes.step(name): Level.NIGHTLY for name in classes.STEPS}
+    assert {work: DECLARED[work].level for work in levels} == levels
 
 
-async def test_a_due_nightly_goes_before_an_automatic_link_find(conn: Session, db):
-    """In different lanes, both admitted: the nightly, at today's priority 0, goes before an
-    automatic find of release links at 1, however long the find has waited."""
+async def test_an_automatic_link_find_goes_before_a_due_nightly(conn: Session, db):
+    """In different lanes, both admitted: an automatic find of release links, the owner's
+    level, goes before the nightly, at the night's level, however late it was submitted."""
     gate = WorkGate(db)
-    await submit(db, classes.FIND, "2601.00001", not_before=datetime.now(UTC) - LONG)
-    await submit(db, classes.NIGHTLY, "fire")
-    assert await keys(gate, ["nightly", "links"]) == ["fire", "2601.00001", None]
+    await submit(db, classes.NIGHTLY, "fire", not_before=datetime.now(UTC) - LONG)
+    await submit(db, classes.FIND, "2601.00001")
+    assert await keys(gate, ["nightly", "links"]) == ["2601.00001", "fire", None]
 
 
 async def test_serve_start_gives_each_open_item_its_prioritys_level(conn: Session, db):

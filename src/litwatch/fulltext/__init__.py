@@ -1,8 +1,9 @@
 """The full-text queue (docs/specs/v1/pipeline.md, section 6). A settle (`feedback.word`) queues
-a paper's Brief or Weight re-check; here passes are worked, by the nightly and a re-run inline,
-and otherwise each by its work item (`fulltext.worker`). A pass reads the paper's text from the
-archive, asked for at urgent priority. While the archive is still fetching it, the pass is
-awaiting text and is tried again after `TEXT_WAIT`, so it runs once the text is there.
+a paper's Brief or Weight re-check; here passes are worked, by a re-run and `litwatch fulltext`
+inline, and otherwise each by its work item (`fulltext.worker`), a nightly's included. A pass
+reads the paper's text from the archive, asked for at urgent priority. While the archive is
+still fetching it, the pass is awaiting text and is tried again after `TEXT_WAIT`, so it runs
+once the text is there.
 With the text, the `brief` role writes the Brief, a Gist and the Weight from the full text, which
 `record_in_change` stores and settles. Both kinds of pass make that one call.
 
@@ -18,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
+import weakref
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -185,7 +186,8 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
 
 
 async def _add(unit: WriteUnit, c: Claimed, a: Attempt, read: TextRead) -> None:
-    """The Brief, the Weight and the Gist from the full text, with their events."""
+    """The Brief, the Weight and the Gist from the full text, with their events: the Weight
+    only while the area it was judged against is the pass's revision's (`store.fulltext.add`)."""
     assert a.output is not None and a.model is not None
     queued_for = c.paper.model_copy(update={"revision": c.revision})
     current = await papers_store.still_current(unit, queued_for)
@@ -279,37 +281,29 @@ async def work(
     run: ModelRun | None = None,
     models: ModelGate | None = None,
     limit: int | None = None,
-    deadline: float | None = None,
     job: int | None = None,
 ) -> Counter[str]:
     """Try every pass that is due once, up to `limit`, `BATCH` at a time: read its text, and
-    write from it. No batch starts after `deadline` (`time.monotonic()`); those left are the
-    worker's. The calls go on `run`, or on a run of kind `fulltext` opened through `models`
-    only when some text arrived. Returns how the tries ended. Stopped without a run (a
+    write from it. The calls go on `run`, or on a run of kind `fulltext` opened through
+    `models` only when some text arrived. Returns how the tries ended. Stopped without a run (a
     command's item, which `serve` stopping ends), it lets go of the passes it still holds, so the
     command's next item takes them at once, not once their lease lapses.
 
-    A `run` (a nightly) leaves the owner's passes to their work items; batching, it claims all
-    the automatic ones due at once, held until its batches' deadline. Without a run, while
-    another job holds the run lock, only the owner's are worked (models.md, batches). A re-run's
-    passes are worked only by its `job`, on its run, until its ceiling is reached."""
+    A re-run's passes are worked only by its `job`, on its run, until its ceiling is reached;
+    batching, it claims all those due at once, held until its batches' deadline."""
     counts: Counter[str] = Counter()
     tried: set[int] = set()
-    lease, wide, owners = LEASE, False, False if run and job is None else None
+    lease, wide = LEASE, False
     if run and (until := run.gateway.batching_until()):
         lease, wide = until - datetime.now(UTC) + DRAIN + LEASE, True
-    while (
-        (limit is None or len(tried) < limit)
-        and (deadline is None or time.monotonic() < deadline)
-        and not (run and run.gateway.ceiling and run.gateway.ceiling.reached)
+    while (limit is None or len(tried) < limit) and not (
+        run and run.gateway.ceiling and run.gateway.ceiling.reached
     ):
-        if run is None:  # asked at each claim: a nightly may have started meanwhile
-            owners = True if await db.held_elsewhere("run") else None
         size = BATCH if limit is None else min(BATCH, limit - len(tried))
         if wide:
             size = None if limit is None else limit - len(tried)
         async with db.write("claim text passes") as unit:
-            found = await store_.claim(unit, lease, size, tried, owners=owners, job=job)
+            found = await store_.claim(unit, lease, size, tried, job=job)
         claimed = [c for c in found if c.id not in tried]
         if not claimed:
             break
@@ -335,6 +329,21 @@ async def _let_go(db: DatabaseGate, claimed: list[Claimed]) -> None:
         log.warning("text passes: could not let go of %s claimed", len(claimed), exc_info=True)
 
 
+# The reads in flight of the tries sent in a night's batches, `CONCURRENCY` at a time on each
+# archive client across their waves, as the base nightly's one wave read them: those tries run
+# outside the passes lane's capacity (`store.work._admitted`), each a wave of one. Any other wave
+# reads under an allowance of its own, its tries bounded by the lane, so the owner's try never
+# queues behind the night's reads.
+_BATCHED_READS: weakref.WeakKeyDictionary[ArchiveClient, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _batched_reads(archive: ArchiveClient) -> asyncio.Semaphore:
+    """The allowance of `archive`'s reads for the tries sent in a night's batches."""
+    return _BATCHED_READS.setdefault(archive, asyncio.Semaphore(CONCURRENCY))
+
+
 async def wave(
     db: DatabaseGate,
     config: Config,
@@ -343,14 +352,16 @@ async def wave(
     *,
     run: ModelRun | None = None,
     models: ModelGate | None = None,
+    batched: bool = False,
 ) -> Counter[str]:
     """Try the claimed passes once: settle each paper (`still_wanted`), read the texts, and
-    write from them, `CONCURRENCY` at a time. The calls go on `run`, or on a run of kind
-    `fulltext` opened through `models` only when some text arrived. Returns how the tries
-    ended."""
+    write from them, `CONCURRENCY` at a time; `batched` (tries sent in a night's batches), the
+    reads on `archive` across such waves too (`_batched_reads`). The calls go on `run`, or on a
+    run of kind `fulltext` opened through `models` only when some text arrived. Returns how the
+    tries ended."""
     counts: Counter[str] = Counter()
     rules = word.rules(config)
-    reads = asyncio.Semaphore(CONCURRENCY)
+    reads = _batched_reads(archive) if batched else asyncio.Semaphore(CONCURRENCY)
 
     async def read_one(c: Claimed) -> Attempt:
         async with reads:

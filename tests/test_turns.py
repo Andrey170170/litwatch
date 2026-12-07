@@ -1025,3 +1025,53 @@ async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_
             assert await mine is None
     found = await item(conn, second.id)
     assert (found.state, found.attempts) == (ItemState.PENDING, 0)
+
+
+# -- P2 turns, as P3 gives them production callers (docs/plans/a3-lanes.md, P3 notes) ------------
+
+
+async def test_a_pending_parent_made_more_urgent_takes_no_hold_its_children_hold(conn: Session, db):
+    """A parent not yet started has a child attached holding `r`; resubmitted under a class
+    that would hold `r` too, it is refused, as a new child holding what its parent holds is: one
+    of the two would wait for the other forever."""
+    parent = await submit_parent(db, admission="p")
+    async with db.write("a child") as unit:
+        await queue.submit(unit, declared(A, holds="r"), "c", parent=parent.id)
+    with pytest.raises(ValueError, match="its child"):
+        async with db.write("made more urgent") as unit:
+            await queue.submit(
+                unit, declared(PARENT, holds="r", priority=-1), parent.key, turns=True
+            )
+
+
+async def test_a_started_parents_resubmission_keeps_its_own_time_for_its_successor(
+    conn: Session, db
+):
+    """A parent asked for again, for two hours from now, while its turn runs: its successor,
+    made as it ends, is due then, the time the resubmission asked for, not the parent's next
+    turn's nor now."""
+    gate = WorkGate(db)
+    parent = await submit_parent(db)
+    taken = await take(gate, [PARENT])
+    assert taken is not None
+    later = datetime.now(UTC) + timedelta(hours=2)
+    async with db.write("asked again, for later") as unit:
+        await queue.submit(unit, PARENT_WORK, parent.key, turns=True, not_before=later)
+    await end_in(gate, taken)
+    row = await (
+        await conn.execute(
+            "SELECT not_before FROM work_items WHERE kind = %s AND key = %s AND state = 'pending'",
+            (PARENT, parent.key),
+        )
+    ).fetchone()
+    assert row is not None and row["not_before"] == later
+
+
+async def test_a_child_declaring_no_hold_is_checked_by_the_admission_it_holds(conn: Session, db):
+    """A child whose class declares no hold holds its `kind:key` admission as it is claimed
+    (`store.work._holds_of`): one whose parent holds that resource is refused at submission,
+    compared by what it holds, not by what it declares."""
+    parent = await submit_parent(db, admission=f"{A}:c")
+    with pytest.raises(ValueError, match="which it holds"):
+        async with db.write("a child") as unit:
+            await queue.submit(unit, declared(A, holds=()), "c", parent=parent.id)

@@ -61,12 +61,18 @@ env -u ANTHROPIC_BASE_URL uv run litwatch …
   With no `serve` on the database, the command refuses and writes nothing. A command's item gets one attempt: a
   `serve` that stops while it runs it ends it failed, `serve stopped while it ran`, and the command says so, waits
   until a `serve` runs that kind again and submits a fresh item with the same arguments, which goes on from what
-  committed (the nightly's steps, the passes, an evaluation's files and records). `--limit` holds per item: a
-  resubmission counts afresh. A `serve` killed outright leaves its `workers` row until the next `serve` replaces
-  every earlier row (D4: one `serve`), or for up to a lease (3 minutes); its item ends the same way once its lease
-  runs out. Ctrl-C asks whether to cancel the item or leave it running: cancelled, `serve` stops it, lets it close
-  its run, and the command says how it ended; `litwatch work follow ID` picks one left running back up, its output
-  shown from the start and an evaluation's lines written once each. Run again, an evaluation first writes in what
+  committed (the passes, an evaluation's files and records). `--limit` holds per item: a resubmission counts afresh.
+  The nightly is the exception: its item is a parent run in turns, which a `serve` stopping leaves waiting between
+  turns; the next `serve`, with the schedule on or off, goes on with the same item, its run and its steps that
+  ended, and the command keeps following it. One nightly runs at a time, the CLI's or a scheduled one: a second
+  waits for the first to end, as do `digests write` and the intake commands. `--limit` caps each of its judging
+  steps, not the text passes, which are queue work; a step tried again (its try failed, or `serve` stopped
+  during it) counts afresh. A `serve` killed outright leaves its `workers` row until the next `serve` replaces
+  every earlier row (D4: one `serve`), or for up to a lease (3 minutes); a one-attempt command's item ends the same way
+  once its lease runs out, while a nightly's expired lease lets the next `serve` take it back, and it goes on. Ctrl-C
+  asks whether to cancel the item or leave it running: cancelled, `serve` stops it, lets it close its run, and the
+  command says how it ended; `litwatch work follow ID` picks one left running back up, its output shown from the
+  start and an evaluation's lines written once each. Run again, an evaluation first writes in what
   its last item answered (named beside its output, `<file>.item`), and follows that item to its end first while it
   still runs, then asks what its own arguments still need; `eval replay --resume ID` follows the replay's open item
   first. An evaluation's out paths are read on this host, by the command, not by `serve`. `intake archive --here`

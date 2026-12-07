@@ -368,13 +368,13 @@ export interface paths {
         put?: never;
         /**
          * Write Again
-         * @description Write a failed digest again, as a job (DESIGN.md, Jobs): queued now, and written by the
-         *     jobs worker as soon as the run lock is free (a nightly run or another job's chunk may hold
-         *     it), over the papers due for it then; it may fail again. Asked again while its job is
-         *     queued or running, it answers with that job; a failed one goes back in the queue. 409 when
-         *     it is not failed (written meanwhile) or its topic is not active, checked under the digest's
-         *     row lock, or when the schedule is off (no worker runs jobs). Answers with the digest and its
-         *     job.
+         * @description Write a failed digest again, as a job (DESIGN.md, Jobs): queued now, and written by the jobs
+         *     worker once nothing else holds `digests` (a started nightly holds it to its end, `litwatch
+         *     digests write` while it runs), over the papers due for it then; it may fail again. Asked
+         *     again while its job is queued or running, it answers with that job; a failed one goes back
+         *     in the queue. 409 when it is not failed (written meanwhile) or its topic is not active,
+         *     checked under the digest's row lock, or when the schedule is off (no worker runs jobs).
+         *     Answers with the digest and its job.
          */
         post: operations["write_again_api_digests__digest_id__write_post"];
         delete?: never;
@@ -664,7 +664,8 @@ export interface paths {
          * @description A grading failed three runs in a row on this text: grade it now, as a run of its own.
          *     It counts as the first of three more runs. Until it is recorded the grading stays a pending
          *     failure, so a request cut short leaves it to the next nightly run; 409 when the paper's text
-         *     changed, it was dismissed or the topic was paused while it was graded.
+         *     changed, it was dismissed or the topic was paused while it was graded. One whose verdict
+         *     another grading (the nightly's) recorded first on the same text answers with its Fit.
          */
         post: operations["grade_now_api_settings_grading__topic___paper_id__now_post"];
         delete?: never;
@@ -3231,6 +3232,11 @@ export interface components {
             papers: number;
             /** Waiting */
             waiting?: number | null;
+            /**
+             * Judging Failed
+             * @default 0
+             */
+            judging_failed: number;
             /**
              * Awaiting Classification
              * @default 0

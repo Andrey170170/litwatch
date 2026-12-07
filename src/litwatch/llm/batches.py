@@ -47,7 +47,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
 from litwatch.config import RoleConfig
-from litwatch.core.budget import MAY_HAVE_BEEN_MADE, CallOutcome, CallStart
+from litwatch.core.budget import (
+    MAY_HAVE_BEEN_MADE,
+    NOT_MADE_EXPIRED,
+    NOT_MADE_UNWANTED,
+    CallOutcome,
+    CallStart,
+)
 from litwatch.gates.work import retryable
 from litwatch.llm.types import ProviderError, Reply, Request, Stop, Usage
 
@@ -123,8 +129,8 @@ class BatchJournal(Protocol):
     async def account_error(self, provider: str, error: str) -> None: ...
 
 
-_EXPIRED = "provider: the batch was not made: its deadline passed"
-_UNWANTED = "provider: the batch was not made: no call waits on it"
+_EXPIRED = NOT_MADE_EXPIRED
+_UNWANTED = NOT_MADE_UNWANTED
 _GONE = "the batch is gone"
 
 

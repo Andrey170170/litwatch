@@ -2,13 +2,17 @@
 the topic's current version, each verdict settling its paper, and leaves every other paper
 alone (V5); it never spends past its ceiling, sends no call that does not fit, stops as
 `stopped` saying where, and Run now continues it (V4); it works the text passes its verdicts
-queued under the same ceiling, never in the full-text worker, and none of its passes runs while
-a nightly is running or due (V4b); the offer counts and estimates each scope. Models are
-scripted, with known costs."""
+queued under the same ceiling, never in the full-text worker, and it leaves alone the papers a
+started nightly is still due to grade (A3's P3); the offer counts and estimates each scope.
+Models are scripted, with known costs."""
 
+import asyncio
 import json
+import re
+from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -18,9 +22,8 @@ from litwatch.archive import ArchiveClient
 from litwatch.config import Models, RoleConfig, Schedule
 from litwatch.core import Cause, Depth, Fit, Label, LabelOrigin, LabelValue, Status, Verdict
 from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_REQUEST_PRIORITY
-from litwatch.fulltext import deep as deep_passes
 from litwatch.gates.database import LeaseLostError
-from litwatch.jobs import reruns, worker
+from litwatch.jobs import reruns, steps, worker
 from litwatch.llm import CallError, ProviderError, Request, Usage, prices
 from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
@@ -35,9 +38,8 @@ from litwatch.store import verdicts as verdicts_store
 from tests import settling
 from tests.briefs import BODY, analysed
 from tests.conftest import AGENTS, FAITH, TREE, AppClient, paper, started
-from tests.deep_service import DONE, make
 from tests.fakes import SdkClient, door, openai_response, openrouter_completion
-from tests.fakes_http import FakeArchive, FakeDeep, mock
+from tests.fakes_http import FakeArchive, mock
 from tests.priced import CONFIG, COST, Priced, charged
 from tests.scripted import LISTS, ROLES, refusal
 from tests.sessions import Bridge, Session, in_read, in_write
@@ -46,8 +48,6 @@ from tests.working import (
     chunks,
     items_of,
     job_of,
-    nightly_done,
-    nightly_due,
     served,
     step,
     until,
@@ -75,9 +75,16 @@ async def models(conn: Session, monkeypatch):
 
 
 async def rerun(
-    conn: Session, topic: str, ids: list[str], ceiling: float, state: str = "queued"
+    conn: Session,
+    topic: str,
+    ids: list[str],
+    ceiling: float,
+    state: str = "queued",
+    version: str | None = None,
 ) -> int:
     scope = {"topic": topic, "revision": 1, "scopes": ["members"], "papers": ids}
+    if version is not None:  # the version it was made under, as the editor's offer records
+        scope["version"] = version
     return await in_write(conn, jobs_store.create, "rerun", scope, len(ids), state, ceiling=ceiling)
 
 
@@ -169,6 +176,374 @@ async def test_a_rerun_grades_its_scope_under_the_topics_new_version_and_no_othe
     assert set(models.sent("judge")) == {A.title} and set(models.sent("check")) == {A.title}
     done = await in_read(conn, jobs_store.get, job)
     assert (done["state"], done["done"], done["counts"]["graded"]) == ("done", 1, 1)
+
+
+async def classified(conn: Session, p, area: str) -> None:
+    """The paper classified at its revision, a member of `area`."""
+    await conn.execute(
+        "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+        "primary_class, model) VALUES (%s, 1, 'x', %s, 'm')",
+        (p.id, area),
+    )
+    await conn.execute(
+        "INSERT INTO memberships (paper_id, class, source, probability, class_version, "
+        "paper_revision) VALUES (%s, %s, 'classifier', 0.9, 'v', 1)",
+        (p.id, area),
+    )
+
+
+async def night_started(conn: Session) -> None:
+    await conn.execute(  # a fire started, between its turns
+        "INSERT INTO work_items (kind, key, admission, lane, turns, attempts, not_before) "
+        "VALUES ('nightly', 'a fire', 'nightly', 'nightly', true, 1, now() + interval '1 hour')"
+    )
+
+
+async def night_ended(conn: Session) -> None:
+    """The started nightly's grade step and the nightly itself ended."""
+    await conn.execute(
+        "INSERT INTO work_items (kind, key, admission, lane, parent_id, state, outcome) "
+        "SELECT 'nightly:grade', id || ':grade', 'nightly:grade', 'nightly', id, 'ended', 'done' "
+        "FROM work_items WHERE kind = 'nightly'"
+    )
+    await conn.execute(
+        "UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now() "
+        "WHERE kind = 'nightly'"
+    )
+    await conn.execute("UPDATE jobs SET wake_at = now()")
+    await conn.execute("UPDATE work_items SET not_before = now() WHERE kind = 'job'")
+
+
+@pytest.mark.parametrize("the_night", ["graded it", "left it ungraded", "left it to fail"])
+async def test_a_rerun_leaves_alone_the_papers_a_started_night_is_still_due_to_grade(
+    conn: Session, db, models, the_night
+):
+    """A, classified under Agents and never graded, is due to the night's grade step: while a
+    nightly has started and not ended, a re-run of Agents over A and B (classified elsewhere)
+    grades B alone and keeps A for after the night, neither graded nor failed, its grading and
+    its passes the night's; the re-run waits, not done. Once the night has ended, it looks at A
+    again: the night graded it under the topic's version, and nothing is left to do; or the
+    night left it without one (its grading failed, even for good), and the re-run grades it,
+    or, its own grading failing, fails for Try again (A3's P3; review round 1 of P3e, item 9)."""
+    await classified(conn, A, AGENTS.slug)
+    await classified(conn, B, "interpretability")
+    await night_started(conn)
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    assert models.sent("field_grade") == [B.title]
+    waiting = await job_of(conn, job)
+    assert (waiting["state"], waiting["deferred"]) == ("running", [A.id])
+    assert waiting["counts"].get("grading_failed", 0) == 0
+    if the_night == "graded it":
+        await graded_before(conn, A, AGENTS.slug, AGENTS.version)
+    if the_night == "left it to fail":
+        models.scripted.fits[("field_grade", A.title)] = {"fit": "nowhere"}
+    await night_ended(conn)
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert done["deferred"] == []
+    if the_night == "graded it":
+        assert models.sent("field_grade") == [B.title]
+        assert (done["state"], done["counts"]["graded"]) == ("done", 2)
+        return
+    assert models.sent("field_grade") == [B.title, A.title]
+    if the_night == "left it ungraded":
+        assert (done["state"], done["counts"]["graded"]) == ("done", 2)
+    else:
+        assert (done["state"], done["error"]) == ("failed", "grading failed on 1")
+
+
+async def test_a_rerun_beside_a_night_past_its_grade_step_grades_at_once(conn: Session, db, models):
+    """A, graded under Agents' old version, was announced last week: the night's weekly could
+    list it. A nightly past its grade step leaves a re-run of Agents' new version alone, which
+    grades A at once; the night's digests may take its newer verdict (owner decision 1 of P3e's
+    review round 2: background work never delays nor interrupts the nightly)."""
+    await classified(conn, A, AGENTS.slug)
+    await graded_before(conn, A, AGENTS.slug, AGENTS.version)
+    assert await edited(conn, AGENTS, keywords=["tool use"]) != AGENTS.version
+    today = datetime.now(CONFIG.schedule.zone).date()
+    await conn.execute("UPDATE papers SET announced = %s", (today - timedelta(days=8),))
+    await night_started(conn)
+    await conn.execute(  # past its grade step
+        "INSERT INTO work_items (kind, key, admission, lane, parent_id, state, outcome) "
+        "SELECT 'nightly:grade', id || ':grade', 'nightly:grade', 'nightly', id, 'ended', 'done' "
+        "FROM work_items WHERE kind = 'nightly'"
+    )
+    job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("field_grade") == [A.title]
+    done = await job_of(conn, job)
+    assert (done["state"], done["deferred"]) == ("done", [])
+
+
+async def test_a_paper_the_night_has_yet_to_classify_waits_in_the_reruns_scope(
+    conn: Session, db, models
+):
+    """C has no classification while a nightly is under way: a re-run of Agents over it
+    neither grades it nor counts it, and keeps it for after the night's grade step. The night's
+    classification places C outside Agents, and the re-run still owes it a verdict: once the
+    night's grade step has ended, it grades it (review round 1, items 7 and 8)."""
+    await night_started(conn)
+    job = await rerun(conn, AGENTS.slug, [C.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    waiting = await job_of(conn, job)
+    assert models.sent("field_grade") == [] and waiting["state"] == "running"
+    assert (waiting["deferred"], waiting["counts"].get("grading_failed", 0)) == ([C.id], 0)
+    await classified(conn, C, "interpretability")
+    await night_ended(conn)
+    await work_out(w)
+    assert models.sent("field_grade") == [C.title]
+    assert (await job_of(conn, job))["state"] == "done"
+
+
+async def test_a_chunk_fails_its_own_paper_and_keeps_only_the_one_left_to_the_night(
+    conn: Session, db, models
+):
+    """One chunk over A, classified elsewhere, whose grading fails, and C, which the night
+    under way has yet to classify: A fails for Try again and C alone is kept for after the
+    night's grade step; then the re-run grades C and never asks about A again (review round 2
+    of P3e, item 9)."""
+    await classified(conn, A, "interpretability")
+    await night_started(conn)
+    models.scripted.fits[("field_grade", A.title)] = {"fit": "nowhere"}
+    job = await rerun(conn, AGENTS.slug, [A.id, C.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    tried = models.sent("field_grade")
+    assert A.title in tried and C.title not in tried
+    waiting = await job_of(conn, job)
+    assert (waiting["state"], waiting["deferred"]) == ("running", [C.id])
+    assert waiting["counts"]["grading_failed"] == 1
+    await classified(conn, C, "interpretability")
+    await night_ended(conn)
+    await work_out(w)
+    assert models.sent("field_grade") == [*tried, C.title]
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"]) == ("failed", "grading failed on 1")
+
+
+async def test_a_topic_edited_while_a_paper_waits_for_the_night_fails_the_rerun(
+    conn: Session, db, models
+):
+    """C waits in the re-run's scope for the night's classification, B graded beside it; the
+    topic is edited meanwhile. Once the night's grade step has ended, C would be graded under
+    another version than B, so the job fails and says why (review round 2 of P3e, item 2)."""
+    await classified(conn, B, "interpretability")
+    await night_started(conn)
+    scope = {
+        "topic": AGENTS.slug, "revision": 1, "scopes": ["members"], "papers": [B.id, C.id],
+        "version": AGENTS.version,
+    }  # fmt: skip
+    job = await in_write(conn, jobs_store.create, "rerun", scope, 2, "queued", ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    assert (await job_of(conn, job))["deferred"] == [C.id]
+    await edited(conn, AGENTS, keywords=["tool use"])
+    await classified(conn, C, "interpretability")
+    await night_ended(conn)
+    await work_out(w)
+    failed = await job_of(conn, job)
+    assert (failed["state"], failed["error"]) == (
+        "failed",
+        "the topic was edited since; re-run it from there",
+    )
+    assert models.sent("field_grade") == [B.title]
+
+
+async def test_try_again_after_an_edit_undone_grades_the_scope_from_its_start_once(
+    conn: Session, db, models
+):
+    """The re-run above failed as its topic was edited while C waited for the night; the edit
+    is undone and the owner tries it again. The job starts over from the start of its scope,
+    its list of papers left to the night cleared with its cursor, so each paper is asked once
+    a try: C's grading failing once fails that try on C alone, and the next Try again grades it
+    and ends done, every paper with its verdict (PR #210, round 2 after bot round 1, item 5)."""
+    await classified(conn, B, "interpretability")
+    await night_started(conn)
+    scope = {
+        "topic": AGENTS.slug, "revision": 1, "scopes": ["members"], "papers": [B.id, C.id],
+        "version": AGENTS.version,
+    }  # fmt: skip
+    job = await in_write(conn, jobs_store.create, "rerun", scope, 2, "queued", ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    await edited(conn, AGENTS, keywords=["tool use"])
+    await classified(conn, C, "interpretability")
+    await night_ended(conn)
+    await work_out(w)
+    assert (await job_of(conn, job))["state"] == "failed"
+    assert await edited(conn, AGENTS, keywords=AGENTS.keywords) == AGENTS.version
+
+    async def graded() -> list[str]:
+        found = await rows(
+            conn,
+            "SELECT paper_id FROM verdicts WHERE topic = %s AND topic_version = %s "
+            "ORDER BY paper_id",
+            AGENTS.slug,
+            AGENTS.version,
+        )
+        return [r["paper_id"] for r in found]
+
+    tried = await in_write(conn, jobs_store.move, job, ("failed",), "queued")
+    assert tried is not None and (tried["done"], tried["deferred"]) == (0, [])
+    models.scripted.fits[("field_grade", C.title)] = {"fit": "nowhere"}
+    await step(w)  # its first chunk, C's grading failing
+    del models.scripted.fits[("field_grade", C.title)]
+    await work_out(w)
+    failed = await job_of(conn, job)
+    assert (failed["state"], failed["error"]) == ("failed", "grading failed on 1")
+    assert failed["counts"]["graded"] == 1 and await graded() == [B.id]
+    await in_write(conn, jobs_store.move, job, ("failed",), "queued")
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["graded"]) == ("done", None, 2)
+    assert done["counts"].get("grading_failed", 0) == 0 and await graded() == [B.id, C.id]
+
+
+def rollback_of_deferred() -> str:
+    """The plan's rollback statement for the papers a re-run left to a night (`Rolling back
+    from P3`), as written there."""
+    plan = Path(__file__).parents[1] / "docs" / "plans" / "a3-lanes.md"
+    found = re.search(r"^UPDATE jobs SET done = 0, .*?;$", plan.read_text(), re.M | re.S)
+    assert found is not None
+    return found[0]
+
+
+async def test_the_rollback_rewinds_a_reruns_cursor_to_the_start_of_its_scope(
+    conn: Session, db, models
+):
+    """A re-run over B and A failed B and left A to a started night. Rolled back to the image
+    before P3, whose re-run reads no `deferred`, its cursor goes back to the start of its scope
+    and its failures and list are cleared: its base path grades both and ends done, no failure
+    left (review round 2 of P3e, item 1; round 3, item 8)."""
+    await classified(conn, A, AGENTS.slug)
+    await classified(conn, B, "interpretability")
+    await night_started(conn)
+    models.scripted.fits[("field_grade", B.title)] = {"fit": "nowhere"}
+    job = await rerun(conn, AGENTS.slug, [B.id, A.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    left = await job_of(conn, job)
+    assert (left["deferred"], left["counts"]["grading_failed"]) == ([A.id], 1)
+    await night_ended(conn)
+    await conn.execute(rollback_of_deferred())  # the rollback, as the plan runs it
+    rewound = await job_of(conn, job)
+    assert (rewound["done"], rewound["deferred"]) == (0, [])
+    assert "grading_failed" not in rewound["counts"]
+    del models.scripted.fits[("field_grade", B.title)]
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["graded"]) == ("done", None, 2)
+    assert done["counts"].get("grading_failed", 0) == 0
+
+
+def meanwhile(monkeypatch, action) -> None:
+    """`action` runs as each grading comes back, before it is recorded."""
+    from litwatch import grading  # noqa: PLC0415
+
+    real = grading.grade
+
+    @asynccontextmanager
+    async def graded(*args, **kwargs):
+        async with real(*args, **kwargs) as found:
+
+            async def each():
+                async for g in found:
+                    await action()
+                    yield g
+
+            yield each()
+
+    monkeypatch.setattr(grading, "grade", graded)
+
+
+async def test_a_paper_the_night_takes_on_as_the_rerun_grades_it_is_left_to_the_night(
+    conn: Session, db, models, monkeypatch
+):
+    """A nightly starts and classifies A under Agents while the re-run's grading of A is out:
+    under A's lock the re-run finds A the night's to grade and records nothing, A kept for
+    after the night, so its first verdict and its passes are the night's (review round 1,
+    item 7; of P3e, item 8)."""
+    once = iter([True])
+
+    async def night_takes_it_on() -> None:
+        if next(once, False):
+            await night_started(conn)
+            await classified(conn, A, AGENTS.slug)
+
+    meanwhile(monkeypatch, night_takes_it_on)
+    job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("field_grade") == [A.title]
+    assert await rows(conn, "SELECT 1 FROM verdicts") == []
+    kept = await job_of(conn, job)
+    assert (kept["state"], kept["deferred"]) == ("running", [A.id])
+    assert kept["counts"].get("grading_failed", 0) == 0
+
+
+@pytest.mark.parametrize("then", ["left edited", "edited back"])
+async def test_a_reruns_grading_back_after_its_topic_was_edited_is_dropped_as_stale(
+    conn: Session, db, models, monkeypatch, then
+):
+    """The owner edits Agents while the re-run's grading of A is out: under the taxonomy's lock
+    the re-run finds the topic's live version moved on and records nothing, A counted stale,
+    not failed, so a Process grading under the new version is never replaced by this one
+    (review round 1, item 9). A stays outstanding: the job, made under the version before,
+    fails as edited since; with the topic edited back to that version, its next chunk grades A
+    again (PR #210, the review after bot round 1, item 3)."""
+    edits: list[str] = []
+
+    async def edit() -> None:
+        if not edits:  # the first grading back only
+            edits.append(await edited(conn, AGENTS, depth=Depth.AREA))
+
+    meanwhile(monkeypatch, edit)
+    job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0, version=AGENTS.version)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await step(w)
+    if then == "edited back":
+        assert await edited(conn, AGENTS, depth=AGENTS.depth) == AGENTS.version
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["counts"]["stale"], done["counts"].get("grading_failed", 0)) == (1, 0)
+    if then == "left edited":
+        assert (done["state"], done["error"]) == (
+            "failed",
+            "the topic was edited since; re-run it from there",
+        )
+        assert models.sent("field_grade") == [A.title]
+        assert await rows(conn, "SELECT 1 FROM verdicts") == []
+        return
+    assert (done["state"], done["counts"]["graded"], done["deferred"]) == ("done", 1, [])
+    (verdict,) = await rows(conn, "SELECT topic_version FROM verdicts")
+    assert verdict["topic_version"] == AGENTS.version
+
+
+async def test_a_reruns_gradings_read_their_topic_by_its_key(
+    conn: Session, db, models, monkeypatch
+):
+    """Each grading a re-run records reads its topic's row by its key, as it checks the topic's
+    version and that it is active, not every topic: the list is read only as the taxonomy
+    loads (PR #210, the review after bot round 1, item 5)."""
+    calls: Counter[str] = Counter()
+    real_topics, real_load = taxonomy_store.topics, taxonomy_store.load
+
+    async def topics(unit, status=None):
+        calls["topics"] += 1
+        return await real_topics(unit, status)
+
+    async def load(unit):
+        calls["load"] += 1
+        return await real_load(unit)
+
+    monkeypatch.setattr(taxonomy_store, "topics", topics)
+    monkeypatch.setattr(taxonomy_store, "load", load)
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert (await job_of(conn, job))["counts"]["graded"] == 2
+    assert calls["topics"] == calls["load"] > 0
 
 
 async def test_a_paper_dismissed_before_its_rerun_is_not_counted_as_graded(
@@ -680,55 +1055,13 @@ async def test_a_pass_the_rerun_queues_for_a_paper_being_processed_is_the_owners
     }
 
 
-async def test_no_pass_of_a_rerun_runs_while_a_nightly_is_due_or_running(conn: Session, db, models):
-    job = await focus_rerun(conn, models, ceiling=1.0)
-    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
-    assert await step(w)  # graded; its passes queued
-    await nightly_due(conn)
-    assert not await step(w)  # a nightly is due: no chunk, so no pass
-    assert (await text_pass(conn))["state"] == "awaiting_text"
-
-    # The Deep worker holds the re-run's card while a nightly is due or runs, and makes it after.
-    service = FakeDeep(DONE)
-    assert (
-        await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES) == {}
-    )
-    await nightly_done(conn)
-    nightly = await started(conn, "nightly", None, None, alive=True)
-    assert (
-        await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES) == {}
-    )
-    assert service.requests == []
-    await in_write(conn, runs.finish, nightly)
-    done = await deep_passes.work(db, archive(with_text(A)), make(service), rules=settling.RULES)
-    assert done == {"cards_written": 1} and len(service.requests) == 1
-    assert (await in_read(conn, jobs_store.get, job))[
-        "state"
-    ] == "running"  # its text pass still waits
-
-
-async def test_a_fire_no_process_here_runs_holds_no_rerun_pass_back(conn: Session, db, models):
-    """`serve` stopped with a fire's item pending, and the schedule is off now: `fulltext
-    --deep` (`fires` off) makes the re-run's card, rather than wait for a nightly nothing runs."""
-    await focus_rerun(conn, models, ceiling=1.0)
-    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
-    assert await step(w)  # graded; its passes queued
-    await nightly_due(conn)
-    service = FakeDeep(DONE)
-    done = await deep_passes.work(
-        db, archive(with_text(A)), make(service), rules=settling.RULES, fires=False
-    )
-    assert done == {"cards_written": 1} and len(service.requests) == 1
-
-
 async def test_a_nightly_digest_does_not_wait_for_a_reruns_passes(conn: Session, db, models):
     from litwatch.store import digests  # noqa: PLC0415
 
-    since = datetime.now(UTC)
     await focus_rerun(conn, models, ceiling=1.0)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert (await text_pass(conn))["reason"] == "focus"
-    assert await in_read(conn, digests.waiting_passes, since) == 0
+    assert await in_read(conn, digests.waiting_passes, [A.id]) == 0
 
 
 async def test_a_rerun_with_no_archive_stops_keeping_its_passes_and_a_discarded_one_lets_go(
@@ -819,6 +1152,64 @@ async def test_a_worker_holding_its_most_runs_open_starts_only_process_jobs(
     process = await in_write(conn, jobs_store.create, "process", {"papers": [B.id]}, 1, "queued")
     assert await step(w)
     assert (await job_of(conn, process))["state"] == "done"
+
+
+async def test_a_run_being_opened_for_a_job_is_not_closed_as_one_it_moved_on_from(
+    conn: Session, db, models, monkeypatch
+):
+    """A chunk of another admission looks for the runs this process keeps for jobs that moved
+    on (`_evict`) while a re-run's chunk opens its run, before the job names it: that run is
+    not taken for a stale one, and stays open for the job when its chunk ends."""
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(FakeArchive()))
+    linking, linked = asyncio.Event(), asyncio.Event()
+    link = jobs_store.link
+
+    async def held(*args, **kwargs):
+        linking.set()
+        await linked.wait()
+        return await link(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_store, "link", held)
+    chunk = asyncio.create_task(step(w))
+    await asyncio.wait_for(linking.wait(), 10)
+    await w._evict()  # another admission's chunk, meanwhile
+    linked.set()
+    assert await chunk  # the grading
+    assert job in w.open
+    run = await in_read(conn, runs.get, w.open[job].run.run_id)
+    assert run is not None and run["finished_at"] is None
+
+
+async def test_a_run_whose_job_has_a_chunk_running_here_is_never_evicted(
+    conn: Session, db, models, monkeypatch
+):
+    """A re-run's chunk is grading on the run this process keeps for its job, and the job reads
+    as moved on meanwhile (another process's chunk claimed it, say): a chunk of another kind
+    looking for stale runs (`_evict`) leaves that run open, as the running chunk still records
+    on it ([job-run-evict])."""
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(FakeArchive()))
+    grading, graded = asyncio.Event(), asyncio.Event()
+    grade = steps.grade
+
+    async def held(*args, **kwargs):
+        grading.set()
+        await graded.wait()
+        return await grade(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "grade", held)
+    chunk = asyncio.create_task(step(w))
+    await asyncio.wait_for(grading.wait(), 10)
+    run_id = w.open[job].run.run_id
+    await conn.execute("UPDATE jobs SET run_id = NULL WHERE id = %s", (job,))  # moved on
+    await w._evict()  # another kind's chunk, meanwhile
+    assert job in w.open
+    run = await in_read(conn, runs.get, run_id)
+    assert run is not None and run["finished_at"] is None
+    await conn.execute("UPDATE jobs SET run_id = %s WHERE id = %s", (run_id, job))
+    graded.set()
+    assert await chunk
 
 
 # -- the offer -----------------------------------------------------------------------------------
@@ -961,3 +1352,62 @@ async def test_the_offer_estimates_from_the_roles_calls_and_names_unpriced_model
         offer = (await http.get("/api/jobs/reruns/offer", params=params)).json()
     assert offer["estimate"] == pytest.approx(0.004) and offer["missing"] == []
     assert offer["unpriced"] == ["brief: test-brief"]
+
+
+async def test_a_rerun_whose_papers_were_all_graded_counts_them_graded(conn: Session, db, models):
+    """Every paper of the scope already has a verdict under the topic's version: the re-run
+    grades nothing and is done, the job's counts saying all were graded and none failed, as
+    before its chunks ran on the grade step's Service; its run counts only what it did."""
+    for p in (A, B):
+        await graded_before(conn, p, AGENTS.slug, AGENTS.version)
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    done = await in_read(conn, jobs_store.get, job)
+    assert done is not None and models.sent("judge") == []
+    assert (done["state"], done["counts"]) == ("done", {"graded": 2, "grading_failed": 0})
+    (run,) = await rows(conn, "SELECT counts FROM runs WHERE job_id = %s", job)
+    assert {k: v for k, v in run["counts"].items() if k != "calls"} == {"grading_failed": 0}
+
+
+async def test_a_reruns_text_passes_go_through_the_text_pass_steps_service(
+    conn: Session, db, models, monkeypatch
+):
+    """D3: a re-run's chunk works its text passes through the same text-pass step Service as
+    the nightly, on its own scope (its job) and run, under its ceiling (review round 2, finding
+    13)."""
+    await analysed(conn, "incremental", A.id)
+    job = await focus_rerun(conn, models, ceiling=1.0)
+    service, scopes = steps.text_passes, []
+
+    async def watched(*args, **kwargs):
+        scopes.append((kwargs.get("job"), kwargs.get("night"), args[2].gateway.ceiling))
+        return await service(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "text_passes", watched)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A))))
+    assert (await text_pass(conn))["state"] == "done"
+    assert scopes and all(j == job and n is None and c is not None for j, n, c in scopes)
+
+
+async def test_a_reruns_coverage_check_and_cursor_are_under_its_chunks_paper_locks(
+    conn: Session, db, models, monkeypatch
+):
+    """The re-run's chunk reads what it left ungraded and moves its cursor in one write unit
+    under the chunk's papers' locks, so a revision intake commits meanwhile is seen or settles
+    after (review round 1 of the cap, item 9)."""
+    await analysed(conn, "incremental", A.id)
+    await focus_rerun(conn, models, ceiling=1.0)
+    ungraded, held = verdicts_store.ungraded_under, []
+
+    async def under_locks(unit, *args, **kwargs):
+        found = (
+            "SELECT count(*) AS n FROM pg_locks "
+            "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+        )
+        if unit.name.startswith("re-run"):  # the chunk's check, not the grade step's own
+            held.append((await (await unit.execute(found)).fetchone())["n"])
+        return await ungraded(unit, *args, **kwargs)
+
+    monkeypatch.setattr(verdicts_store, "ungraded_under", under_locks)
+    assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert held and all(n > 0 for n in held)

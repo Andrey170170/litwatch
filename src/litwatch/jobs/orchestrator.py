@@ -34,12 +34,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from litwatch.core.work import NEVER, Child, Outcome, Waited, WorkClass, WorkItem
-from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, WriteUnit
-from litwatch.gates.work import Settled, failure, retryable
+from litwatch.gates.database import DatabaseGate, LeaseLostError, Named, TaxonomyLock, WriteUnit
+from litwatch.gates.work import Settled, TryAgain, failure, retryable
 from litwatch.store import runs
 from litwatch.store import work as queue
 
@@ -48,7 +49,8 @@ log = logging.getLogger(__name__)
 
 class Wait(Exception):  # noqa: N818 - the end of a turn, not an error
     """A turn reached a wait still open: it ends, and its parent waits, pending with no lease,
-    until its children end or `until`, the wait's deadline (None: no deadline)."""
+    until its children end or `until`, the wait's deadline (None: no deadline); a body raises it
+    itself to look again at `until` (the nightly's digests' wait, `jobs.nightly._waited`)."""
 
     def __init__(self, until: datetime | None) -> None:
         super().__init__("waits for its children" if until is None else f"waits until {until}")
@@ -59,7 +61,7 @@ class Turn:
     """One turn of a parent (`item`), in the unit (`unit`) that holds its row and ends it, so no
     other unit ends a child of it meanwhile. Its steps' children are read as it begins, each it
     submits added; a wait and its children are read when the wait is reached, so what the turn
-    itself did before (a child it ended, `store.work.done_elsewhere`; one it adopted) is seen."""
+    itself did before (a child it ended, `store.work.done_elsewhere`) is seen."""
 
     def __init__(
         self, unit: WriteUnit, item: WorkItem, children: Sequence[Child], run_id: int | None
@@ -68,6 +70,7 @@ class Turn:
         prefix = f"{item.id}:"
         self._steps = {c.key.removeprefix(prefix): c for c in children if c.key.startswith(prefix)}
         self._run_id = run_id
+        self._fixed: dict[str, Any] = {}
 
     @property
     def run_id(self) -> int | None:
@@ -76,8 +79,26 @@ class Turn:
 
     @classmethod
     async def begin(cls, unit: WriteUnit, item: WorkItem) -> Turn:
-        run_id = await queue.lock_parent(unit, item)
+        """The turn of `item`, its row locked: its owner's cancel as the row stands then, not
+        as the claim read it (one committed between the two is this turn's to act on)."""
+        run_id, cancel_asked = await queue.lock_parent(unit, item)
+        item = replace(item, cancel_asked=cancel_asked)
         return cls(unit, item, await queue.children(unit, item.id), run_id)
+
+    async def children(self) -> list[Child]:
+        """The parent's children as they stand, read now under the parent's lock."""
+        return await queue.children(self.unit, self.item.id)
+
+    async def fixed(self, name: str, compute: Callable[[], Awaitable[Any]]) -> Any:
+        """The parent's input `name`, as its first turn to ask fixed it: computed then (from
+        the clock and what this turn's unit reads, say), and kept in its scope, written in this
+        turn's unit, so every later turn, a replay included, reads the same value."""
+        if name in self.item.scope:
+            return self.item.scope[name]
+        if name not in self._fixed:
+            self._fixed[name] = await compute()
+            await queue.merge_scope(self.unit, self.item.id, {name: self._fixed[name]})
+        return self._fixed[name]
 
     async def submit(self, name: str, scope: dict[str, Any], *, work: WorkClass) -> Child:
         """The child of step `name`, of class `work`, as it stood when the turn began:
@@ -163,9 +184,15 @@ type Finish = Callable[[Turn, Exception], Awaitable[None]]
 class OrchestratorWorker:
     """Runs a parent's turns by `body`, which returns the parent's result once it is done. Each
     turn's unit opens with `locks` (`DatabaseGate.write`): those what the last turn writes with
-    the parent's end needs (the nightly's release of its `tonight` jobs). A turn that fails for
-    good ends the parent failed, after `finish` (when given) has written what that end needs
-    (closing its run, releasing those jobs), in one unit of its own opened with `locks`."""
+    the parent's end needs (the nightly's release of its `tonight` jobs), and the taxonomy lock
+    when `taxonomy` says (a turn that reads the topics: the nightly's digests' wait). A turn
+    that fails for good ends the parent failed, after `finish` (when given) has written what
+    that end needs (closing its run, releasing those jobs), in one unit of its own opened with
+    the same locks. A parent
+    whose owner asked to cancel it (the CLI's nightly, `store.work.cancel`) ends failed
+    (`CANCELLED`) in a turn that finds none of its steps running (`store.work.retire_steps`:
+    those pending end unstarted, those running were asked to stop, and their ends wake it),
+    after `cancel`, which closes what it opened and returns its result."""
 
     def __init__(
         self,
@@ -173,9 +200,12 @@ class OrchestratorWorker:
         body: Body,
         *,
         locks: Iterable[Named] = (),
+        taxonomy: TaxonomyLock | None = None,
         finish: Finish | None = None,
+        cancel: Body | None = None,
     ) -> None:
-        self.db, self.body, self.locks, self.finish = db, body, tuple(locks), finish
+        self.db, self.body, self.locks = db, body, tuple(locks)
+        self.taxonomy, self.finish, self.cancel = taxonomy, finish, cancel
 
     async def __call__(self, item: WorkItem) -> Settled:
         try:
@@ -187,30 +217,49 @@ class OrchestratorWorker:
         return Settled()
 
     async def _turn(self, item: WorkItem) -> None:
-        async with self.db.write(f"{item.kind}: turn", locks=self.locks) as unit:
+        async with self.db.write(
+            f"{item.kind}: turn", taxonomy=self.taxonomy, locks=self.locks
+        ) as unit:
             turn = await Turn.begin(unit, item)
+            item = turn.item  # its cancel as read under its lock, which `again` compares
             try:
-                result = await self.body(turn)
+                if item.cancel_asked is not None:
+                    if await queue.retire_steps(unit, item.id):  # its steps running stop first
+                        raise Wait(None)
+                    cancelled = None if self.cancel is None else await self.cancel(turn)
+                    result, outcome, error = cancelled, Outcome.FAILED, queue.CANCELLED
+                else:
+                    result, outcome, error = await self.body(turn), Outcome.DONE, None
             except Wait as wait:
                 until = NEVER if wait.until is None else wait.until
                 settled = await queue.again(unit, item, until, in_turn=True)
             else:
-                settled = await queue.end(unit, item, Outcome.DONE, result=result, in_turn=True)
+                settled = await queue.end(
+                    unit, item, outcome, error=error, result=result, in_turn=True
+                )
             if not settled:
                 raise LeaseLostError(f"turn of work item {item.id}: its lease is lost")
 
     async def _fail(self, item: WorkItem, error: Exception) -> None:
-        """End the parent failed by `error`, its turn rolled back, after `finish`. An error
-        here goes to the gate as the Worker's, which ends the parent failed by it alone, or
-        tries the turn again when it is `retryable`."""
+        """End the parent failed by `error`, its turn rolled back, after `finish`. A `finish`
+        that fails leaves the parent open: the gate tries its turn again with a growing delay
+        (`TryAgain`), so what that end must write (a run's close, jobs held back) is never
+        dropped. A retryable error, or a lost lease, goes to the gate as the Worker's."""
         log.error("work: %s %s (item %s) failed", item.kind, item.key, item.id, exc_info=error)
         failed, spent = failure(error)
-        async with self.db.write(f"{item.kind}: failed", locks=self.locks) as unit:
-            turn = await Turn.begin(unit, item)
-            if self.finish is not None:
-                await self.finish(turn, error)
-            ended = await queue.end(
-                unit, item, Outcome.FAILED, error=failed, cost=spent, in_turn=True
-            )
-            if not ended:
-                raise LeaseLostError(f"end of work item {item.id}: its lease is lost")
+        try:
+            async with self.db.write(
+                f"{item.kind}: failed", taxonomy=self.taxonomy, locks=self.locks
+            ) as unit:
+                turn = await Turn.begin(unit, item)
+                if self.finish is not None:
+                    await self.finish(turn, error)
+                ended = await queue.end(
+                    unit, item, Outcome.FAILED, error=failed, cost=spent, in_turn=True
+                )
+                if not ended:
+                    raise LeaseLostError(f"end of work item {item.id}: its lease is lost")
+        except Exception as finishing:
+            if isinstance(finishing, LeaseLostError) or retryable(finishing):
+                raise
+            raise TryAgain(f"{item.kind}: its failed end did not commit") from finishing

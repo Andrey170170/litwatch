@@ -8,13 +8,14 @@ import functools
 import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import httpx
 import pytest
 
 from litwatch import fulltext
 from litwatch.api import create_app
-from litwatch.archive import URGENT, PaperText, PdfText
+from litwatch.archive import URGENT, ArchiveClient, PaperText, PdfText
 from litwatch.config import Config, Models, RoleConfig
 from litwatch.core import (
     FAILED_RUNS,
@@ -50,7 +51,6 @@ from litwatch.gates.database import LOCKS
 from litwatch.gates.work import WorkGate
 from litwatch.intake import batch
 from litwatch.jobs import nightly
-from litwatch.jobs.context import model_run
 from litwatch.llm import ProviderError
 from litwatch.store import analyses as analyses_store
 from litwatch.store import digests as digests_store
@@ -81,10 +81,10 @@ from tests.briefs import (
 from tests.conftest import FAITH, INTERP, TREE, gate_on, paper
 from tests.deep_service import DONE, make
 from tests.fakes import scripted_gate
-from tests.fakes_http import FakeArchive, FakeDeep
+from tests.fakes_http import FakeArchive, FakeDeep, mock
 from tests.scripted import refusal
 from tests.sessions import Bridge, Session, in_read, in_write
-from tests.working import QUIET, WAIT, items_of, serving, until
+from tests.working import QUIET, WAIT, items_of, nightly_run, serving, until
 
 
 @pytest.fixture
@@ -284,6 +284,41 @@ async def test_a_pass_awaits_its_text_then_writes_brief_gist_and_weight(db: Sess
     assert written[1]["source"] == "full_text"
     run = await (await db.execute("SELECT * FROM runs WHERE kind = 'fulltext'")).fetchone()
     assert run["counts"]["briefs_written"] == 1 and run["finished_at"] is not None
+
+
+@pytest.mark.parametrize("meanwhile", ["classified again", "no longer classified"])
+async def test_a_weight_judged_against_an_area_the_revision_no_longer_has_is_not_stored(
+    db: Session, meanwhile
+):
+    """P's pass claimed with Interpretability its area; while it reads the text, its revision
+    is classified again under Agents, or its classification is gone (a revision not
+    classified yet). The Brief and the Gist are stored, but not the Weight, judged against an
+    area that is not the revision's (PR #210, round 2 after bot round 1, item 1)."""
+    await graded(db, "related")  # no Weight yet
+    fake, writer, changed = ready(FakeArchive()), Writer(), []
+
+    async def reading(request: httpx.Request) -> httpx.Response:
+        if not changed:  # claimed, not recorded yet
+            if meanwhile == "classified again":
+                await db.execute(
+                    "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+                    "primary_class, model) VALUES (%s, 1, 'y', 'agents', 'm')",
+                    (P.id,),
+                )
+            else:
+                await db.execute("DELETE FROM classifications")
+            changed.append(True)
+        return fake.handle(request)
+
+    texts = ArchiveClient("http://archive.test", "archive-token", http=mock(reading))
+    async with gate_on(db) as gate:
+        done = await fulltext.work(gate, CONFIG, texts, models=writer.gate(CONFIG))
+    assert done == {"briefs_written": 1} and changed == [True]
+    (asked,) = writer.asked
+    assert "Area: Interpretability" in asked
+    (b,) = await (await db.execute("SELECT text FROM briefs")).fetchall()
+    assert b["text"] == BRIEF and await current_gist(db) == GIST
+    assert await (await db.execute("SELECT * FROM weights")).fetchall() == []
 
 
 async def test_an_abstract_gist_written_later_does_not_replace_the_full_texts(db: Session):
@@ -500,18 +535,22 @@ async def test_a_pass_awaiting_text_over_a_week_waits_for_the_owner(db: Session)
 async def test_the_nightly_run_retries_failed_passes_and_works_the_queue(
     db: Session, gate, monkeypatch
 ):
+    """The night's retry sweep makes the failed pass ready, counted on the night's run; its
+    item, queue work, tries it on a `fulltext` run of its own (docs/plans/a3-lanes.md, D2)."""
     await analysed(db, "solid")  # nothing left for the night's other steps
     await graded(db, "central")
     await db.execute(
         "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1 WHERE kind <> 'deep'"
     )
-    fake = ready(FakeArchive())
+    fake, writer = ready(FakeArchive()), Writer()
     monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
-    run_id = await nightly.run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
+    run_id = await nightly_run(gate, CONFIG, fetch=False, models=writer.gate(CONFIG))
+    async with serving(WorkGate(gate), workers(gate, fake, writer)):  # queued before the night
+        await until(lambda: state_is(db, "done"), "the retried pass")
     counts = (await in_read(db, runs.get, run_id))["counts"]
-    assert (counts["fulltext_retried"], counts["briefs_written"]) == (1, 1)
-    assert counts["calls"]["brief"]["calls"] == 1  # on the nightly run
-    assert (await passes(db))[0]["state"] == "done"
+    assert counts["fulltext_retried"] == 1 and "briefs_written" not in counts
+    (own,) = await (await db.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")).fetchall()
+    assert own["counts"]["briefs_written"] == 1 and own["counts"]["calls"]["brief"]["calls"] == 1
 
 
 async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db: Session):
@@ -527,6 +566,39 @@ async def test_failed_passes_are_retried_only_after_a_taxonomy_save_in_flight(db
             await asyncio.sleep(0.3)
             assert not retry.done()  # taxonomy first, as every settle: no deadlock
         assert await retry == 1
+
+
+async def test_batched_waves_on_one_archive_read_at_most_its_concurrency_at_once(monkeypatch):
+    """Each pass's item works a wave of one, a night's many at once while they wait on its
+    batches outside the lane's slots: their reads on one archive share its bound
+    (`CONCURRENCY`), not one bound each (docs/plans/a3-lanes.md, D2: archive reads stay
+    bounded)."""
+    reading, most = 0, 0
+
+    async def read(archive, c):
+        nonlocal reading, most
+        reading += 1
+        most = max(most, reading)
+        await asyncio.sleep(0.02)
+        reading -= 1
+        return fulltext.Attempt(c)
+
+    async def wanted(*_args) -> None:
+        return None
+
+    async def unrecorded(*_args) -> bool:
+        return False
+
+    monkeypatch.setattr(fulltext, "read", read)
+    monkeypatch.setattr(fulltext, "still_wanted", wanted)
+    monkeypatch.setattr(fulltext, "record_in_change", unrecorded)
+    shared = archive(FakeArchive())
+    claimed = cast(Any, [object()] * fulltext.CONCURRENCY)
+    waves = [
+        fulltext.wave(cast(Any, None), CONFIG, shared, claimed, batched=True) for _ in range(3)
+    ]
+    await asyncio.gather(*waves)
+    assert most == fulltext.CONCURRENCY
 
 
 # -- the backstop: the database, not the triggers, decides -----------------------------------------
@@ -637,7 +709,7 @@ async def test_a_paper_that_came_to_qualify_by_no_trigger_gets_its_pass_on_the_n
     await in_write(db, verdicts.add, found)  # and no settle
     assert await passes(db) == []
     monkeypatch.setattr(fulltext, "archive_for", lambda config: None)  # queued, not worked
-    await nightly.run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
+    await nightly_run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
     (row,) = await passes(db)
     assert (row["kind"], row["reason"], row["state"]) == ("brief", "focus", "awaiting_text")
 
@@ -666,7 +738,7 @@ async def test_the_nightly_reconcile_is_not_cut_short_by_the_limit(db: Session, 
     )
     await in_write(db, verdicts.add, found)  # and no settle
     monkeypatch.setattr(fulltext, "archive_for", lambda config: None)
-    await nightly.run(gate, CONFIG, fetch=False, limit=1, models=Writer().gate(CONFIG))
+    await nightly_run(gate, CONFIG, fetch=False, limit=1, models=Writer().gate(CONFIG))
     (row,) = await (
         await db.execute(
             "SELECT * FROM fulltext_passes WHERE paper_id = %s AND kind <> 'deep'", (other.id,)
@@ -787,9 +859,11 @@ async def item_ended(conn: Session, pass_id: int) -> bool:
     return [i["state"] for i in await items_of(conn, "fulltext", str(pass_id))] == ["ended"]
 
 
-# A claim abandoned in these tests holds for an hour, so the gate's first look always finds it
-# live however long startup takes; the tests then end it by SQL (`lapse`) rather than wait.
-ABANDONED = timedelta(hours=1)
+# A claim abandoned in these tests holds for a worker's lease (half an hour), so the gate's
+# first look always finds it live however long startup takes; the tests then end it by SQL
+# (`lapse`) rather than wait. A longer claim is a batching item's, which the pass's own item
+# takes over (`store.fulltext.decide`).
+ABANDONED = LEASE
 
 
 async def deferred(conn: Session, pass_id: int, until_: datetime) -> bool:
@@ -968,7 +1042,12 @@ async def test_a_paper_brought_back_after_a_withdrawal_has_its_open_pass_run_aga
     v2 = {"version": 2, "date": "2026-10-21T06:28:10+00:00", "size": "0kb", "source_type": "I"}
     v3 = {"version": 3, "date": "2026-11-02T09:00:00+00:00", "size": "430kb"}
     pulled = P.model_copy(update={"version": 2, "version_history": [v1, v2]})
+    # A try gave it back for normal calls: its attempt goes on, in flight for the drain.
+    await db.execute("UPDATE fulltext_passes SET state = 'ready', attempt_at = now()")
     await batch.store(gate, [pulled], source="oai", rules=settling.RULES)
+    # The withdrawal ended that attempt: the item it gets back begins a new one.
+    found = await db.execute("SELECT attempt_at FROM fulltext_passes")
+    assert (await found.fetchone())["attempt_at"] is None
     # While it was withdrawn no claim took the pass: its item ended with nothing to do.
     await db.execute("UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now()")
     back = P.model_copy(update={"version": 3, "version_history": [v1, v2, v3]})
@@ -1051,7 +1130,7 @@ async def test_any_four_due_text_passes_run_at_once_whatever_their_ids(db: Sessi
         )
         await in_write(db, fulltext_store.submit, pass_id)
     work_gate = WorkGate(gate)
-    taken = [await work_gate._take([fulltext_store.TEXT_WORK]) for _ in range(TEXT_WAVE + 1)]
+    taken = [await work_gate._take([fulltext_store.TEXT_WORK], {}) for _ in range(TEXT_WAVE + 1)]
     assert [int(t[0].key) for t in taken if t] == ids[:TEXT_WAVE]
     assert taken[-1] is None
 
@@ -1247,44 +1326,6 @@ async def test_serve_runs_text_and_deep_passes_as_its_work_items(db: Session, mo
         assert [i["outcome"] for i in await items_of(db, kind, str(pass_id))] == ["done"]
 
 
-async def test_a_nightly_beside_the_gate_takes_over_an_abandoned_pass_and_works_it_once(
-    db: Session, gate, monkeypatch
-):
-    await graded(db, "central")
-    (row,) = await passes(db)
-    async with gate_on(db) as dead, dead.write("claim and die") as unit:
-        (taken,) = await fulltext_store.claim(unit, ABANDONED, 1, pass_id=row["id"])
-    fake, writer = ready(FakeArchive()), Writer()
-    monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
-
-    async def looked_again() -> bool:
-        (item,) = await items_of(db, "fulltext", str(row["id"]))
-        return item["attempts"] >= 2 and item["state"] == "pending"
-
-    async with serving(WorkGate(gate, poll=0.1), workers(gate, fake, writer)):
-        async with gate.held("run"):  # a nightly runs, as the scheduler starts it in `serve`
-            await until(
-                lambda: deferred(db, row["id"], taken.lease_until), "the item finds it held"
-            )
-            await lapse(db, row["id"])
-            # Due again, the item looks once more, and leaves it to the nightly that runs: its
-            # look holds the pass's row a moment, which the nightly's claim would skip.
-            await until(looked_again, "the item looks again, and waits")
-            async with model_run(gate, "nightly", models=writer.gate(CONFIG)) as run:
-                done = await nightly.text_passes(gate, CONFIG, run, None)
-        assert done == {"briefs_written": 1}  # taken over by the nightly
-        # The item waited for whatever held its pass when it last looked (the nightly's claim,
-        # perhaps, for hours): the nightly's write retired it. One deciding as that write
-        # commits looks once more, and finds the pass done.
-
-        async def all_ended() -> bool:
-            items = await items_of(db, "fulltext", str(row["id"]))
-            return all(i["state"] == "ended" for i in items)
-
-        await until(all_ended, "the item ends with its pass done")
-    assert await state_is(db, "done") and len(writer.asked) == 1  # one model call, not two
-
-
 async def test_serve_takes_over_a_pass_claimed_before_it_had_an_item_once_the_claim_lapses(
     db: Session, monkeypatch
 ):
@@ -1311,10 +1352,12 @@ async def test_serve_takes_over_a_pass_claimed_before_it_had_an_item_once_the_cl
 async def test_a_pass_finished_inline_as_its_item_decides_to_wait_leaves_it_no_wait(
     db: Session, gate
 ):
+    """Another wave (`litwatch fulltext`'s) claims the pass and finishes it while its item,
+    finding it held, decides to wait."""
     await graded(db, "central")
     (row,) = await passes(db)
-    async with gate_on(db) as nightly_, nightly_.write("the nightly claims it") as unit:
-        (c,) = await fulltext_store.claim(unit, timedelta(hours=1), 1, pass_id=row["id"])
+    async with gate_on(db) as other, other.write("another wave claims it") as unit:
+        (c,) = await fulltext_store.claim(unit, LEASE, 1, pass_id=row["id"])
     decided, finished = asyncio.Event(), asyncio.Event()
     fake, writer = ready(FakeArchive()), Writer()
     worker = workers(gate, fake, writer)["fulltext"]
@@ -1333,13 +1376,13 @@ async def test_a_pass_finished_inline_as_its_item_decides_to_wait_leaves_it_no_w
         return decided.is_set()
 
     async with serving(WorkGate(gate), {"fulltext": Blocked()}):
-        await until(held, "the item finds the pass held for an hour")
-        # The nightly works it inline meanwhile: its write wants the running item again.
+        await until(held, "the item finds the pass held for half an hour")
+        # The other wave works it meanwhile: its write wants the running item again.
         done = await fulltext.wave(
             gate, CONFIG, archive(fake), [c], run=None, models=writer.gate(CONFIG)
         )
         assert done["briefs_written"] == 1
-        finished.set()  # the Worker says Later, at the claim's end, an hour away
+        finished.set()  # the Worker says Later, at the claim's end, half an hour away
 
         async def all_ended() -> bool:
             items = await items_of(db, "fulltext", str(row["id"]))
@@ -1349,7 +1392,7 @@ async def test_a_pass_finished_inline_as_its_item_decides_to_wait_leaves_it_no_w
     assert await state_is(db, "done") and len(writer.asked) == 1
     items = await items_of(db, "fulltext", str(row["id"]))
     assert {i["outcome"] for i in items} == {"done"}
-    assert all(i["not_before"] < c.lease_until - timedelta(minutes=50) for i in items)
+    assert all(i["not_before"] < c.lease_until - timedelta(minutes=20) for i in items)
 
 
 # -- revisions -------------------------------------------------------------------------------------
@@ -1368,7 +1411,8 @@ async def test_a_new_arxiv_version_is_read_again_by_the_next_nightly_run(
     assert await in_read(db, fulltext_store.outdated) == [P.id]
     fake = ready(FakeArchive(), version=2)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: archive(fake))
-    await nightly.run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
+    monkeypatch.setattr(nightly, "WAIT_TICK", timedelta(milliseconds=200))  # it waits for it
+    await nightly_run(gate, CONFIG, fetch=False, models=Writer().gate(CONFIG))
     old, new = await passes(db)
     assert (old["arxiv_version"], new["state"], new["paper_revision"], new["arxiv_version"]) == (
         1,

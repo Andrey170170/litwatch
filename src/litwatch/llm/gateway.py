@@ -415,6 +415,16 @@ class ModelGate:
                 lapse = min(r["live_until"] for r in held) - datetime.now(UTC)
                 await asyncio.sleep(max(RECHECK_SECONDS, lapse.total_seconds() + 0.5))
 
+    @property
+    def can_batch(self) -> bool:
+        """Whether some provider of the gate batches: calls under a deadline ahead batch."""
+        return any(isinstance(p, BatchProvider) for p in self.providers.values())
+
+    def role_batches(self, role: str) -> bool:
+        """Whether the calls of `role` batch under a deadline ahead: its provider batches (its
+        fallbacks are batched as its model is, `_batchable`)."""
+        return isinstance(self.providers.get(self.models.role(role).provider), BatchProvider)
+
     async def settle(self, deadline: datetime) -> None:
         """Wait until the batches of calls with `deadline` are read or given up on."""
         for (_, until), batcher in list(self._batchers.items()):
@@ -473,8 +483,7 @@ class Gateway:
         deadline = context.current().deadline
         if deadline is None or self.journal is None or not self.journal.observes:
             return None
-        batches = any(isinstance(p, BatchProvider) for p in self.providers.values())
-        return deadline if batches and self.gate.now() < deadline else None
+        return deadline if self.gate.can_batch and self.gate.now() < deadline else None
 
     @property
     def batching(self) -> bool:
@@ -541,6 +550,8 @@ class Gateway:
         it, with what it reserved, and `failed` told of each attempt that failed and is tried
         again, with what it was charged (`_failure_usage`), as the last one's `CallError`
         carries it."""
+        if not context.current().normal:
+            raise context.NeedsAdmission(f"a normal call for role {role_name!r}")
         provider = self._provider(role)
         bound = self.ceiling  # the work context's, for every attempt of this call
         role, limits = self._limits(bound, role, request)

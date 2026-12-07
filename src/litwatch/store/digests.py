@@ -11,6 +11,7 @@ is due as updated by rules of its own (`due_updated`), found the same way."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal, overload
@@ -277,12 +278,15 @@ async def due(
     period: DigestPeriod,
     last: date,
     runs: int,
+    *,
+    ready: bool = True,
 ) -> list[Due]:
     """The papers due for the topic's digest of `period` whose listing is on or before `last`
     (the digest's day, or its week's Sunday), rarest first: for Focus, those graded there at
     Fit central or related; for Area and Field, the subtree's members that grading has finished
     for, and for Area not one graded must read from its abstract while its Weight re-check is
-    still to finish (`_RECHECKING`). `runs` is how many failed runs make a step terminal."""
+    still to finish (`_RECHECKING`), unless not `ready` (the digests' wait reads the papers
+    whose re-checks it waits for). `runs` is how many failed runs make a step terminal."""
     which = f"p.announced BETWEEN %(first)s AND %(last)s AND NOT {_COVERED}"
     params = _params(tree, topic, runs) | {
         "period": period.value,
@@ -293,18 +297,21 @@ async def due(
         query = _focus(which)
     else:
         gates = f"AND {_GRADED}"
-        if topic.depth == Depth.AREA:
+        if topic.depth == Depth.AREA and ready:
             gates += f" AND NOT (s.grade IS NOT DISTINCT FROM 'must_read' AND {_RECHECKING})"
         query = _subtree(which, gates)
     return _rows(await (await unit.execute(query, params)).fetchall())
 
 
-async def of_week(unit: ReadUnit, tree: Taxonomy, topic: Topic, monday: date) -> list[Due]:
+async def of_week(
+    unit: ReadUnit, tree: Taxonomy, topic: Topic, monday: date, through: date | None = None
+) -> list[Due]:
     """What the weekly digest of a topic with daily digests covers, rarest first: the papers
-    announced by the week's Sunday that its published daily digests covered, up to the
-    Monday after (written the same night, before the weekly), and no weekly digest of it has,
-    as they stand now and still eligible. A paper that became due late in the week is in it;
-    one whose daily digest failed until after it is in the next."""
+    announced by the week's Sunday that its published daily digests covered, up to the day it
+    is written (`through`; the Monday after when not given, its daily written the same night,
+    before the weekly; a later day for a weekly a withheld night left, D8), and no weekly digest
+    of it has, as they stand now and still eligible. A paper that became due late in the week
+    is in it; one whose daily digest failed until after it is in the next."""
     sunday = monday + timedelta(days=6)
     which = f"""p.announced BETWEEN %(first)s AND %(sunday)s AND NOT {_COVERED} AND EXISTS (
         SELECT 1 FROM digest_papers dp JOIN digests d ON d.id = dp.digest_id
@@ -314,7 +321,7 @@ async def of_week(unit: ReadUnit, tree: Taxonomy, topic: Topic, monday: date) ->
         "period": DigestPeriod.WEEK.value,
         "first": sunday - DUE_WINDOW,
         "sunday": sunday,
-        "after": sunday + timedelta(days=1),
+        "after": max(through or sunday, sunday + timedelta(days=1)),
     }
     query = _focus(which) if topic.depth == Depth.FOCUS else _subtree(which, "")
     return _rows(await (await unit.execute(query, params)).fetchall())
@@ -328,6 +335,9 @@ async def due_updated(
     last: date,
     runs: int,
     week: date | None = None,
+    through: date | None = None,
+    *,
+    ready: bool = True,
 ) -> list[Due]:
     """The old papers due for the topic's digest of `period` as updated (digests.md, updated
     papers), by grade, then rarity, then newest first out, each with its newest version: one
@@ -339,9 +349,11 @@ async def due_updated(
     shown as new by a published digest of the topic, nor as updated by one of `period`. A Focus
     or Area weekly gives its `week`'s Monday: it takes the versions listed that week, and
     recaps, at the version they listed, the papers its published dailies listed as updated, up
-    to the Monday after, still eligible, whatever version has come since."""
+    to the day it is written (`through`, as `of_week` reads it), still eligible, whatever version
+    has come since. Not `ready`: an Area's papers whose re-check is still to finish too, as
+    `due` gives them."""
     first = last - DUE_WINDOW
-    recapped = {} if week is None else await _listed_updated(unit, topic.slug, week)
+    recapped = {} if week is None else await _listed_updated(unit, topic.slug, week, through)
     # A listing day comes one to four days after its submission's US Eastern date
     # (`listing_day`): these bounds hold every submission that can list in the window.
     which = f"""((nv.submitted >= %(since)s AND nv.submitted < %(until)s
@@ -365,7 +377,7 @@ async def due_updated(
             WHERE v.paper_id = p.id AND v.topic = g.topic AND v.paper_revision = p.revision
             ORDER BY v.recorded_at DESC, v.id DESC LIMIT 1),
             coalesce(r.weight, '{NO_WEIGHT.value}')) IN {_MUST_READ}"""
-        if topic.depth == Depth.AREA:
+        if topic.depth == Depth.AREA and ready:
             gates += f" AND NOT {_RECHECKING}"
         query = _subtree(which, gates, updated=True)
     found = []
@@ -382,10 +394,13 @@ async def due_updated(
     return found
 
 
-async def _listed_updated(unit: ReadUnit, topic: str, monday: date) -> dict[str, int]:
+async def _listed_updated(
+    unit: ReadUnit, topic: str, monday: date, through: date | None = None
+) -> dict[str, int]:
     """The papers the topic's published daily digests listed as updated, each with the version
-    listed, up to the Monday after the week from `monday` (written the same night, before the
-    weekly), less a version of that Monday's own listing: it is the next week's."""
+    listed, up to the day the weekly of the week from `monday` is written (`through`; the Monday
+    after when not given, written the same night, before the weekly), less a version listed
+    after the week's Sunday: it is the next week's."""
     after = monday + timedelta(days=7)
     rows = await (
         await unit.execute(
@@ -399,7 +414,7 @@ async def _listed_updated(unit: ReadUnit, topic: str, monday: date) -> dict[str,
                 FROM digest_papers dp JOIN digests d ON d.id = dp.digest_id
                 WHERE d.topic = %s AND d.period = 'day' AND d.state IN {_PUBLISHED}
                   AND d.day <= %s AND dp.role = 'updated'""",
-            (topic, after),
+            (topic, max(through or after, after)),
         )
     ).fetchall()
     found: dict[str, int] = {}
@@ -712,20 +727,31 @@ async def get(unit: ReadUnit, digest_id: int, *, lock: bool = False) -> dict[str
     ).fetchone()
 
 
-async def waiting_passes(unit: ReadUnit, since: datetime) -> int:
-    """The Briefs and Weight re-checks queued since `since` (by a Focus or an Area topic) that a
-    digest waits for: still to run on their paper's current text, the paper not dismissed. One
-    that failed in this run, or is terminal, waits no longer; nor does a re-run's, which only
-    its job works."""
+async def waiting_passes(
+    unit: ReadUnit, paper_ids: Sequence[str], *, running_by: datetime | None = None
+) -> int:
+    """The Briefs and Weight re-checks (by a Focus or an Area topic) of `paper_ids` that a digest
+    waits for, whenever they were queued: still to run on their paper's current text (ready,
+    running, or awaiting it short of the wait after which it is the owner's), the paper not
+    dismissed; with `running_by`, only those whose attempt began by then (`attempt_at`, kept as
+    it is taken over and as it is given back for normal calls, `ready`; else its claim's time,
+    for one an earlier image claimed), until it ends. One that failed, or is terminal, waits no
+    longer; nor does a re-run's, which only its job works."""
     row = await (
         await unit.execute(
             "SELECT count(*) AS n FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
-            "WHERE f.kind <> 'deep' AND f.reason IN ('focus', 'area') AND f.queued_at >= %s "
+            "WHERE f.paper_id = ANY(%(ids)s) AND f.kind <> 'deep' "
+            "AND f.reason IN ('focus', 'area') "
             "AND f.paper_revision = p.revision AND NOT p.dropped AND f.job_id IS NULL "
-            "AND f.state IN ('awaiting_text', 'ready', 'running')",
-            (since,),
+            "AND (f.state IN ('ready', 'running') "
+            "OR (f.state = 'awaiting_text' AND f.queued_at >= now() - %(long)s)) "
+            "AND (%(by)s::timestamptz IS NULL OR ((f.state = 'running' "
+            "OR (f.state = 'ready' AND f.attempt_at IS NOT NULL)) "
+            "AND coalesce(f.attempt_at, f.tried_at) <= %(by)s))",
+            {"ids": list(paper_ids), "long": AWAITING_TOO_LONG, "by": running_by},
         )
     ).fetchone()
+    assert row is not None  # an aggregate has its row
     return row["n"]
 
 

@@ -185,8 +185,8 @@ describe("Settings", () => {
     const item = screen.getByText("Daily digest · 8 Oct").closest(".need")!;
     expect(item).toHaveTextContent("Could not be written: the writer timed out twice");
     await userEvent.click(within(item as HTMLElement).getByRole("button", { name: "Write it again" }));
-    // Queued behind the run lock: the row says so, and waits for the job.
-    await waitFor(() => expect(item).toHaveTextContent("Queued: it is written once the run lock is free; it shows in Jobs."));
+    // Queued behind a nightly run or another digest being written: the row says so, and waits for the job.
+    await waitFor(() => expect(item).toHaveTextContent("Queued: it is written once tonight's run, or another digest being written, is done; it shows in Jobs."));
     expect(item).not.toHaveClass("settled");
     expect(within(item as HTMLElement).getByRole("button", { name: "Writing…" })).toBeDisabled();
     // The digest read once its job has ended comes back written: the row settles.

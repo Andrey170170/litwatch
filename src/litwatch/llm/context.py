@@ -21,10 +21,20 @@ from litwatch.llm.ceiling import Ceiling
 @dataclass(frozen=True)
 class Spending:
     """The ceiling the calls reserve against, and the deadline their batched calls must be
-    answered by (aware); None where there is none: no ceiling, no batches."""
+    answered by (aware); None where there is none: no ceiling, no batches. Without `normal`,
+    the calls may only batch: a try admitted outside its lane's capacity as one sent in a
+    night's batches (docs/plans/a3-lanes.md, D2), whose normal call raises `NeedsAdmission`
+    before it is sent (a fallback rung that does not batch, a batch that would not take the
+    request, the deadline past)."""
 
     ceiling: Ceiling | None = None
     deadline: datetime | None = None
+    normal: bool = True
+
+
+class NeedsAdmission(Exception):  # noqa: N818
+    """A call that may only batch would go as a normal call (`Spending.normal`): its try takes
+    its lane's ordinary admission first (`fulltext.worker.TextPassWorker`)."""
 
 
 _NOTHING = Spending()
@@ -38,8 +48,8 @@ def current() -> Spending:
 
 @contextmanager
 def spending(**changes: Any) -> Generator[Spending]:
-    """Run the block's model calls under `changes` (`ceiling`, `deadline`), the rest as it
-    stands. Not both: a batch reserves nothing against a ceiling, and no caller needs both (a
+    """Run the block's model calls under `changes` (`ceiling`, `deadline`, `normal`), the rest
+    as it stands. Not both: a batch reserves nothing against a ceiling, and no caller needs both (a
     nightly has a deadline, a ceiling-limited job a ceiling)."""
     now = dataclasses.replace(current(), **changes)
     if now.ceiling is not None and now.deadline is not None:

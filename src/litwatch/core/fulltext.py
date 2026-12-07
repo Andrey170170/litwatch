@@ -36,8 +36,8 @@ TEXT_REQUEST_PRIORITY = -1
 # Deep passes are worked by their own worker, one at a time: the owner's requests first.
 REQUEST_PRIORITY = 0
 AUTOMATIC_PRIORITY = 1
-# A re-run's passes (pipeline.md, section 10): after the text and automatic ones, and held while
-# a nightly is running or due.
+# A re-run's passes (pipeline.md, section 10): after the text and automatic ones, worked by its
+# job in the background lane, a night or not.
 BACKGROUND_PRIORITY = 2
 # Why a Deep pass runs: the owner asked (never dropped by a settle), a Focus topic grades the
 # paper must read, or a published Area digest picked it.
@@ -48,7 +48,7 @@ PICK = "pick"
 AWAITING_TOO_LONG = timedelta(days=7)
 # A pass awaiting its text is tried again this long after, when the archive is asked again.
 TEXT_WAIT = timedelta(seconds=30)
-# Text passes worked at once by a wave (inline, as the nightly and `litwatch fulltext` work
+# Text passes worked at once by a wave (inline, as `litwatch fulltext` and a re-run's chunk work
 # them): its `brief` calls and archive reads. The passes' work items the service runs at once
 # are the passes lane's capacity, as many (migration 0057).
 TEXT_WAVE = 4

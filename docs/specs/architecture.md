@@ -94,7 +94,9 @@ One gate per shared resource. Nothing reaches the resource except through its ga
 - **Not a submission:** a request's own short write (a label, a thumb, Save). It runs inline as one Database-gate
   unit, attributed to the request; whatever it triggers is submitted.
 - **Lanes replace the run lock.** The nightly is one lane of capacity one; the owner's work, passes and deliveries
-  run alongside it. Concurrent writes stay safe through the per-paper locks a change takes; spend is governed
+  run alongside it, and background work (re-runs, replays) runs in its own lane behind it, at the lowest level. Work
+  that must not overlap the night declares a hold the nightly keeps to its end (`digests`, `nightly`). Concurrent
+  writes stay safe through the per-paper locks a change takes; spend is governed
   exactly as today (the monthly budgets alert, a re-run's ceiling stops it), whichever lanes run at once.
 - **The nightly is an Orchestrator:** it submits its steps (intake, classify, analyse, grade, text passes, digests)
   as child work and appears in the log as a parent with children. Its barriers are kept in Postgres: the unit that

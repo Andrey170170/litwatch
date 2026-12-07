@@ -34,6 +34,7 @@ from litwatch.core.fulltext import (
     FOCUS,
     PICK,
     RECONCILE_LOOKBACK,
+    REQUEST_PRIORITY,
     REQUESTED,
     DeepPass,
     PassState,
@@ -49,7 +50,7 @@ from litwatch.gates.work import WorkGate
 from litwatch.intake import search
 from litwatch.integrations import IntegrationError
 from litwatch.integrations.deep import Deep, DeepClient
-from litwatch.jobs import nightly
+from litwatch.jobs import steps
 from litwatch.jobs.context import model_run
 from litwatch.store import feedback as feedback_store
 from litwatch.store import fulltext as fulltext_store
@@ -80,8 +81,8 @@ from tests.fakes_http import FakeArchive, FakeDeep, mock
 from tests.scripted import ANALYSIS, CONFIG, Scripted, decision
 from tests.seed import analyse, classify
 from tests.seed import grade as verdict
-from tests.sessions import Bridge, Session, in_read, in_write
-from tests.working import QUIET, items_of, job_of, night, served, serving, until
+from tests.sessions import Bridge, Session, in_read, in_write, sibling, staged
+from tests.working import QUIET, a_night, items_of, job_of, night, served, serving, until
 
 P = paper("2610.00001", title="Traces that hide steps", abstract="Hidden computation.", version=2)
 BODY = "\\section{Method} We read hidden steps off the residual stream. " * 40
@@ -442,6 +443,21 @@ async def test_a_requested_card_is_written_for_the_topics_that_graded_the_paper(
     # The slug is what the read's lens names its topic by (`Lens.topic`, deep/src/read.ts).
     assert [(s["slug"], s["name"], s["grade"]) for s in sent["selections"]] == selections
     assert sent["extensions"] == []
+
+
+async def test_the_retry_sweep_leaves_a_reruns_failed_pass_to_its_job(db: Session):
+    """P's Deep pass failed once, and is a re-run's: the nightly's retry sweep leaves it to the
+    job, whose end hands it to the regular queue; once it is the queue's, the sweep retries it
+    (review round 3 of P3e, item 7)."""
+    await grade(db, Fit.CENTRAL)
+    failed = {"error": "cell budget exhausted", "failure": "paper", "stats": USAGE, "trace": []}
+    assert await work(db, with_text(P), make(FakeDeep(failed))) == {"card_failed": 1}
+    scope = {"topic": "agents", "revision": 1, "scopes": ["members"], "papers": [P.id]}
+    job = await in_write(db, jobs_store.create, "rerun", scope, 1, "running", ceiling=1.0)
+    await db.execute("UPDATE fulltext_passes SET job_id = %s WHERE state = 'failed'", (job,))
+    assert await retry_failed(db) == 0
+    await db.execute("UPDATE fulltext_passes SET job_id = NULL")
+    assert await retry_failed(db) == 1
 
 
 async def test_a_failed_job_records_its_usage_and_waits_for_the_owner_after_three_runs(db: Session):
@@ -1552,12 +1568,13 @@ async def test_a_pick_pass_once_for_a_focus_must_read_says_it_is_for_the_pick(db
     assert [r["reason"] for r in await deep_rows(db)] == ["pick"]
 
 
-async def test_a_pick_whose_settle_was_missed_is_swept_up_whatever_the_limit(db: Session, gate):
+async def test_a_pick_whose_settle_was_missed_is_swept_up_by_the_passes_step(db: Session, gate):
     await picked(db)
     await db.execute("DELETE FROM fulltext_passes WHERE kind = 'deep'")  # its settle missed
     assert P.id in await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK)
     async with model_run(gate, "nightly", models=Writer().gate(Config())) as run:
-        await nightly.text_passes(gate, Config(), run, limit=0)  # no archive: it only reconciles
+        night = await a_night(gate, run.run_id)
+        await steps.text_passes(gate, Config(), run, night=night)
     assert [r["reason"] for r in await deep_rows(db)] == ["pick"]
 
     await work(db, with_text(P), make(FakeDeep(DONE)))
@@ -1945,3 +1962,33 @@ async def test_a_command_stopped_before_its_deep_job_gives_the_pass_back(db: Ses
         await running
     (row,) = await deep_rows(db)
     assert (row["state"], row["lease_until"], told) == ("awaiting_text", None, [])
+
+
+async def test_a_retry_submitted_as_the_owner_promotes_its_pass_routes_it_as_promoted(
+    db: Session, gate
+):
+    """A Worker's retry submits a background Deep pass's item as the owner's Process promotes
+    the pass: the submission locks the pass's row and reads it again (`store.fulltext.submit`),
+    so it waits for the promotion and routes the pass as the owner's request (review round 1 of
+    the cap, item 4)."""
+    rerun = paper("2610.00003", title="Re-run", abstract="Graded again.", version=1)
+    await in_write(db, papers_store.upsert, [rerun])
+    async with Bridge(db).write("a re-run's pass") as unit:
+        background = await fulltext_store.queue_deep(unit, rerun.id, 1, FOCUS, BACKGROUND_PRIORITY)
+
+    async def retry() -> None:
+        async with gate.write("test: a retry") as unit:
+            await fulltext_store.submit(unit, background)
+
+    async with await sibling(db) as owner:
+        async with owner.transaction():  # the owner's Process, not yet committed
+            await fulltext_store.owners_first(staged(owner), [rerun.id])
+            retrying = asyncio.create_task(retry())
+            await asyncio.sleep(0.3)
+        await asyncio.wait_for(retrying, 10)
+    (item,) = await (
+        await db.execute(
+            "SELECT priority, lane FROM work_items WHERE kind = 'deep' AND state <> 'ended'"
+        )
+    ).fetchall()
+    assert (item["priority"], item["lane"]) == (REQUEST_PRIORITY, "owner")

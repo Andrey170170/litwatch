@@ -125,15 +125,20 @@ digests are read a day. It is written in the same call.
 ## Timing
 
 The nightly run ends with grading. Digests are written after a **bounded wait**, which starts when that run's grading
-ends, for the full-text passes queued since the night's first run began that digests depend on, whoever queued
-them (an owner's Run now included; a re-run's passes, which only its job works, excluded): Focus Briefs and the Area Weight re-checks.
+ends, for the full-text passes of the papers the night's digests would take, whenever and by whomever they were
+queued (an owner's Run now included; a re-run's passes, which only its job works, excluded): Focus Briefs and the Area Weight re-checks.
 The wait ends when each of them has finished, has failed in this run (it is retried on the next run, so waiting longer
 gains nothing), or is terminal (three failed runs; refused by every model of `brief`'s list; text awaited for more than seven days), or at the nightly run's deadline (`[schedule] deadline`, default 07:30; [models.md](models.md), batches), whichever
 comes first. Passes already running at the deadline finish first, for at most 30 minutes (their cancelled batch's requests go as normal
 calls), so digests carry them and are written by about 08:00; a pass that finishes later updates its paper, not
 the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120). A night whose intake, classify, analyse
-or grade step failed, or failed more than 10% of its papers, writes no digests: its papers stay due for the next
-night's dailies, and the last full week's weekly is written by the first night after its Monday whose steps held.
+or grade step failed, or failed more than 10% of the papers it first took on that night (a stuck paper an earlier
+night failed on, tried again, counts neither way), or whose intake may have missed a category's listing of its day
+(a weekend, or a day arXiv announces nothing, has none to miss), writes no digests: its papers stay due for the next night's
+dailies, and the last full week's weekly is written by a later night, from its Monday on, whose steps held. A topic's
+weekly waits while a re-run of that topic runs: the nightly skips it, and a later night whose steps held and on which no re-run
+of the topic runs writes it. A weekly written for the first time follows that night's daily and recaps the dailies up to it; a failed
+weekly is written again before that night's daily, and its recap runs to that night too.
 
 - A Focus paper without its Brief at that point is listed anyway; the writer reads its abstract instead.
 - An Area paper whose re-check has not finished, or failed in this run, is not due yet: it becomes due when the re-check finishes, and is a
@@ -141,8 +146,9 @@ night's dailies, and the last full week's weekly is written by the first night a
   due on its abstract Weight, so a failure never hides a paper.
 - A pass that finishes later updates its paper, not a digest already published.
 
-Weekly digests are written on Monday after that night's daily digests, for the Monday-to-Sunday week before, in the
-configured timezone.
+Weekly digests are usually written on Monday after that night's daily digests, for the Monday-to-Sunday week before,
+in the configured timezone; a weekly a night skipped or withheld is written by a later night as above only while it
+is still the last full week's, and a failed weekly is written again.
 
 ## A digest is a record
 

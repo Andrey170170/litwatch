@@ -18,21 +18,21 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
-from litwatch import fulltext, grading
+from litwatch import fulltext
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config, RoleConfig
-from litwatch.core import Cause, Depth, Paper, Status, Taxonomy, Topic
+from litwatch.core import Depth, Status, Taxonomy, Topic
 from litwatch.core.grading import GRADERS
-from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, ReadUnit
+from litwatch.jobs import steps
 from litwatch.jobs.context import ModelRun
 from litwatch.llm.ceiling import Bound, Ceiling, listed_bound, route
 from litwatch.llm.types import DEFAULT_MAX_TOKENS
 from litwatch.store import calls, quality
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
-from litwatch.store import papers as papers_store
 from litwatch.store import verdicts as verdicts_store
+from litwatch.store import work as work_store
 
 type Scope = Literal["labels", "members", "keywords", "range"]
 SCOPES: tuple[Scope, ...] = ("labels", "members", "keywords", "range")
@@ -162,9 +162,10 @@ async def ceiling(
 
 @dataclass
 class Chunk:
-    """How one chunk of a re-run ended: `more` to do, its passes `waiting` for their text,
-    `stopped` by its ceiling (`where`), `done` (`failed` its papers whose grading failed), or
-    `gone` (no longer running)."""
+    """How one chunk of a re-run ended: `more` to do, `waiting` (its passes for their text, or
+    the papers it left to a night for that night's grading), `stopped` by its ceiling
+    (`where`), `done` (`failed` its papers whose grading failed), or `gone` (no longer
+    running)."""
 
     outcome: Literal["more", "waiting", "stopped", "done", "gone"]
     where: str | None = None
@@ -172,10 +173,12 @@ class Chunk:
 
 
 def edited_since(job: dict[str, Any], topic: Topic) -> bool:
-    """Whether the topic was edited since the re-run was made, its grading not done: its verdicts
-    would be under two versions. The editor offers a re-run of the new one."""
+    """Whether the topic was edited since the re-run was made, its grading not done (papers past
+    its cursor, or kept, `deferred`: left to a night, or their grading made stale by the edit):
+    its verdicts would be under two versions. The editor offers a re-run of the new one."""
     made = job["scope"].get("version")
-    return job["done"] < len(job["scope"]["papers"]) and made is not None and made != topic.version
+    left = job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
+    return left and made is not None and made != topic.version
 
 
 def active_topic(tree: Taxonomy | None, slug: str) -> Topic | None:
@@ -195,63 +198,75 @@ async def work(
     """The re-run's next chunk: grade the next `size` papers of its scope that have no verdict
     under the topic's current version (D3), each recorded verdict settling its paper; once its
     scope is graded, work the text passes it queued. Calls go through the run's gateway, under
-    the job's ceiling."""
+    the job's ceiling.
+
+    The papers a started nightly is still to grade or to classify (`steps.grade`: `night`,
+    `pending`) are left alone and kept (`deferred`) while the cursor moves on, so the rest of
+    the scope goes on beside the night, its failures failing for Try again. Once the night's
+    grade step has ended (`store.work.night_grading`), the next chunk takes them again: one the
+    night gave a verdict under the topic's version is done, and the others are graded, a
+    grading that fails failing for Try again. The passes wait for them."""
     slug = job["scope"]["topic"]
     topic = active_topic(tree, slug)
     assert topic is not None  # the worker ends a re-run whose topic is not active
     counts: Counter[str] = Counter()
     papers = job["scope"]["papers"]
-    if job["done"] < len(papers):
-        ids = papers[job["done"] : job["done"] + size]
-        async with db.read("re-run: to grade") as unit:
-            todo = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
-            found = await papers_store.get_many(unit, todo)
-        ladder = dict(job["ladder"])
-        name = tree.get(slug).name
-        due = [_due(p, topic, name, ladder.get(p.id)) for p in found]
-        rules = word.rules(config)
-        async with grading.grade(due, run.gateway, config.grading) as results:
-            async for g in results:
-                if g.verdict is None:
-                    log.warning("re-run %s: %s failed: %s", job["id"], g.due.paper.id, g.error)
-                    ladder[g.due.paper.id] = {
-                        "revision": g.due.paper.revision,
-                        "runs": g.due.failed_runs + (1 if g.unusable else 0),
-                        # Both sides refused stops the grading: the next try asks both again.
-                        "refused": [] if g.stops else sorted(g.refused),
-                    }
-                    continue
-                # The change names the job, whose passes its settle queues.
-                async with word.change(
-                    db,
-                    g.due.paper.id,
-                    cause=Cause.VERDICT,
-                    rules=rules,
-                    job=job["id"],
-                    name="record re-run grading",
-                ) as done:
-                    recorded = await grading.record(done.unit, g)
-                if recorded:
-                    counts["graded"] += 1
-                    ladder.pop(g.due.paper.id, None)
+    deferred: list[str] = list(job.get("deferred") or [])
+    resuming = bool(deferred) and not await _night_grading(db)
+    if resuming or job["done"] < len(papers):
+        ids = deferred[:size] if resuming else papers[job["done"] : job["done"] + size]
+        # The grade step's Service, for the topic (D3): its verdicts name the job, whose passes
+        # their settles queue, and count on the run as each is recorded.
+        before = run.tally()
+        graded_now = await steps.grade(
+            db, config, run, ids=ids, topic=topic, ladder=job["ladder"], job=job["id"]
+        )
+        ladder = graded_now["ladder"]
+        counts.update(run.tally() - before)
         reached = run.gateway.ceiling is not None and run.gateway.ceiling.reached
-        async with db.read("re-run: graded") as unit:
-            if not reached:  # a grading the ceiling cut short is not a failure: it is done on
+        held = [*graded_now["night"], *graded_now["pending"]]
+        kept = deferred if reached or not resuming else deferred[size:]
+        deferred_after = list(dict.fromkeys([*kept, *held]))
+        # The coverage check and the cursor it moves, in one unit under the chunk's papers'
+        # locks: a revision intake commits meanwhile is either seen here (its paper ungraded on
+        # its current text) or settles after the cursor moved.
+        async with db.write("re-run: graded", taxonomy="shared", papers=ids) as unit:
+            stale_left: list[str] = []
+            if not reached:  # a grading the ceiling cut short is done on
                 # What the chunk leaves without a verdict under the version on its current text
                 # (a grading that failed, or one whose text changed meanwhile) fails, for Try
-                # again.
-                left = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
-                counts["grading_failed"] += len(left)
+                # again; but those it left alone beside the night, kept for after it, and those
+                # whose grading the topic's edit made stale.
+                ungraded = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
+                stale = set(graded_now["stale"])
+                # A stale one stays outstanding (`deferred`): the edit fails the job before its
+                # next chunk (`edited_since`), and the topic edited back, that chunk grades it.
+                stale_left = [p for p in ungraded if p in stale]
+                left = {
+                    "grading_failed": len(
+                        [p for p in ungraded if p not in stale and p not in held]
+                    ),
+                    "stale": len(stale_left),
+                }
+                for name, n in left.items():
+                    if n or name == "grading_failed":  # the others named once they occur
+                        counts[name] += n
+                        run.add(name, n)
             # How far it is, from the verdicts themselves: Try again and a run taken back count
             # what earlier tries graded.
             graded = await verdicts_store.graded_under(unit, slug, topic.version, papers)
-        done_n = job["done"] + (0 if reached else len(ids))
-        after = await _progress(db, job, run, counts, done_n, graded, ladder)
+            moved = not (resuming or reached)
+            done_n = job["done"] + (len(ids) if moved else 0)
+            merged = _merged(job, counts, graded)
+            outstanding = list(dict.fromkeys([*deferred_after, *stale_left]))
+            after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder, outstanding)
         if after is None:
             return Chunk("gone")
         if reached:
             return Chunk("stopped", f"stopped at the ceiling after {graded} of {len(papers)}")
         return Chunk("more")
+    if deferred:  # the scope's other papers graded: those left alone wait for the night's grading
+        return Chunk("waiting")
     if archive is None:  # nothing reads the full text: the passes stay the job's, for Run now
         if left := await _open_passes(db, job):
             return Chunk("stopped", f"stopped with {left} full-text passes left: no archive")
@@ -260,10 +275,11 @@ async def work(
         # where its chunk began (`chunk_began`), so a chunk tried again after its progress was
         # not recorded counts the passes its first try committed too, which it then skips.
         before = run.chunk_began()
-        done = await fulltext.work(db, config, archive, run=run, job=job["id"], limit=size)
+        # The text-pass step's Service, on the re-run's passes (D3).
+        done = await steps.text_passes(db, config, run, job=job["id"], archive=archive, limit=size)
         passes = run.tally() - before
         counts.update({k: v for k, v in passes.items() if k != "awaiting_text"})
-        after = await _progress(db, job, run, counts, job["done"], on_run=False)
+        after = await _progress(db, job, counts, job["done"])
         run.chunk_recorded()
         if after is None:
             return Chunk("gone")
@@ -276,39 +292,32 @@ async def work(
     return Chunk("done", failed=failed_n)
 
 
+async def _night_grading(db: DatabaseGate) -> bool:
+    """Whether a started nightly has not ended its grade step (`store.work.night_grading`)."""
+    async with db.read("re-run: a night grading") as unit:
+        return await work_store.night_grading(unit)
+
+
 async def _open_passes(db: DatabaseGate, job: dict[str, Any]) -> int:
     async with db.read("re-run: passes open") as unit:
         return await fulltext_store.job_open(unit, job["id"])
 
 
-async def _progress(
-    db: DatabaseGate,
-    job: dict[str, Any],
-    run: ModelRun,
-    counts: Counter[str],
-    done: int,
-    graded: int | None = None,
-    ladder: dict[str, Any] | None = None,
-    *,
-    on_run: bool = True,
-) -> dict[str, Any] | None:
-    """Record the chunk on the job (with its scope's papers `graded` so far, when counted) and,
-    unless they are there already (`on_run`), on its run; None when the job is no longer
-    running."""
+def _merged(job: dict[str, Any], counts: Counter[str], graded: int | None) -> dict[str, Any]:
+    """The job's counts with the chunk's added, and its scope's papers `graded` so far, when
+    counted."""
     merged = dict(job["counts"])
     for k, v in counts.items():
         merged[k] = merged.get(k, 0) + v
-        if on_run:
-            run.add(k, v)
     if graded is not None:
         merged["graded"] = graded
+    return merged
+
+
+async def _progress(
+    db: DatabaseGate, job: dict[str, Any], counts: Counter[str], done: int
+) -> dict[str, Any] | None:
+    """Record the chunk on the job (its counts on its run already); None when the job is no
+    longer running."""
     async with db.write("re-run: progress") as unit:
-        return await jobs_store.progress(unit, job["id"], done, merged, ladder)
-
-
-def _due(paper: Paper, topic: Topic, name: str, ladder: dict[str, Any] | None) -> grading.Due:
-    """The paper's grading, starting as far down its graders' lists as its earlier tries in the
-    job reached on the same text (D4); new text starts at the top."""
-    if ladder is None or ladder.get("revision") != paper.revision:
-        return grading.Due(paper, topic, name)
-    return grading.Due(paper, topic, name, ladder["runs"], frozenset(ladder["refused"]))
+        return await jobs_store.progress(unit, job["id"], done, _merged(job, counts, None))

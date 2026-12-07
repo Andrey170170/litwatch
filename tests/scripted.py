@@ -5,12 +5,12 @@ and a nightly run on them."""
 import json
 
 from litwatch.config import Config, Models, RoleConfig
-from litwatch.jobs import nightly
 from litwatch.llm import ModelGate, Reply, Stop, Usage
 from litwatch.store import runs
 from tests.conftest import TREE, gate_on, paper
 from tests.fakes import scripted_gate
 from tests.sessions import Session, in_read
+from tests.working import nightly_run
 
 CLASSIFY = RoleConfig(provider="openrouter", model="test/decider")
 # Each role its own model, so a scripted answer knows which role was asked.
@@ -110,7 +110,7 @@ class Scripted:
 
 async def night(conn: Session, models: Scripted, config: Config = CONFIG) -> dict:
     async with gate_on(conn) as db:
-        run_id = await nightly.run(db, config, fetch=False, models=models.gate(config))
+        run_id = await nightly_run(db, config, fetch=False, models=models.gate(config))
     return (await in_read(conn, runs.get, run_id))["counts"]
 
 

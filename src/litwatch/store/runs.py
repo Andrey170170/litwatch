@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
+from litwatch.store.failures import ACTIONABLE
 from litwatch.store.text import stored, stored_json
 
 _JSON = {"counts", "intake"}
@@ -22,12 +23,13 @@ _FIELDS = {"fetched", "inserted", "updated", "cost", "error", *_JSON}
 # over once that lapses: open, not alive; and the item taken again is a new claim, with a token
 # of its own, which revives no run of the one before. A run a parent owns (opened in one of its
 # turns, `work_id`) is alive while the parent has not ended instead, between its turns too,
-# when no lease is held, and after a restart, which only delays its next turn.
+# when no lease is held, and after a restart, which only delays its next turn; only the run the
+# parent owns now (`run_id`), not one an earlier image's item opened before it became a parent.
 ALIVE = (
     "(EXISTS (SELECT 1 FROM work_items w WHERE w.lease_token = r.lease_token "
     "AND w.state = 'running' AND w.lease_until > now()) "
-    "OR EXISTS (SELECT 1 FROM work_items p WHERE p.id = r.work_id AND p.turns "
-    "AND p.state <> 'ended'))"
+    "OR EXISTS (SELECT 1 FROM work_items p WHERE p.id = r.work_id AND p.run_id = r.id "
+    "AND p.turns AND p.state <> 'ended'))"
 )
 
 
@@ -99,8 +101,7 @@ _SERVES = "(r.work_id IS NULL OR (r.finished_at IS NOT NULL AND r.error IS NULL)
 async def last_served(unit: ReadUnit, kind: str) -> datetime | None:
     """When the newest run of `kind` that serves a fire started (`_SERVES`): a fire since is
     due. A run of this image still open serves none yet: its fire is submitted, and its item
-    finds out under the run lock, or what its kind holds, whether that run served it
-    (`served`)."""
+    finds out under what its kind holds whether that run served it (`served`)."""
     row = await (
         await unit.execute(
             f"SELECT max(r.started_at) AS at FROM runs r WHERE r.kind = %s AND {_SERVES}",
@@ -115,8 +116,7 @@ async def served(unit: ReadUnit, kind: str, fired: datetime) -> bool:
     (`_SERVES`): closed without an error (by hand, or the fire's own earlier attempt, its item's
     end lost after it), or the image before's. One cut off (the database lost, its close failed,
     its process or the service stopping) served nothing. Read where no other run of `kind` can
-    be under way (under the run lock, or what the kind holds), so a run not closed is a dead
-    one."""
+    be under way (under what the kind holds), so a run not closed is a dead one."""
     row = await (
         await unit.execute(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.kind = %s AND r.started_at >= %s "
@@ -126,17 +126,6 @@ async def served(unit: ReadUnit, kind: str, fired: datetime) -> bool:
     ).fetchone()
     assert row is not None  # a SELECT of a value has its row
     return row["served"]
-
-
-async def first_since(unit: ReadUnit, kind: str, since: datetime) -> datetime | None:
-    """When the first run of `kind` started at or after `since`."""
-    row = await (
-        await unit.execute(
-            "SELECT min(started_at) AS at FROM runs WHERE kind = %s AND started_at >= %s",
-            (kind, since),
-        )
-    ).fetchone()
-    return row["at"]
 
 
 async def last_harvest_end(unit: ReadUnit, before: int) -> datetime | None:
@@ -161,11 +150,102 @@ async def update(unit: WriteUnit, run_id: int, **fields: Any) -> None:
     await _set(unit, run_id, [], fields)
 
 
+async def harvested(
+    unit: WriteUnit, run_id: int, *, fetched: int, inserted: int, updated: int, intake: Any
+) -> None:
+    """Record a harvest on the run (the nightly's intake step): the papers it inserted and
+    updated added to what an earlier try of the step recorded, which stored its papers, so a
+    try again that finds them stored counts none and zeroes nothing; what it fetched, the larger
+    of the tries' (each fetches the window again); its details, the latest."""
+    await unit.execute(
+        "UPDATE runs SET fetched = greatest(coalesce(fetched, 0), %s), "
+        "inserted = coalesce(inserted, 0) + %s, updated = coalesce(updated, 0) + %s, "
+        "intake = %s WHERE id = %s",
+        (
+            fetched,
+            inserted,
+            updated,
+            None if intake is None else Jsonb(stored_json(intake)),
+            run_id,
+        ),
+    )
+
+
 async def finish(unit: WriteUnit, run_id: int, **fields: Any) -> None:
     """Close the run, setting any of the fields `update` takes. Its end is the clock's as this
     is written, after the locks its unit waited for: a nightly's, compared with when a job was
     put on tonight's run under the same lock (`store.jobs.release`), says which went first."""
     await _set(unit, run_id, [sql.SQL("finished_at = clock_timestamp()")], fields)
+
+
+async def judged(
+    unit: WriteUnit,
+    run_id: int,
+    step: str,
+    paper_id: str,
+    *,
+    failed: bool,
+    topic: str = "",
+    retried: bool = False,
+) -> None:
+    """Record that the run's judging `step` took on the paper (for grading, on `topic`), and
+    whether it `failed` there, in the unit that records its result (D8): a try again of the step
+    replaces it, so each paper counts once, as its latest try ended; `retried` when an earlier
+    night's failure stood as the night took it on (`store.failures.before_run`), kept across
+    the night's tries."""
+    await unit.execute(
+        "INSERT INTO judged (run_id, step, paper_id, topic, failed, retried) "
+        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (run_id, step, paper_id, topic) "
+        "DO UPDATE SET failed = EXCLUDED.failed, retried = judged.retried OR EXCLUDED.retried",
+        (run_id, step, paper_id, topic, failed, retried),
+    )
+
+
+async def judged_shares(unit: ReadUnit, run_id: int) -> dict[str, tuple[int, int]]:
+    """For each judging step of the run, the papers it first took on that night and those it
+    failed on, each once: a paper graded on several topics failed when any of its gradings did;
+    one an earlier night's failure stood on (`retried`, a stuck paper tried again) counts
+    neither way (`judged`)."""
+    rows = await (
+        await unit.execute(
+            "SELECT step, count(*) AS taken, count(*) FILTER (WHERE failed) AS failed FROM ("
+            "SELECT step, paper_id, bool_or(failed) AS failed FROM judged WHERE run_id = %s "
+            "GROUP BY step, paper_id HAVING NOT bool_or(retried)) papers GROUP BY step",
+            (run_id,),
+        )
+    ).fetchall()
+    return {r["step"]: (r["taken"], r["failed"]) for r in rows}
+
+
+async def judging_failed(unit: ReadUnit, run_id: int, stopped_after: int) -> int:
+    """The papers the run's judging failed on (`judged`), each once, while one of those
+    failures still stands to be tried again: on the paper's current text, short of
+    `stopped_after` runs, and actionable (`store.failures.ACTIONABLE`). One stopped since is the
+    owner's on Needs you, acknowledged or not, and one graded since (Grade it now) is gone."""
+    row = await (
+        await unit.execute(
+            "SELECT count(DISTINCT j.paper_id) AS n FROM judged j WHERE j.run_id = %s "
+            "AND j.failed AND EXISTS (SELECT 1 FROM step_failures f "
+            "JOIN papers p ON p.id = f.paper_id WHERE f.paper_id = j.paper_id "
+            "AND f.step = CASE j.step WHEN 'classify' THEN 'classification' "
+            "WHEN 'analyse' THEN 'analysis' ELSE 'grading' END AND f.topic = j.topic "
+            f"AND f.failed_runs < %s AND {ACTIONABLE})",
+            (run_id, stopped_after),
+        )
+    ).fetchone()
+    assert row is not None  # an aggregate has its row
+    return row["n"]
+
+
+async def add_counts(unit: WriteUnit, run_id: int, counts: dict[str, int]) -> None:
+    """Add `counts` to the run's, key by key: a nightly's, by what its steps and its parent's
+    turns counted (`jobs.nightly`, `store.fulltext.night_swept`)."""
+    await unit.execute(
+        "UPDATE runs r SET counts = coalesce(r.counts, '{}') || coalesce((SELECT "
+        "jsonb_object_agg(a.key, coalesce((r.counts ->> a.key)::bigint, 0) + a.value::bigint) "
+        "FROM jsonb_each_text(%s) a), '{}') WHERE r.id = %s",
+        (Jsonb(counts), run_id),
+    )
 
 
 async def _set(

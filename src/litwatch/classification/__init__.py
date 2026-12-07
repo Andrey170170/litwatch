@@ -5,7 +5,7 @@ The comparison of classifiers (`litwatch eval classify`) uses the same request."
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,12 +86,19 @@ class Classification:
     # classification. Any other error (a timeout, a provider down) is retried without counting.
     unusable: bool = False
     refused: bool = False  # the classifier refused: its role has no other model, so it stops
+    failed_runs: int = 0  # its failed runs in a row as it was selected, which its failure follows
+    # Set by `record` when another try's failure from the same runs was recorded first: this
+    # failure stands, recorded once (the nightly's judging evidence still counts it, D8).
+    duplicate: bool = False
 
 
 async def _one(
-    paper: Paper, tree: Taxonomy, gateway: Gateway, thresholds: Thresholds
+    paper: Paper, tree: Taxonomy, gateway: Gateway, thresholds: Thresholds, failed_runs: int
 ) -> Classification:
-    found = Classification(paper, tree.classes_version, {c.slug: c.version for c in tree.classes})
+    found = Classification(
+        paper, tree.classes_version, {c.slug: c.version for c in tree.classes},
+        failed_runs=failed_runs,
+    )  # fmt: skip
     try:
         answer = await gateway.decide(
             ROLE, request(tree, paper.title, paper.abstract), paper_id=paper.id
@@ -115,11 +122,19 @@ def classify(
     gateway: Gateway,
     thresholds: Thresholds = CHOSEN,
     concurrency: int = 16,
+    *,
+    failed_runs: Mapping[str, int] | None = None,
 ) -> AbstractAsyncContextManager[AsyncIterator[Classification]]:
     """Ask the `classify` role about each paper, giving results as they arrive, held with
     `async with` (`concurrency.bounded`: leaving it stops every call). Writes nothing. A paper
-    whose call fails is given with its error and stops nothing else."""
-    return bounded(papers, lambda p: _one(p, tree, gateway, thresholds), gateway.width(concurrency))
+    whose call fails is given with its error and stops nothing else; with its `failed_runs` as
+    selected (none when not given), which its failure is recorded against (`record`)."""
+    runs = failed_runs or {}
+    return bounded(
+        papers,
+        lambda p: _one(p, tree, gateway, thresholds, runs.get(p.id, 0)),
+        gateway.width(concurrency),
+    )
 
 
 async def _announce(unit: WriteUnit, paper: Paper, primary: str, by_owner: bool) -> None:
@@ -140,7 +155,10 @@ async def _announce(unit: WriteUnit, paper: Paper, primary: str, by_owner: bool)
 async def record(unit: WriteUnit, c: Classification) -> bool:
     """Store one paper's classification, or record its failure, in the unit of a change of the
     paper (`word.change`). Returns False when there was nothing to record: the paper's text
-    changed meanwhile, or it was dismissed.
+    changed meanwhile, it was dismissed, or another job's step classified it first (record
+    once: the answer is dropped, its call perhaps paid twice); or, for a failure, its failed
+    runs moved since it was selected (`failures.moved`: another try's failure recorded
+    meanwhile, so two tries begun on one count record one).
 
     The classifier's memberships replace the paper's earlier ones; the owner's class labels
     stay and outrank them (`core.classification.standing`). The change settles the paper:
@@ -149,7 +167,12 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
     """
     if not await papers_store.still_current(unit, c.paper):
         return False
+    if await store.recorded(unit, c.paper.id, c.paper.revision):
+        return False
     if c.error is not None or c.classified is None or c.model is None:
+        if await failures.moved(unit, c.paper, "classification", c.failed_runs):
+            c.duplicate = True  # another try's failure was recorded meanwhile, from the same runs
+            return False
         error = c.error or "no answer"
         await failures.failed(
             unit,

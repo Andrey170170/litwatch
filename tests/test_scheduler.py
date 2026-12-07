@@ -1,13 +1,12 @@
-"""The scheduler (docs/plans/a2-work-gate.md, P3): when a fire is due; that each is submitted
-once as a work item, within its catch-up window, and never once a run of its kind served it;
-that a nightly blocked by the run lock stays pending; and that `serve` runs the fires through its
-Work gate and hands a running one back as it stops."""
+"""The scheduler (docs/plans/a2-work-gate.md, P3; a3-lanes.md, P3): when a fire is due; that
+each is submitted once as a work item, within its catch-up window, and never once a run of its
+kind served it, the nightly's next one ahead; that a fire no longer due ends unrun; that a
+nightly's close that fails still closes its run; and that `serve` runs the fires through its
+Work gate and, stopped, leaves a nightly to go on at the next."""
 
 import asyncio
-import contextlib
+from collections import Counter
 from datetime import UTC, datetime, timedelta
-from functools import partial
-from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -16,8 +15,9 @@ from pydantic import ValidationError
 
 from litwatch.config import Schedule
 from litwatch.core.work import NIGHTLY, ItemState, WorkItem
+from litwatch.gates import work as work_gate
 from litwatch.gates.work import Later, WorkGate
-from litwatch.jobs import nightly, scheduler
+from litwatch.jobs import nightly, scheduler, steps
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
 from litwatch.store import runs, work
@@ -29,6 +29,8 @@ from tests.working import (
     QUIET,
     items_of,
     job_of,
+    nightly_run,
+    nightly_workers,
     on_tonight,
     served,
     serving,
@@ -123,6 +125,38 @@ ITEM = WorkItem(  # the scheduler's own item, which it does not read
 )  # fmt: skip
 
 
+def quiet_night(monkeypatch, *, digests: bool = False) -> None:
+    """Each nightly runs on what the test seeded: no fetch, and no digests unless `digests`."""
+    inputs = nightly._inputs
+
+    async def given(turn, config, models, archived=True):
+        given = await inputs(turn, config, models, archived)
+        return {**given, "fetch": False, "digests": digests}
+
+    monkeypatch.setattr(nightly, "_inputs", given)
+
+
+async def fire(db, fired: datetime) -> WorkItem:
+    """The fire's item, as the scheduler submits it: a parent in turns, holding what its
+    class declares (`nightly`, `digests`)."""
+    async with db.write("a fire's item") as unit:
+        return await work.submit(unit, NIGHTLY, scheduler.fire_key(fired), lasting=True, turns=True)
+
+
+async def of_kind(conn: Session, kind: str) -> list[dict]:
+    """The work items of `kind`, oldest first."""
+    query = "SELECT * FROM work_items WHERE kind = %s ORDER BY id"
+    return await (await conn.execute(query, (kind,))).fetchall()
+
+
+def item_ended(conn: Session, kind: str, key: str):
+    async def check() -> bool:
+        found = await items_of(conn, kind, key)
+        return bool(found) and found[0]["state"] == "ended"
+
+    return check
+
+
 async def test_a_fire_is_submitted_once_within_its_catch_up_window_and_never_after(
     conn: Session, db
 ):
@@ -137,7 +171,6 @@ async def test_a_fire_is_submitted_once_within_its_catch_up_window_and_never_aft
     assert waits.at == min(tomorrow).astimezone(UTC)
     (item,) = await items_of(conn, "nightly", scheduler.fire_key(fired))
     assert (item["state"], item["lasting"], item["not_before"]) == ("pending", True, fired)
-    assert await in_read(conn, jobs_store.nightly_waits)  # no chunk starts meanwhile
 
     await conn.execute("UPDATE work_items SET state = 'ended', outcome = 'done'")
     async with gate_on(conn) as other:  # another process, or this one restarted
@@ -149,9 +182,18 @@ async def test_a_fire_is_submitted_once_within_its_catch_up_window_and_never_aft
     ).fetchall()
 
 
-async def test_a_fire_a_run_served_already_is_neither_submitted_nor_run(
-    conn: Session, db, monkeypatch
-):
+async def test_the_next_fire_is_submitted_ahead_due_at_its_time(conn: Session, db):
+    """The nightly's next fire is submitted as the scheduler looks, a parent due at its time,
+    holding nothing until it is taken."""
+    config = schedule(daily(timedelta(hours=-2)))  # two hours from now
+    await scheduler.ScheduleWorker(db, config)(ITEM)
+    ahead = scheduler.next_fire(config.schedule.nightly, datetime.now(ZONE))
+    (item,) = await items_of(conn, "nightly", scheduler.fire_key(ahead))
+    assert (item["state"], item["turns"], item["admission"]) == ("pending", True, "nightly")
+    assert item["not_before"] == ahead
+
+
+async def test_a_fire_a_run_served_already_is_neither_submitted_nor_run(conn: Session, db):
     """A nightly started after the fire (by hand, or by the scheduler before the Work gate)
     served it: the scheduler, which reads the runs before the key, submits nothing; and a fire's
     item found served when it runs (its end lost after its run closed, say) runs nothing."""
@@ -160,14 +202,12 @@ async def test_a_fire_a_run_served_already_is_neither_submitted_nor_run(
     await in_write(conn, runs.finish, await started(conn, "nightly"))
     await scheduler.ScheduleWorker(db, config)(ITEM)
     assert await items_of(conn, "nightly", scheduler.fire_key(fired)) == []
-
-    async def never(*args, **kwargs):
-        raise AssertionError("a served fire ran")
-
-    monkeypatch.setattr(nightly, "locked", never)
-    async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(fired), lasting=True)
-    assert await scheduler.NightlyWorker(db, config, Scripted().gate(config))(item) is None
+    item = await fire(db, fired)
+    async with serving(WorkGate(db), nightly_workers(db, config, Scripted().gate(config))):
+        await until(item_ended(conn, "nightly", item.key), "the fire's item to end")
+    (row,) = await items_of(conn, "nightly", item.key)
+    assert (row["outcome"], row["run_id"]) == ("done", None)  # it opened no run
+    assert len(await (await conn.execute("SELECT 1 FROM runs")).fetchall()) == 1
 
 
 @pytest.mark.parametrize("ended", ["failed", "still open"])
@@ -175,9 +215,8 @@ async def test_a_run_of_this_image_that_has_not_closed_cleanly_leaves_the_fire_d
     conn: Session, db, ended
 ):
     """A nightly by hand after the fire, in a command item of this image, failed or not closed
-    yet: it serves no fire yet, so the fire is submitted (and, the lookup's too), and a chunk
-    counts it as due meanwhile; the fire's item finds out under the run lock what that run
-    did."""
+    yet: it serves no fire yet, so the fire is submitted (and, the lookup's too); the fire's
+    item finds out under its `nightly` hold what that run did."""
     cron = daily(timedelta(minutes=2))  # once, so both fires are one
     config = schedule(cron, cron)
     fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
@@ -185,7 +224,6 @@ async def test_a_run_of_this_image_that_has_not_closed_cleanly_leaves_the_fire_d
         run = await started(conn, kind, alive=True)
         if ended == "failed":
             await in_write(conn, runs.finish, run, error="RuntimeError: it broke")
-    assert await in_read(conn, scheduler.unpublished, config)
     await scheduler.ScheduleWorker(db, config)(ITEM)
     for kind in ("nightly", "publications"):
         (item,) = await items_of(conn, kind, scheduler.fire_key(fired))
@@ -195,6 +233,8 @@ async def test_a_run_of_this_image_that_has_not_closed_cleanly_leaves_the_fire_d
 async def test_a_run_started_before_a_fire_does_not_serve_it(conn: Session, db, monkeypatch):
     """A nightly run by hand before the fire's time: the fire is submitted, and its item runs
     the nightly. Only a run started at or after a fire serves it."""
+    await settling.save_tree(conn, TREE)
+    quiet_night(monkeypatch)
     config = schedule(daily(timedelta(minutes=2)))
     fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
     before = await started(conn, "nightly")
@@ -203,17 +243,11 @@ async def test_a_run_started_before_a_fire_does_not_serve_it(conn: Session, db, 
         (fired - timedelta(minutes=1), fired - timedelta(seconds=30), before),
     )
     await scheduler.ScheduleWorker(db, config)(ITEM)
-    (row,) = await items_of(conn, "nightly", scheduler.fire_key(fired))
-    ran = []
-
-    async def runs_it(*args, **kwargs):
-        ran.append("the fire's nightly")
-
-    monkeypatch.setattr(nightly, "locked", runs_it)
-    item = WorkItem(**{k: row[k] for k in ("id", "kind", "key", "admission", "not_before")},
-                    state=ItemState.RUNNING, attempts=1)  # fmt: skip
-    assert await scheduler.NightlyWorker(db, config, Scripted().gate(config))(item) is None
-    assert ran == ["the fire's nightly"]
+    key = scheduler.fire_key(fired)
+    async with serving(WorkGate(db), nightly_workers(db, config, Scripted().gate(config))):
+        await until(item_ended(conn, "nightly", key), "the fire's item to end")
+    (row,) = await items_of(conn, "nightly", key)
+    assert row["outcome"] == "done" and row["run_id"] not in (None, before)
 
 
 @pytest.mark.parametrize("year", ["2025", "2099"])
@@ -231,8 +265,6 @@ async def test_an_expression_that_never_fires_again_or_never_fired_leaves_the_ot
     assert item["state"] == "pending"
     (own,) = await items_of(conn, scheduler.SCHEDULE, scheduler.SCHEDULE)
     assert own["not_before"] == scheduler.next_fire(config.schedule.publications, now)
-    assert not await in_read(conn, jobs_store.nightly_waits)
-    assert not await in_read(conn, scheduler.unpublished, config)
 
 
 async def test_the_scheduler_that_fails_looks_again_rather_than_ends_its_item(db, monkeypatch):
@@ -245,94 +277,49 @@ async def test_the_scheduler_that_fails_looks_again_rather_than_ends_its_item(db
     assert isinstance(waits, Later) and waits.at > datetime.now(UTC)
 
 
-async def test_a_nightly_blocked_by_the_run_lock_stays_pending_then_runs(
-    conn: Session, db, monkeypatch
-):
-    """Another process holds the run lock (a job's chunk, the CLI's nightly): the fire's item
-    waits, pending, and holds back every chunk meanwhile; the lock let go, it runs."""
-    monkeypatch.setattr(scheduler, "WAIT", timedelta(milliseconds=200))
-    await settling.save_tree(conn, TREE)
-    models = Scripted()
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
-    async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
-    workers = {"nightly": scheduler.NightlyWorker(db, CONFIG, models.gate(CONFIG))}
-    gate = WorkGate(db, poll=0.1)
-
-    async def tried() -> bool:
-        (row,) = await items_of(conn, "nightly", item.key)
-        return row["attempts"] >= 2 and row["state"] == "pending"
-
-    async def ran() -> bool:
-        (row,) = await items_of(conn, "nightly", item.key)
-        return row["state"] == "ended"
-
-    async with gate_on(conn) as other, contextlib.AsyncExitStack() as lock:
-        await lock.enter_async_context(other.held("run"))
-        async with serving(gate, workers):
-            await until(tried, "the nightly to find the run lock taken, twice")
-            assert await in_read(conn, jobs_store.nightly_waits)
-            assert not await (await conn.execute("SELECT 1 FROM runs")).fetchall()
-            await lock.aclose()  # the other process lets the lock go
-            await until(ran, "the nightly to run")
-    (row,) = await items_of(conn, "nightly", item.key)
-    assert row["outcome"] == "done"
-    (run,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'nightly'")).fetchall()
-    assert run["finished_at"] is not None and run["error"] is None
-    assert not await in_read(conn, jobs_store.nightly_waits)
-
-
-@pytest.mark.parametrize("through", ["the fire", "the CLI"])
-async def test_a_nightly_brings_forward_the_chunks_it_held_back_as_it_lets_go(
-    conn: Session, db, monkeypatch, through
-):
-    """A chunk that found the nightly due waits `worker.WAIT`; the nightly, its run lock let go,
-    brings it forward to when it is due, whether a fire or the CLI ran it."""
-    monkeypatch.setattr(nightly, "locked", AsyncMock(return_value=1))
-    job = await in_write(
-        conn, jobs_store.create, "process", {"papers": ["2610.00001"]}, 1, "queued"
-    )
-    await conn.execute(  # as the chunk left it, waiting on the nightly
-        "UPDATE work_items SET not_before = now() + interval '1 hour' WHERE kind = %s",
-        (jobs_store.WORK,),
-    )
-    if through == "the fire":
-        async with db.write("a fire's item") as unit:
-            item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
-        assert await scheduler.NightlyWorker(db, CONFIG, Scripted().gate(CONFIG))(item) is None
+@pytest.mark.parametrize("why", ["off", "late", "changed"])
+async def test_a_fire_no_longer_due_ends_unrun(conn: Session, db, why):
+    """A fire's item that its first turn finds the schedule off for (a killed `serve` left it,
+    and any `serve` takes it: it does not hold its admission), past `CATCH_UP`, or no longer a
+    fire of the schedule's expression, ends opening no run."""
+    config = schedule(daily(timedelta(minutes=2)))
+    fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
+    if why == "off":
+        config = config.model_copy(update={"schedule": Schedule(enabled=False)})
+    elif why == "late":
+        fired -= timedelta(days=1)
     else:
-        await nightly.run(db, CONFIG, models=Scripted().gate(CONFIG))
-    (chunk,) = await items_of(conn, jobs_store.WORK, str(job))
-    assert chunk["not_before"] <= datetime.now(UTC)
+        config = schedule(daily(timedelta(minutes=3)))
+    item = await fire(db, fired)
+    async with serving(WorkGate(db), nightly_workers(db, config, Scripted().gate(config))):
+        await until(item_ended(conn, "nightly", item.key), "the fire's item to end")
+    (row,) = await items_of(conn, "nightly", item.key)
+    assert (row["outcome"], row["run_id"]) == ("done", None)
+    assert not await (
+        await conn.execute("SELECT 1 FROM work_items WHERE parent_id IS NOT NULL")
+    ).fetchall()
 
 
 LOST = psycopg.OperationalError("the server closed the connection unexpectedly")
 
 
+OTHER = RuntimeError("the release went wrong")
+
+
 @pytest.mark.parametrize(
-    ("error", "then"),
-    [
-        (LOST, None),
-        (RuntimeError("the release went wrong"), None),
-        (RuntimeError("the release went wrong"), "a read lost"),
-        (RuntimeError("the release went wrong"), "many attempts"),
-    ],
-    ids=["database lost", "another error", "then a read lost", "after many attempts"],
+    ("error", "fails"), [(LOST, 1), (OTHER, 1), (OTHER, 2)], ids=["lost", "other", "finish too"]
 )
-async def test_a_fire_whose_nightly_could_not_close_runs_it_again_and_releases_tonight(
-    conn: Session, db, monkeypatch, error, then
+async def test_a_nightly_whose_close_fails_still_closes_its_run_and_releases_tonight(
+    conn: Session, db, monkeypatch, error, fails
 ):
-    """The fire's nightly fails to close its run (and release tonight's jobs, in the same unit):
-    the database lost, or any other error. Its own attempt, cut off, served nothing, so the
-    same fire runs the nightly again, after a backoff, which closes, and the job on tonight's
-    run goes in the queue. So too when the database is lost for the next read after it, and
-    when the fire has waited many attempts before (the run lock's waits count): its backoff is
-    capped before it doubles."""
-    monkeypatch.setattr(scheduler, "WAIT", timedelta(milliseconds=200))
-    monkeypatch.setattr(scheduler, "CLOSE_WAIT_MOST", timedelta(milliseconds=400))
+    """The nightly's last turn fails to close its run and release tonight's jobs (one unit with
+    its end). The database lost, the gate tries the turn again, which closes the run once,
+    without an error; any other error fails the parent, and its run closes with that error
+    (its `finish`). A `finish` that fails too leaves the parent open, tried again: its turn,
+    replayed, closes the run without an error. Each way the job held back for tonight goes in
+    the queue."""
+    monkeypatch.setattr(work_gate, "RETRY_FIRST", timedelta(milliseconds=50))
     await settling.save_tree(conn, TREE)
-    models = Scripted()
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
     job = await in_write(
         conn, jobs_store.create, "process", {"papers": ["2610.00001"]}, 1, "offered"
     )
@@ -340,79 +327,35 @@ async def test_a_fire_whose_nightly_could_not_close_runs_it_again_and_releases_t
     real, lost = jobs_store.release, []
 
     async def drops(unit):
-        if not lost:
+        if len(lost) < fails:
             lost.append(True)
             raise error
         await real(unit)
 
     monkeypatch.setattr(jobs_store, "release", drops)
-    if then == "a read lost":  # the first read after it, but the gate's own
-        real_read, read_lost = db.read, []
-
-        def read(name, *args, **kwargs):
-            if lost and not read_lost and not name.startswith("work:"):
-                read_lost.append(name)
-                raise LOST
-            return real_read(name, *args, **kwargs)
-
-        monkeypatch.setattr(db, "read", read)
-    async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
-    if then == "many attempts":
-        await conn.execute("UPDATE work_items SET attempts = 60 WHERE id = %s", (item.id,))
-
-    async def ended() -> bool:
-        (row,) = await items_of(conn, "nightly", item.key)
-        return row["state"] == "ended"
-
-    async with serving(
-        WorkGate(db, poll=0.1),
-        {"nightly": scheduler.NightlyWorker(db, CONFIG, models.gate(CONFIG))},
-    ):
-        await until(ended, "the fire's item to end")
-    (row,) = await items_of(conn, "nightly", item.key)
-    assert lost and row["outcome"] == "done"
-    if then is None:
-        assert row["attempts"] == 2
-    first, again = await (
-        await conn.execute("SELECT * FROM runs WHERE kind = 'nightly' ORDER BY id")
-    ).fetchall()
-    assert first["error"] is not None or first["finished_at"] is None  # cut off
-    assert again["finished_at"] is not None and again["error"] is None
+    models = Scripted().gate(CONFIG)
+    run_id = await nightly_run(
+        db, CONFIG, models=models, fetch=False, with_digests=False, night=None
+    )
+    (item,) = await of_kind(conn, "command:nightly")
+    run = await in_read(conn, runs.get, run_id)
+    assert lost and run is not None and run["finished_at"] is not None
+    if error is LOST or fails == 2:
+        assert (item["outcome"], run["error"]) == ("done", None)
+    else:
+        assert item["outcome"] == "failed"
+        assert run["error"] == "nightly failed: RuntimeError: the release went wrong"
     assert job in await in_read(conn, jobs_store.open_ids) and await stranded(conn) == []
 
 
-def test_a_failed_close_waits_longer_each_attempt_up_to_its_cap():
-    assert scheduler.close_backoff(1) == scheduler.WAIT
-    assert scheduler.close_backoff(3) == scheduler.WAIT * 4
-    assert scheduler.close_backoff(43) == scheduler.CLOSE_WAIT_MOST
-
-
-async def test_a_fire_whose_digests_lose_a_conflict_is_tried_again(conn: Session, db, monkeypatch):
+async def test_a_digests_step_that_loses_a_conflict_is_tried_again(conn: Session, db, monkeypatch):
     """A digest's write loses a serialization conflict inside the topics' task group: the group
-    is made of retryable errors alone, so the gate tries the same fire again, which runs. Its
-    first attempt's run closed failed, and released the job it held back; but the fire still
-    owes its retry (the gate is slow to record it, here), so the job's chunk starts only once
-    the second attempt has closed."""
+    is made of retryable errors alone, so the gate tries the digests step again, which writes;
+    the nightly ends done, its run closed once without an error."""
     from litwatch import digests  # noqa: PLC0415
-    from litwatch.jobs import worker  # noqa: PLC0415
 
+    monkeypatch.setattr(work_gate, "RETRY_FIRST", timedelta(milliseconds=50))
     await settling.save_tree(conn, TREE)
-    a = paper("2610.00001", title="Probes for hidden steps", abstract="Linear probes.")
-    await in_write(conn, papers_store.upsert, [a])
-    config = CONFIG.model_copy(update={"schedule": QUIET})  # fires on: no fire due but ours
-    models = Scripted()
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False))
-    job = await in_write(conn, jobs_store.create, "process", {"papers": [a.id]}, 1, "queued")
-    real_again, slowed = work.again, []
-
-    async def again(unit, item, *args, **kwargs):
-        if item.kind == "nightly" and not slowed:
-            slowed.append(True)
-            await asyncio.sleep(1.5)  # the chunk it released has its chance meanwhile
-        return await real_again(unit, item, *args, **kwargs)
-
-    monkeypatch.setattr(work, "again", again)
     tries = []
 
     async def write(*_, **__) -> None:
@@ -425,66 +368,54 @@ async def test_a_fire_whose_digests_lose_a_conflict_is_tried_again(conn: Session
 
     monkeypatch.setattr(digests, "write", write)
     monkeypatch.setattr(digests.store_, "released", released)
-    async with db.write("a fire's item") as unit:
-        item = await work.submit(unit, NIGHTLY, scheduler.fire_key(DAY), lasting=True)
-
-    async def ended() -> bool:
-        (row,) = await items_of(conn, "nightly", item.key)
-        return row["state"] == "ended"
-
-    async def job_done() -> bool:
-        return await ended() and (await job_of(conn, job))["state"] == "done"
-
-    workers = {
-        "nightly": scheduler.NightlyWorker(db, config, models.gate(config)),
-        jobs_store.WORK: worker.JobWorker(db, config, models.gate(config)),
-    }
-    async with serving(WorkGate(db, poll=0.1), workers):
-        await until(job_done, "the fire's item to end, and the job to be done")
-    (row,) = await items_of(conn, "nightly", item.key)
-    assert tries and slowed and (row["outcome"], row["attempts"]) == ("done", 2)
-    first, second, chunk = await (
-        await conn.execute("SELECT * FROM runs WHERE kind IN ('nightly', 'job') ORDER BY id")
-    ).fetchall()
-    assert [r["kind"] for r in (first, second, chunk)] == ["nightly", "nightly", "job"]
-    assert first["error"] is not None and second["error"] is None
-    assert chunk["started_at"] >= second["finished_at"]
+    models = Scripted().gate(CONFIG)
+    run_id = await nightly_run(db, CONFIG, models=models, fetch=False, night=None)
+    (step,) = await of_kind(conn, "nightly:digests")
+    assert len(tries) >= 2 and (step["outcome"], step["attempts"]) == ("done", 2)
+    run = await in_read(conn, runs.get, run_id)
+    assert run is not None and run["finished_at"] is not None and run["error"] is None
 
 
 # -- through `serve` -------------------------------------------------------------------------
 
 
-async def test_serve_runs_the_due_nightly_then_the_job_it_held_back(conn: Session, db, monkeypatch):
+async def test_serve_runs_the_due_nightly_and_a_process_job_beside_it(
+    conn: Session, db, monkeypatch
+):
     """`serve`'s lifespan sweeps the schedule, which submits the fire due before the gate
-    starts; the fire runs the nightly as a Worker, and the Process job queued before goes once
-    it has ended, not before."""
+    starts; the fire runs the nightly in turns, its steps items of their own, and the Process
+    job queued before runs in the owner lane beside it (A3's P3), each with its run."""
     await settling.save_tree(conn, TREE)
     a = paper("2610.00001", title="Probes for hidden steps", abstract="Linear probes.")
     await in_write(conn, papers_store.upsert, [a])
     models = Scripted()
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
+    quiet_night(monkeypatch)
     config = schedule(daily(timedelta(minutes=2)))
     job = await in_write(conn, jobs_store.create, "process", {"papers": [a.id]}, 1, "queued")
+    fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
 
     async def done() -> bool:
-        ended = await (
-            await conn.execute(
-                "SELECT 1 FROM work_items WHERE kind IN ('nightly', 'job') AND state <> 'ended'"
-            )
-        ).fetchall()
-        return (await job_of(conn, job))["state"] == "done" and not ended
+        night = await items_of(conn, "nightly", scheduler.fire_key(fired))
+        ended = bool(night) and night[0]["state"] == "ended"
+        return ended and (await job_of(conn, job))["state"] == "done"
 
     async with served(db, config, models=models.gate(config)):
-        await until(done, "the job to be done, its items ended")
-    night, chunk = await (
+        await until(done, "the nightly to end and the job to be done")
+    found = await (
         await conn.execute("SELECT * FROM runs WHERE kind IN ('nightly', 'job') ORDER BY id")
     ).fetchall()
-    assert (night["kind"], chunk["kind"]) == ("nightly", "job")
-    assert chunk["started_at"] >= night["finished_at"]  # the job waited for the nightly
-    # Each ended done on record, with the run it worked.
-    fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
-    (fire,) = await items_of(conn, "nightly", scheduler.fire_key(fired))
-    assert (fire["outcome"], night["work_id"]) == ("done", fire["id"])
+    night, chunk = (next(r for r in found if r["kind"] == kind) for kind in ("nightly", "job"))
+    (item,) = await items_of(conn, "nightly", scheduler.fire_key(fired))
+    assert (item["outcome"], night["work_id"], night["error"]) == ("done", item["id"], None)
+    steps_ = await (
+        await conn.execute(
+            "SELECT kind, outcome FROM work_items WHERE parent_id = %s", (item["id"],)
+        )
+    ).fetchall()
+    assert {s["kind"] for s in steps_} == {"nightly:" + s for s in nightly.STEPS} - {
+        "nightly:intake", "nightly:digests"
+    }  # fmt: skip
+    assert all(s["outcome"] == "done" for s in steps_)
     chunks = await items_of(conn, jobs_store.WORK, str(job))
     assert chunks and all(c["outcome"] == "done" for c in chunks)
     assert {c["run_id"] for c in chunks} == {chunk["id"]}
@@ -494,11 +425,11 @@ async def test_serve_runs_the_due_nightly_then_the_job_it_held_back(conn: Sessio
 
 async def test_serve_runs_a_fire_that_comes_while_it_runs(conn: Session, db, monkeypatch):
     """No fire is due as `serve` starts; the nightly's comes three seconds later, while the app
-    runs: the scheduler's item, waiting for it, submits it then, and the gate runs the nightly.
-    The scheduler's clock is held an hour back until `serve` has started, so however slow its
+    runs: submitted ahead, its item waits for its time, then the gate runs the nightly. The
+    scheduler's clock is held an hour back until `serve` has started, so however slow its
     start, its sweep finds the fire still to come."""
     await settling.save_tree(conn, TREE)
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
+    quiet_night(monkeypatch)
 
     class Clock(datetime):
         behind = timedelta(hours=1)
@@ -512,16 +443,11 @@ async def test_serve_runs_a_fire_that_comes_while_it_runs(conn: Session, db, mon
     config = schedule(f"{soon.minute} {soon.hour} * * * {soon.second}")  # seconds last
     fired = scheduler.fire_key(soon.replace(microsecond=0))
 
-    async def ended() -> bool:
-        found = await items_of(conn, "nightly", fired)
-        return bool(found) and found[0]["state"] == "ended"
-
     async with served(db, config, models=Scripted().gate(config)):
-        assert not await (
-            await conn.execute("SELECT 1 FROM work_items WHERE kind = 'nightly'")
-        ).fetchall()
+        (ahead,) = await items_of(conn, "nightly", fired)
+        assert (ahead["state"], ahead["attempts"]) == ("pending", 0)  # not yet due
         Clock.behind = timedelta(0)
-        await until(ended, "the fire's item to end")
+        await until(item_ended(conn, "nightly", fired), "the fire's item to end")
     (item,) = await items_of(conn, "nightly", fired)
     (night,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'nightly'")).fetchall()
     assert item["outcome"] == "done" and night["work_id"] == item["id"]
@@ -529,46 +455,45 @@ async def test_serve_runs_a_fire_that_comes_while_it_runs(conn: Session, db, mon
     assert night["finished_at"] is not None
 
 
-async def test_serve_stopping_mid_nightly_closes_its_run_and_the_next_serve_runs_its_job(
-    conn: Session, db, monkeypatch
+@pytest.mark.parametrize("then", ["on", "off"])
+async def test_serve_stopping_mid_nightly_leaves_it_to_go_on_at_the_next_serve(
+    conn: Session, db, monkeypatch, then
 ):
-    """The service stops in the middle of a real (scripted) nightly: its run closes, cut off,
-    before the lifespan ends, and the Process job it held back stays queued. The next `serve`
-    finds the fire not served (its own attempt was cut off), runs the nightly again, then the
-    job, which the nightly brings forward as it lets go of the run lock."""
+    """`serve` stops in the middle of a real (scripted) nightly's classify step: the step is
+    given back, and the nightly waits between its turns, its run open (the parent's, across
+    restarts). The next `serve`, the schedule turned off meanwhile too, goes on from the
+    classify step, without redoing the steps that ended: one run, closed once without an
+    error, and the `nightly` admission not left held."""
     await settling.save_tree(conn, TREE)
     a = paper("2610.00001", title="Probes for hidden steps", abstract="Linear probes.")
     await in_write(conn, papers_store.upsert, [a])
     models = Scripted()
-    monkeypatch.setattr(nightly, "locked", partial(nightly.locked, fetch=False, with_digests=False))
-    classify, in_steps = nightly.classify, asyncio.Event()
+    quiet_night(monkeypatch)
+    classify, in_steps = steps.classify, asyncio.Event()
 
     async def held(*args, **kwargs):
         in_steps.set()
         await asyncio.sleep(3600)
 
-    monkeypatch.setattr(nightly, "classify", held)
+    monkeypatch.setattr(steps, "classify", held)
     config = schedule(daily(timedelta(minutes=2)))
-    job = await in_write(conn, jobs_store.create, "process", {"papers": [a.id]}, 1, "queued")
+    key = scheduler.fire_key(scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE)))
     async with served(db, config, models=models.gate(config)):
         await asyncio.wait_for(in_steps.wait(), 10)
     (night,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'nightly'")).fetchall()
-    assert night["finished_at"] is not None and night["error"] == work.STOPPED
-    (item,) = await (
-        await conn.execute("SELECT * FROM work_items WHERE kind = 'nightly'")
-    ).fetchall()
-    assert item["state"] == "pending" and (await job_of(conn, job))["state"] == "queued"
+    (item,) = await items_of(conn, "nightly", key)
+    (step,) = await of_kind(conn, "nightly:classify")
+    assert (night["finished_at"], item["state"], step["state"]) == (None, "pending", "pending")
 
-    monkeypatch.setattr(nightly, "classify", classify)
-
-    async def done() -> bool:
-        return (await job_of(conn, job))["state"] == "done"
-
+    monkeypatch.setattr(steps, "classify", classify)
+    if then == "off":
+        config = config.model_copy(
+            update={"schedule": config.schedule.model_copy(update={"enabled": False})}
+        )
     async with served(db, config, models=models.gate(config)):
-        await until(done, "the job to be done")  # well before the chunk's `worker.WAIT`
-    first, again = await (
-        await conn.execute("SELECT * FROM runs WHERE kind = 'nightly' ORDER BY id")
-    ).fetchall()
-    assert first["id"] == night["id"] and again["error"] is None
-    (chunk,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'job'")).fetchall()
-    assert chunk["started_at"] >= again["finished_at"]
+        await until(item_ended(conn, "nightly", key), "the nightly to end")
+    (again,) = await (await conn.execute("SELECT * FROM runs WHERE kind = 'nightly'")).fetchall()
+    assert again["id"] == night["id"] and again["error"] is None and again["finished_at"]
+    (step,) = await of_kind(conn, "nightly:classify")
+    assert (step["outcome"], step["attempts"]) == ("done", 2)
+    assert Counter(t for s, t in models.asked if s == "classify") == {a.title: 1}

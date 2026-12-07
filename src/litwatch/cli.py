@@ -26,7 +26,6 @@ from litwatch.core.work import ItemState, Outcome, WorkClass, WorkItem
 from litwatch.feedback import word
 from litwatch.gates.context import Attribution, attributed
 from litwatch.gates.database import (
-    BusyError,
     DatabaseGate,
     PoolTimeoutError,
     ReadUnit,
@@ -102,7 +101,7 @@ def _run[T](
             else contextlib.nullcontext()
         ):
             return asyncio.run(main())
-    except (store.LegacyDatabaseError, BusyError, PoolTimeoutError) as exc:
+    except (store.LegacyDatabaseError, PoolTimeoutError) as exc:
         raise SystemExit(str(exc)) from exc
 
 
@@ -146,12 +145,14 @@ def _submit(
 ) -> None:
     """Submit the command `name`'s work item (`jobs.commands`) with `scope`, under `key` (by
     default a fresh one; a function of the scope, for a replay's), of the class `work` (by
-    default the command's, `core.work.command`), and follow it to its end (`_follow`), as the
-    request `cli <command>`: the database is the one `serve` works from, and `serve` runs it.
-    Refused, before anything is written, when no `serve` runs its kind: a live `workers` row,
-    read and locked in the unit that submits (`store.work.served_here`). `opening` writes what
-    the item works on in that unit, and gives what it adds to the scope (a replay's record).
-    `sidecars` name the item as the one writing into an evaluation's outputs (`_owned`).
+    default the command's, `core.work.command`), a parent run in turns when its command's is
+    (`jobs.commands.TURNS`: the nightly, which a restart resumes as the same item), and follow
+    it to its end (`_follow`), as the request `cli <command>`: the database is the one `serve`
+    works from, and `serve` runs it. Refused, before anything is written, when no `serve` runs
+    its kind: a live `workers` row, read and locked in the unit that submits
+    (`store.work.served_here`). `opening` writes what the item works on in that unit, and gives
+    what it adds to the scope (a replay's record). `sidecars` name the item as the one writing
+    into an evaluation's outputs (`_owned`).
 
     An item `serve` stopped under ends failed (`STOPPED`): the command says so, waits until a
     `serve` runs its kind again, and submits a fresh item, which goes on from what the first
@@ -190,7 +191,9 @@ def _submit(
                 chosen = key(current)
             followed.key = chosen
             _owned(sidecars, work_kind, chosen)
-            item = await queue.submit(unit, work, chosen, scope=current)
+            item = await queue.submit(
+                unit, work, chosen, scope=current, turns=name in commands.TURNS
+            )
             committing = True  # what fails from here may have committed
         return item
 
@@ -331,8 +334,8 @@ async def _follow(db: DatabaseGate, item_id: int, followed: _Followed | None = N
                     shown.show(body)
                 return item
             if item.state != was:
-                if item.state == ItemState.PENDING and was == ItemState.RUNNING:
-                    console.print(f"item {item_id} waits to run (the run lock is taken)")
+                if item.state == ItemState.PENDING and was == ItemState.RUNNING and not item.turns:
+                    console.print(f"item {item_id} waits to run again")
                 was = item.state
             if not served and not unserved:
                 console.print(f"no `litwatch serve` runs {item.kind} now: item {item_id} waits")
@@ -662,8 +665,8 @@ def nightly(
     limit: Annotated[
         int | None,
         typer.Option(
-            help="At most this many papers per step (a trial run), per work item: one submitted "
-            "again after `serve` stops counts afresh."
+            help="At most this many papers per step (a trial run); a step tried again counts "
+            "afresh."
         ),
     ] = None,
     digests: Annotated[

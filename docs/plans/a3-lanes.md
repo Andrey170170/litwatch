@@ -29,8 +29,9 @@ not how the system reaches them.
   arrived. A night whose judging went wrong writes no digests rather than misleading ones (D8).
 - **The owner's requests.** A paper the owner adds or asks for again (Process, Run now, a retry after a night's
   failure) starts at once and finishes about as fast as its model calls allow, night or day.
-- **Large background work.** A big re-run or regrade may take days; it never delays the nightly or changes what the
-  nightly produces.
+- **Large background work.** A big re-run or regrade may take days; it never delays or interrupts the nightly
+  (amended 2026-12-06). A re-run's verdict on a paper the night's digests take may appear in them: it is the newer
+  judgement the owner asked for.
 
 Order, timing, batching and which run counts what are internal, free to change wherever that makes the code
 simpler. A review finding about internal timing that leaves these outcomes intact is a nit.
@@ -201,7 +202,9 @@ Found in a survey of the code at 3a68a63e:
     served `intake archive`), so none revises a paper while a night runs; the parent's intake step holds its own
     step.
   - **A re-run leaves alone the papers the open night is still due to grade:** the night grades them under the
-    current topics, so the passes its grading queues are the night's, outside any re-run's ceiling.
+    current topics, so the passes its grading queues are the night's, outside any re-run's ceiling. The re-run keeps
+    them and grades them once the night's grade step has ended, unless the night gave them a verdict under the
+    topic's version. It may grade a paper the night's digests take; their newer verdict is the owner's to see.
   - **`admission` stays, still written, until P6:** the item's first exclusive hold, so the image before P7 runs on a
     rollback as it does now. P6 drops it with the other columns kept for rollback.
   - **Owner Deep requests need nothing at the Model gate:** their model calls are made by the deep service, and they
@@ -290,10 +293,11 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
     Worker reads the lease, not the night, and a reclaim keeps it. Archive reads stay bounded as today. Any other
     try is a normal call in one of the lane's four slots, the owner's passes included, as today. Each try is billed to a
     `fulltext` run of its own, as a standalone pass is today; the nightly's run counts its steps.
-  - **The digests step waits on a timer.** Before submitting digests, the parent checks
-    `store.digests.waiting_passes` (with the base's `since`, fixed for replay) every couple of minutes, a turn with
-    a short deadline, until it reads none or the cutoff comes. After the cutoff it waits only for the matching
-    passes already running, at most the batch drain (30 minutes). With no archive configured, it does not wait.
+  - **The digests step waits on a timer.** Before submitting digests, the parent checks the open Focus Briefs and
+    Area re-checks of the papers the digests it writes would take, whenever they were queued
+    (`digests.waiting`, which reads the writer's own selection), every couple of minutes, a turn with a short
+    deadline, until it reads none or the cutoff comes. After the cutoff it waits only for the matching passes
+    already running at it, at most the batch drain (30 minutes). With no archive configured, it does not wait.
     How long it waits is recorded on the step's result.
   - `--limit` no longer bounds text passes. The inline wave and the 30-second loop go.
   - Chosen over the night dispatching its passes on its own account (2026-12-06, two review rounds): rebuilding
@@ -328,12 +332,19 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   process's memory, which the envelope rules out.
 
 - **D8. Digests are written unless the night's judging failed** (amended 2026-12-06). A failed step does not stop
-  the night, but the digests step runs only when intake, classify, analyse and grade each ended done and none failed
-  for more than 10% of the papers it took on (a provider outage that fails every call is a failed step). Otherwise
+  the night, but the digests step runs only when intake, classify, analyse and grade each ended done, intake may
+  have missed no category's listing of the night's day, and none failed for more than 10% of the papers it first
+  took on that night, each paper once (a provider outage that fails every call is a failed step; a paper an earlier
+  night failed on, tried again, counts neither way, so a quiet night retrying one stuck paper still writes its
+  digests). Otherwise
   the night writes no digests and records none, and ends done with failures naming the step and the share. Its
   papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
   whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
-  judging holds. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
+  judging holds. Written for the first time, a weekly follows that night's daily and recaps the dailies up to it; a
+  failed one is written again before that night's daily, its recap also running to that night. A topic's weekly
+  waits while a re-run of that topic runs: the nightly skips it, read again just before it writes each weekly, and
+  a later night whose judging holds and on which no re-run of the topic runs writes it, as a missing weekly. A paper first shown two or more weeks late, in
+  a week whose weekly was skipped or failed, can miss every weekly: an accepted edge (backlog). A withheld night records no failed digest, so it adds nothing for the failed-digest retry to take. `litwatch digests write` is
   the owner's explicit request and writes from what exists, as today, whatever the last night's judging did. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
@@ -543,3 +554,232 @@ section 6's leases).
     parent's `not_before` is its next turn's; store it apart from turn timing;
   - the child-vs-parent check compares the child's declared holds only: a child with none holds its `kind:key`
     admission at claim, unchecked against the parent; compare its effective holds, as admission reads them.
+
+**P3, as built** (on P7's declared work; where it differs from the notes above or adds to them):
+- Every P3 class is a row of `core.work.DECLARED`, and its level is the Structure table's: the nightly parents (the
+  fire, `nightly`, and the CLI's, `command:nightly`) in the nightly lane, holding `nightly` and `digests` exclusive
+  to their end; each step (`nightly:<step>`, `core.work.step`) holding a resource of its own, the digests step none
+  (its parent holds `digests`); job chunks by subtype (`job/process` and
+  `job/digest` the owner's, `job/digest` holding `digests`; `job/rerun` and `job/replay` background, each subtype
+  holding its own `job:<kind>`, a deviation from the table's "as today" (`job`): V4 needs a re-run's chunks and a
+  replay's to overlap, and Process to finish during a re-run's chunk; and as the nightly holds no `job`, a shared
+  hold would not keep a re-run off a verdict written beside it anyway, so a re-run's write checks instead, under
+  the taxonomy's and its paper's locks, that the topic's live version is still the one it graded under, else
+  drops the result, counted `stale`, not failed (`jobs.steps._held_back`)); Deep passes by
+  purpose (`deep/request` owner, `deep/automatic` passes lane, `deep/background` background); `command:digests`
+  holding `digests`, the intake commands holding `nightly`. Background work has no barrier: it runs during a
+  night at the lowest level, in its own lane. `store.work.relevel` gives every open row the level of its kind and
+  effective priority (`core.work.level_of`), so a classless row and a P7 Deep row the image before made the owner's
+  are levelled by priority; a declared class by its declaration.
+- Holds replace every per-route exclusion: a Write again or `litwatch digests write` sent during a started night,
+  and an intake command, wait for the parent's end ([digests-window] closed by `digests`); gone are
+  `NIGHTLY_DIGESTS`, the background barrier and its `passes` gate, the digest-writer special cases, the admission
+  routes (`store.jobs._ROUTES`, `jobs.commands.ADMISSIONS`), the run lock, `nightly_waits`, `unpublished`, `wake`
+  and the full-text owner-only rule.
+- The night's passes are queue work (D2, as amended 2026-12-06): no dispatch, reservation or stamp. The passes step
+  takes back the long claims an image before's batching nightly left, which no item of theirs runs
+  (`store.fulltext.take_back`, its leases still in force, counted `fulltext_taken_back` on the night's run in that
+  unit, their retry data kept; each pass's item submitted to take it over), reconciles, gives every open pass an item, and then, once under the nightly's row lock
+  (`store.fulltext.night_swept`, `scope.swept`), runs the base's retry sweep and adds `fulltext_reconciled` and
+  `fulltext_retried` to the night's run in that unit, so a step tried again counts neither twice (review round 2,
+  item 9) and retries no pass the night has failed since. Every text pass is claimed by its item's Worker; with the
+  schedule off (`nights_only`) a fresh one not the owner's only while a nightly runs, the owner's at once, and a
+  started try resumes whenever. Each try bills a `fulltext` run of its own.
+- Batched admission (D2's batching bullet): the take of a text pass's item not the owner's while a started nightly
+  batches its passes (`inputs.passes_batch_until`: its batch deadline when the Brief's route batches, ahead, its
+  cancel not asked) admits it batched (`store.work._batched`, read once per
+  statement as `night`), decided again with the rest of the admission once the row is locked, under the claim lock.
+  The lease carries it (`work_items.batch_until`): a batched item takes no slot of the passes lane and is counted in
+  none (`_admitted`); the gate's taking back a lapsed lease keeps it, as does giving the item back as `serve` stops
+  (`again` without `live`); its Worker's own try again (`again`) clears it, so a next try decides afresh, and so
+  does a promotion to the owner's while it is pending (`_declare`). A batched item whose pass the owner asked for
+  before its try started goes back for a normal slot (`store.fulltext.decide`'s `again`).
+  The Worker reads the lease, never the night: it claims the pass as wide as the deadline, a lease and the drain
+  (`fulltext.worker._wide`), and tries it under that deadline (`llm.context.spending`), its archive reads under one
+  allowance per archive shared by every batched try (`fulltext._batched_reads`, `CONCURRENCY`). A claim taking over
+  such a pass (its process gone) is the pass's one item's, `store.fulltext.decide`'s `_TAKEABLE`.
+- The digests' wait is a timer (D2): before the digests step the parent reads `digests.waiting`: the open Focus
+  Briefs and Area re-checks (`store.digests.waiting_passes`, whenever queued) of the papers each digest the night
+  writes (`digests.tonight`: failed ones again, the daily, a missing weekly, none of a topic a re-run of it is
+  running, `store.jobs.rerunning`) would take (`digests.selection`, the
+  writer's own, an Area's papers whose re-check is pending included), each look a turn raising `Wait` for
+  `WAIT_TICK` (two minutes) on, never past the cutoff; past it, only those running under a claim made by the cutoff
+  (`running_by`), up to the cutoff plus `DRAIN`. The parent's turns take the taxonomy lock shared, as the wait reads
+  the topics. With no archive (`archived`, fixed in the inputs from what `serve` or the CLI was given) it waits for
+  none. The outcome is fixed in the parent's scope (`waited`: `seconds` from its first look, `left`) and recorded
+  on the digests step's result; when some were left, `digest_wait_ended` is counted on the run in the turn that fixes
+  it, so a close by cancel, failure or rollback keeps it. `--no-digests` waits for nothing.
+- D8: once the passes step has ended, the parent fixes in its scope whether the digests are withheld
+  (`jobs.nightly._withheld`): intake, classify, analyse or grade ended failed; intake may have missed a category's
+  listing of the night's day (its result's `coverage`, `intake.collect.missed`: not harvested in full, and no feed
+  it holds, live or cached, lists that day; a Saturday, a Sunday, or a day whose live feed lists nothing is a quiet
+  day, with no listing to miss); or a step failed on more than 10% of the papers it first took on that night, each
+  paper once, as its latest try there ended (`judged`, a row per run, step, paper and topic the nightly's steps
+  write in the unit that records the result, a failure another try recorded first included, so a lost connection,
+  a race or a try again changes nothing; a paper graded on several topics failed when any did; one an earlier
+  night's failure stood on as the night took it on, `retried`, counts neither way; `store.runs.judged_shares`). The run's counts keep their per-topic tallies for Runs, and the
+  status line names the last run's papers judging failed on (`judging_failed`). Withheld, the night runs no digests step and neither waits nor writes nor records a digest; the run's
+  error names each step and its share and "no digests written". The papers stay due for the next night's dailies,
+  and `digests.nightly` writes the last full week's weekly of every topic that has none yet on any day, not only a
+  Monday, so a withheld weekly is written by the next night whose judging holds; every weekly it writes, a failed
+  one written again before the daily included, recaps the dailies up to the night's day (`through`); it reads
+  `store.jobs.rerunning` again just before writing each weekly (a retry's before the daily, a first write's after
+  it) and skips one a re-run of the topic began meanwhile; `digests write` and Write again are unchanged.
+- Re-runs leave alone the papers the open night is still due to grade: while a started nightly's grade step has
+  not ended (`store.work.night_grading`), a re-run's grading leaves the papers `grading.due` gives the night for its
+  topic (`night`) and those the night has yet to classify (`pending`, `store.classifications.unclassified`).
+  Decided as it reads them and again under each paper's lock before it records (`jobs.steps._held_back`). They are
+  kept on the job (`jobs.deferred`) while its cursor moves on, so the rest of its scope goes on beside the night,
+  a paper it tried and failed on failing for Try again; once the night's grade step has ended, its next chunk
+  takes them again: one the night gave a verdict under the topic's version is done, the others graded, a failure
+  failing the job for Try again. A scope otherwise graded waits for them; a topic edited meanwhile fails the job,
+  as one edited before its cursor reached the end (`jobs.reruns.edited_since`); the stale ones count `stale`
+  and stay on the job (`jobs.deferred`), so the edit fails it, or, the topic edited back, its next chunk grades
+  them (`jobs.reruns`). A re-run may grade a paper the night's digests take; a topic's weekly waits while a re-run of
+  it runs (D8).
+- A text pass's try sent in a night's batches makes no normal call outside the lane's capacity: one that would (a
+  fallback rung whose provider does not batch, a batch that would not take its request, the deadline past) raises
+  `llm.context.NeedsAdmission` before it is sent; the Worker gives the pass back and puts its item back marked
+  (`store.work.NORMAL_CALLS`), so its next take is the lane's ordinary admission.
+- A fire the image before P3 had taken (`EARLIER_ATTEMPT`) goes on with the schedule off: neither the startup sweep
+  (`store.work.end_unstarted`) nor its first claim's check (`jobs.scheduler.unserved`) ends it unrun.
+- A failed grading or analysis is recorded only while its ladder is as the try read it (`store.failures.moved`,
+  under the paper's lock): two tries begun on one rung record one failure, so no fallback is skipped.
+- The passes step's retry sweep is the base's (`store.fulltext.retry_failed`), on the regular queue's passes only (a
+  re-run's failed ones come to it as the re-run ends), run once: a standalone failure
+  during the night, a Brief begun before it and failing as it grades, is retried, as the base retried every failure
+  from before its wave.
+- Job chunks run on the step Services (D3). The jobs Worker's registry (`open`, `starting`, `active`) changes
+  under one short lock (`JobWorker.registry`); `_evict` and `_close(only=)` never take a run whose job has a chunk
+  running here (`active`), so a chunk never records on a closed run.
+- The passes step counts `fulltext_retried` on the run in the unit that made those passes ready, so only once it
+  commits ([retry-count]).
+- The run's close sums the `result.counts` of the parent's steps in the unit that closes the run, the passes step's
+  sweep already on it; a step that raises adds what it counted itself (`jobs.nightly.StepWorker._kept`). The
+  rollback step folds the same sums into the runs it closes, retallies their calls with the sent-call predicate
+  ([rollback-tally]), and clears `batch_until` from every open item, which the image before does not read.
+- An open fire the image before had attempted keeps that in its scope as it becomes a parent
+  (`store.work.EARLIER_ATTEMPT`), and the scheduler's catch-up does not end it as too late (review round 2, item
+  10). A parent keeps alive only the run it owns now (`runs.ALIVE`, `p.run_id = r.id`; item 12).
+- P3 notes kept as requirements: a parent's `finish` that fails is retried (`gates.work.TryAgain`); the image
+  before's open nightly rows become parents as `serve` starts, before anything is taken
+  (`store.work.earlier_nightlies`, with their declared holds), each back to pending with no turn, claim or run, so
+  two a hard stop left claimed never hold `nightly` at once; cancel is durable between turns (`store.work.cancel`,
+  `cancellable`, `tried_once`, `retire_steps`; the turn after a cancel closes the run, `jobs.nightly.cancelled`); a
+  supervisor removes only the cancel listener its own claim registered (`gates.work`).
+- The P2-turns notes: a pending parent made more urgent before its first claim has its new holds checked against
+  its attached children (`store.work._check_children`); a started parent's resubmission keeps its own `not_before`
+  apart from turn timing (`wanted_at`, which `store.work.end` gives the successor); a child is checked against its
+  parent by its effective holds, a child with none by its `kind:key` admission (`store.work._check_parent`).
+- Superseded P3 notes: "A pending fire counts as a nightly that waits" and the barrier's index
+  (`work_items_open_parents`) went with the barrier (holds make them moot).
+- Migration 0060 adds `wanted_at` and `batch_until`, and routes the open job chunks, Deep passes, text passes'
+  attempts and CLI intake and digests commands by their declared classes (lane, admission, holds, needs).
+  Nightly rows and levels are left to `serve`'s startup (`earlier_nightlies`, `relevel`), which an upgrade after a
+  rollback reaches too.
+
+## Rolling back from P3
+
+The image before P3 runs no parent turns: its nightly is one item under the run lock, its job chunks one admission
+(`job`) in the owner lane, its Deep passes in the owner lane, each class keeping its P7 name (`job/rerun`, say). `serve` is stopped first and no CLI command runs (as for A2's P3). Before the image before starts,
+in one transaction, in the stack's terms:
+
+```sh
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+-- The nightlies P3 started: their runs closed with an error, so the image before counts them unserved and its
+-- `tonight` jobs runnable, with what their steps counted, summed as the nightly's close sums them (each step's
+-- result); the passes step's sweep added its counts to the run as it committed, once.
+UPDATE runs r SET finished_at = now(), error = 'rolled back to the image before P3',
+  counts = coalesce(r.counts, '{}') || coalesce((
+    SELECT jsonb_object_agg(c.key, coalesce((r.counts ->> c.key)::bigint, 0) + c.n)
+    FROM (SELECT k.key, sum((k.value #>> '{}')::bigint) AS n
+          FROM work_items n JOIN work_items x ON x.parent_id = n.id
+          CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(x.result -> 'counts') = 'object'
+                                             THEN x.result -> 'counts' ELSE '{}' END) k
+          WHERE n.run_id = r.id AND n.turns AND jsonb_typeof(k.value) = 'number'
+          GROUP BY k.key) c), '{}')
+WHERE r.finished_at IS NULL
+  AND r.id IN (SELECT run_id FROM work_items WHERE turns AND state <> 'ended' AND run_id IS NOT NULL);
+-- Their calls and cost retallied from the calls sent (the journal's charges), as a run's close tallies them
+-- (`store.calls.tally`): a try that ended after the night's last turn counted its calls on no tally. A row
+-- settled as its staged batch was not made, before anything was sent, is no call.
+UPDATE runs r SET cost = t.cost, counts = jsonb_set(r.counts, '{calls}', t.calls)
+FROM runs x CROSS JOIN LATERAL (
+  SELECT round(coalesce(sum(q.cost), 0)::numeric, 4) AS cost,
+    coalesce(jsonb_object_agg(q.operation, jsonb_build_object('calls', q.calls, 'cost', q.cost)), '{}') AS calls
+  FROM (SELECT operation, count(*) AS calls, coalesce(sum((usage ->> 'cost')::numeric), 0)::float AS cost
+        FROM inference_calls WHERE run_id = x.id AND (responded_at IS NOT NULL OR error IS NOT NULL
+          OR (batch_id IS NOT NULL AND batch_id NOT LIKE 'staged:%'))
+          AND (error IS NULL OR error NOT IN ('provider: the batch was not made: its deadline passed',
+                                              'provider: the batch was not made: no call waits on it'))
+        GROUP BY operation) q) t
+WHERE r.id = x.id AND x.error = 'rolled back to the image before P3' AND x.finished_at = now();
+-- The batch deadline a try P3 sent in a night's batches carries on its item (`batch_until`), which the image
+-- before does not read: cleared from every open item, so after an upgrade again each try is decided afresh. Such a
+-- try's pass, running with a lease past its batch deadline, the image before's nightly takes back, as it takes back
+-- its own.
+UPDATE work_items SET batch_until = NULL WHERE state <> 'ended' AND batch_until IS NOT NULL;
+-- Their steps, and every open command item (the CLI's nightly among them: run it again by hand, with its flags).
+UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P3',
+  ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false
+WHERE state <> 'ended' AND (kind LIKE 'nightly:%' OR kind LIKE 'command:%');
+-- A fire P3 started, and one submitted ahead for a later time: ended, its lasting key freed (by the item's own
+-- id, so a second rollback frees it too). One submitted ahead the image before's scheduler submits again at its
+-- time. One started is submitted again here, under its own key, due now, as the image before's plain item (its
+-- class, lane and admission `nightly`, its hold that admission): its run closed unserved above, the image
+-- before's fire runs it, whose scheduler would not, its catch-up (six hours) over.
+WITH ended AS (
+  UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P3',
+    ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false,
+    key = key || ' (P3 ' || id || ')'
+  WHERE kind = 'nightly' AND state <> 'ended' AND (attempts > 0 OR not_before > now())
+  RETURNING id, kind, key, work_class, lane, priority, level, lasting, attempts),
+again AS (
+  INSERT INTO work_items (kind, key, scope, work_class, admission, lane, not_before, priority, level, lasting,
+                          turns)
+  SELECT kind, left(key, length(key) - length(' (P3 ' || id || ')')), '{}', work_class, 'nightly', lane, now(),
+    priority, level, lasting, false
+  FROM ended WHERE attempts > 0
+  RETURNING id)
+INSERT INTO work_holds (item_id, resource, exclusive) SELECT id, 'nightly', true FROM again;
+-- A fire due already and never taken: a plain item, which the image before runs now, holding `nightly` alone.
+UPDATE work_items SET turns = false WHERE kind = 'nightly' AND state = 'pending';
+DELETE FROM work_holds h USING work_items w
+WHERE h.item_id = w.id AND w.kind = 'nightly' AND w.state = 'pending' AND h.resource = 'digests';
+-- Job chunks and Deep passes a hard stop left running, given back first: two running chunks of P3's admissions
+-- would share the image before's one (`work_items_admitted`). Then in its lanes, admission and holds (a Deep pass
+-- holds `deep` in both images).
+UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL,
+  not_before = LEAST(not_before, now()), resubmitted = false
+WHERE kind IN ('job', 'deep') AND state = 'running';
+UPDATE work_items SET lane = 'owner', admission = 'job' WHERE kind = 'job' AND state <> 'ended';
+UPDATE work_items SET lane = 'owner' WHERE kind = 'deep' AND state <> 'ended';
+DELETE FROM work_holds h USING work_items w WHERE h.item_id = w.id AND w.kind = 'job' AND w.state <> 'ended';
+INSERT INTO work_holds (item_id, resource, exclusive)
+SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
+-- A re-run with papers P3 left to a night or found stale (`jobs.deferred`), which the image before does not read: its cursor goes
+-- back to the start of its scope and the list and its failure total are cleared, so its re-run grades again what has
+-- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh.
+UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed' WHERE deferred <> '[]';
+COMMIT;
+SQL
+```
+
+The P7 image re-levels every open row by its priority as it starts (`store.work.relevel`), so levels need no
+statement here. Migration 0060 (its column and index kept, the rest data) stays recorded, so upgrading again does
+not apply it. Before the P3 image's `serve` starts again, with `serve` stopped, run its statements again (they are
+idempotent): they give back the job chunks a stop left running and put every open job chunk, Deep pass, text
+pass's attempt (an automatic one needing its night's routing again) and CLI intake or digests command where P3
+submits it, which `store.work.ensure` and a successor would otherwise keep as
+the image before left it:
+
+```sh
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 -1 \
+  < src/litwatch/store/migrations/0060_nightly_steps.sql
+```
+
+As `serve` starts, it also makes the image before's open nightly items parents, with their declared holds, before
+anything is taken (`store.work.earlier_nightlies`), and re-levels every open row (`store.work.relevel`). The
+rehearsal (V3's sandbox) runs a P3 night killed mid-step, this rollback, the image before's night for the same fire,
+and the upgrade again with a re-run queued.

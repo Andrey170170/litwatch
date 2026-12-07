@@ -38,6 +38,26 @@ class IntakeResult:
         return self.fetched - self.inserted - self.updated
 
 
+def missed(details: dict[str, Any], day: date) -> list[str]:
+    """The categories whose listing of `day` an intake (its `details`) may have missed: not
+    harvested in full, and no feed it holds, the live one or one cached, lists `day` (no feed
+    at all, or only earlier days': a live feed fetched before the day's announcement is one).
+    A quiet day has no listing to miss: a Saturday or a Sunday, or a day whose live feed lists
+    nothing, as arXiv's does on a day it announces nothing (a holiday). A night's digests are
+    withheld on any (docs/plans/a3-lanes.md, D8)."""
+    if day.weekday() >= 5:
+        return []
+    found = []
+    for category, info in sorted(details.get("categories", {}).items()):
+        if info.get("complete"):
+            continue
+        live = info.get("feed_dates", []) if info.get("feed_archived") else None
+        if live == [] or day.isoformat() in {*(live or []), *info.get("cached_feed_dates", [])}:
+            continue
+        found.append(category)
+    return found
+
+
 async def _state(db: DatabaseGate, category: str, since: date, run_id: int) -> dict[str, Any]:
     """The category's checkpoint row, its first day persisted even if every source fails on
     the first attempt. A rolling three-day window must never erase an older unresolved gap."""

@@ -4,8 +4,6 @@ cuts or a dead run left open is handled without paying twice."""
 
 import asyncio
 import json
-import time
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -25,7 +23,8 @@ from litwatch.core.budget import CallStart, Found
 from litwatch.core.fulltext import LEASE
 from litwatch.core.work import ItemState, WorkItem
 from litwatch.gates.context import Work, working
-from litwatch.gates.database import LOCKS, DatabaseGate, Shares
+from litwatch.gates.database import DatabaseGate, Shares
+from litwatch.gates.work import WorkGate
 from litwatch.jobs import nightly
 from litwatch.jobs.context import model_run
 from litwatch.llm import (
@@ -49,6 +48,7 @@ from litwatch.store import fulltext as fulltext_store
 from litwatch.store import papers as papers_store
 from litwatch.store import runs
 from litwatch.store import taxonomy as taxonomy_store
+from litwatch.store import work as queue
 from litwatch.store.calls import CallJournal
 from tests import briefs as ft
 from tests import digesting as dg
@@ -69,6 +69,7 @@ from tests.fakes import (
 )
 from tests.fakes_http import FakeArchive
 from tests.sessions import Session, in_read, in_write
+from tests.working import ended, nightly_run, nightly_workers, serving
 
 
 class Answer(BaseModel):
@@ -492,7 +493,7 @@ async def test_a_dead_runs_batch_refused_for_the_account_fails_the_provider_with
 ):
     gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask("account" if refused == "the request" else 0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()  # the run dies with its batch open, recorded on its call's row
     with pytest.raises(asyncio.CancelledError):
         await asked
@@ -1110,7 +1111,7 @@ async def test_a_batched_night_records_what_an_unbatched_one_does(conn: Session,
         anthropic = BatchingProvider("anthropic", models.respond)
         when = tonight(late=batching == "late") if batching else None
         async with gate_on(c) as db, factory(models.respond, anthropic, db, steps.CONFIG) as gate:
-            await nightly.run(db, steps.CONFIG, fetch=False, models=gate, night=when)
+            await nightly_run(db, steps.CONFIG, fetch=False, models=gate, night=when)
         return await records(c), anthropic
 
     expected, plain = await one_night(conn, None)
@@ -1124,43 +1125,17 @@ async def test_a_batched_night_records_what_an_unbatched_one_does(conn: Session,
         assert anthropic.batches == {} and len(anthropic.calls) == len(plain.calls)
 
 
-async def test_a_run_whose_deadline_passes_before_its_steps_waits_for_the_nights_passes(
-    conn: Session, db, monkeypatch
-):
-    """A run started in the window whose deadline passed by its steps does not batch, and its
-    digests still wait for the passes queued since the night's first run."""
+async def test_a_run_whose_deadline_passed_does_not_batch(conn: Session, db):
+    """A run started in the window after its deadline does not batch: what its first turn
+    fixed."""
     night = tonight(late=True)
-    first = await started(conn, "nightly")
-    waited = []
-
-    async def wait_for_texts(db, config, run, since, deadline, limit=None):
-        waited.append((since, deadline - time.monotonic()))
-
-    monkeypatch.setattr(nightly, "wait_for_texts", wait_for_texts)
     anthropic = BatchingProvider("anthropic", respond)
     async with factory(respond, anthropic, db, steps.CONFIG) as gate:
-        await nightly.run(db, steps.CONFIG, fetch=False, models=gate, night=night)
-    began = (await in_read(conn, runs.get, first))["started_at"]
-    ((since, left),) = waited
-    assert since == began and anthropic.batches == {}
-    assert left <= 0  # the night's deadline has passed: no wait begins again
-
-
-async def test_leases_are_taken_back_after_a_taxonomy_edit_in_flight(conn: Session, db):
-    """Under the taxonomy lock, shared, as every settle: never in another order than a taxonomy
-    save dropping the same passes."""
-    async with await sessions.connect(conn.test_dsn, conn.test_schema) as other:
-        async with other.transaction():
-            await other.execute("SELECT pg_advisory_xact_lock(%s)", (LOCKS["taxonomy"].key,))
-            taking = asyncio.create_task(take_back(db))
-            await asyncio.sleep(0.3)
-            assert not taking.done()
-        assert await asyncio.wait_for(taking, 2) == 0
-
-
-async def take_back(db) -> int:
-    async with db.write("take back leases", taxonomy="shared") as unit:
-        return await fulltext_store.take_back(unit, LEASE)
+        await nightly_run(db, steps.CONFIG, fetch=False, models=gate, night=night)
+    (parent,) = await (await conn.execute("SELECT scope FROM work_items WHERE turns")).fetchall()
+    inputs = parent["scope"]["inputs"]
+    assert inputs["batch_until"] is None and inputs["passes_batch_until"] is None
+    assert anthropic.batches == {}
 
 
 def batch_recorded(conn: Session):
@@ -1175,7 +1150,13 @@ def batch_recorded(conn: Session):
 
 
 async def passing(conn: Session):
-    """The full-text tests' paper, classified and analysed, graded central: its Brief queued."""
+    """The full-text tests' paper, classified and analysed, graded central: its Brief queued
+    after the night's first run (`tonight`'s night began an hour ago), so its digests wait for
+    it; its item not yet submitted, so the night's passes step submits it and takes it on."""
+    await conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at) "
+        "VALUES ('nightly', now() - interval '30 minutes', now() - interval '29 minutes')"
+    )
     await settling.save_tree(conn, TREE)
     await in_write(conn, papers_store.upsert, [ft.P])
     await conn.execute(
@@ -1185,137 +1166,165 @@ async def passing(conn: Session):
     )
     await ft.analysed(conn, "solid")  # nothing left for the night's other steps
     await ft.graded(conn, "central")
+    await conn.execute("DELETE FROM work_items")
 
 
-async def test_a_nightly_started_again_takes_back_its_passes_and_pays_for_nothing_twice(
-    conn: Session, db, monkeypatch
-):
-    """V6: a nightly killed with its pass's call in an open batch; the next one takes the pass
-    back at once and has it answered from that batch."""
-    await passing(conn)
-    fake = ft.ready(FakeArchive())
-    monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
-    writer = ft.Writer()
-    anthropic = BatchingProvider("anthropic", writer.respond, hold=True)
-    night = tonight()
+async def killed_in_its_batch(conn: Session, db, writer, anthropic) -> None:
+    """A batching nightly whose recorded pass's call is in an open batch, killed once a restart
+    can attach to the batch; its pass stays claimed for the batch's window."""
     dead = factory(writer.respond, anthropic, db, ft.CONFIG)  # the killed process's
-    killed = asyncio.create_task(nightly.run(db, ft.CONFIG, fetch=False, models=dead, night=night))
-    await until(batch_recorded(conn))  # killed only once a restart can attach
+    killed = asyncio.create_task(
+        nightly_run(db, ft.CONFIG, fetch=False, models=dead, night=tonight())
+    )  # its digests wait for the pass
+    await until(batch_recorded(conn), 20)
     killed.cancel()
     await asyncio.gather(killed, return_exceptions=True)
     await dead.close()
     (row,) = await ft.passes(conn)
     assert row["state"] == "running" and row["lease_until"] > datetime.now(UTC) + LEASE
-    # Started again late: less of the lease is left than a worker's, and it is still taken back.
-    await conn.execute(
-        "UPDATE fulltext_passes SET tried_at = now() - interval '5 hours', "
-        "lease_until = now() + interval '10 minutes'"
-    )
+
+
+async def night_and_passes(conn: Session, db, gate: ModelGate, archive) -> None:
+    """A batching nightly to its end, its text passes served on a gate of their own until the
+    pass is done, so the nightly's gate stopping as it ends cuts none off."""
+    workers = nightly_workers(db, ft.CONFIG, gate, archive)
+    passes = {fulltext_store.TEXT_WORK: workers.pop(fulltext_store.TEXT_WORK)}
+    async with serving(WorkGate(db), passes):
+        await nightly_run(
+            db, ft.CONFIG, fetch=False, models=gate, night=tonight(), with_digests=False,
+            workers=workers,
+        )  # fmt: skip
+        await until(pass_done(conn), 20)
+
+
+def pass_done(conn: Session):
+    async def check() -> bool:
+        return (await ft.passes(conn))[0]["state"] == "done"
+
+    return check
+
+
+async def test_a_nightly_started_again_takes_back_its_passes_and_pays_for_nothing_twice(
+    conn: Session, db, monkeypatch
+):
+    """V6: a nightly killed with its recorded pass's call in an open batch; started again, the
+    pass's own item takes back the batching claim at once and has it answered from that batch."""
+    await passing(conn)
+    fake = ft.ready(FakeArchive())
+    monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
+    monkeypatch.setattr(nightly, "WAIT_TICK", timedelta(milliseconds=200))
+    writer = ft.Writer()
+    anthropic = BatchingProvider("anthropic", writer.respond, hold=True)
+    await killed_in_its_batch(conn, db, writer, anthropic)
+    (parent,) = await (await conn.execute("SELECT id FROM work_items WHERE turns")).fetchall()
 
     anthropic.end("msgbatch_1")
     async with factory(writer.respond, anthropic, db, ft.CONFIG) as gate:
-        run_id = await nightly.run(db, ft.CONFIG, fetch=False, models=gate, night=night)
-    counts = (await in_read(conn, runs.get, run_id))["counts"]
-    assert (counts["fulltext_taken_back"], counts["briefs_written"]) == (1, 1)
+        workers = nightly_workers(db, ft.CONFIG, gate, ft.archive(fake))
+        async with serving(WorkGate(db), workers):
+            await until(ended(db, parent["id"]), 20)
+            await until(pass_done(conn), 20)
     assert (len(anthropic.batches), anthropic.calls) == (1, [])  # submitted once, by the first
-    assert (await ft.passes(conn))[0]["state"] == "done"
 
 
 @pytest.mark.parametrize("still_running", [False, True])
 async def test_a_worker_answers_from_a_dead_nightlys_batch_rather_than_paying_again(
     conn: Session, db, monkeypatch, still_running
 ):
-    """A nightly dies with its pass's call in a batch and is not started again; once the lease
-    runs out the service's worker takes the pass and is answered from that batch if it ended,
-    without waiting on it if not."""
+    """A nightly dies with its pass's call in a batch and is given up, ended as its cancel ends
+    it; once the lease runs out the pass's own item takes it over, its lease still carrying the
+    night's batch deadline, and is answered from that batch if it ended; if not, once that
+    deadline is past, it is cancelled, and the try, which may only batch, is put back to take the
+    lane's admission, its unanswered call then a normal call (review round 2 of P3e, item 10).
+    The try is on a `fulltext` run of its own."""
     await passing(conn)
     fake = ft.ready(FakeArchive())
     monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
     writer = ft.Writer()
     anthropic = BatchingProvider("anthropic", writer.respond, hold=True)
-    dead = factory(writer.respond, anthropic, db, ft.CONFIG)  # the killed process's
-    killed = asyncio.create_task(
-        nightly.run(db, ft.CONFIG, fetch=False, models=dead, night=tonight())
+    await killed_in_its_batch(conn, db, writer, anthropic)
+    (parent,) = await (
+        await conn.execute("SELECT id, run_id FROM work_items WHERE turns")
+    ).fetchall()
+    await conn.execute(
+        "UPDATE work_items SET state = 'ended', outcome = 'failed', error = %s, ended_at = now() "
+        "WHERE id = %s",
+        (queue.CANCELLED, parent["id"]),
     )
-    await until(batch_recorded(conn))  # killed only once a restart can attach
-    killed.cancel()
-    await asyncio.gather(killed, return_exceptions=True)
-    await dead.close()
     await conn.execute("UPDATE fulltext_passes SET lease_until = now() - interval '1 second'")
     gate = factory(writer.respond, anthropic, db, ft.CONFIG)  # the service's
-    worked = fulltext.work(db, ft.CONFIG, ft.archive(fake), models=gate)
-    if still_running:  # cancelled and given up at once: a normal call, well within the lease
-        found = await asyncio.wait_for(worked, 5)
-        assert (anthropic.cancelled, len(anthropic.calls)) == (["msgbatch_1"], 1)
-    else:
-        anthropic.end("msgbatch_1")
-        found = await worked
-        assert anthropic.calls == []
-    assert found == {"briefs_written": 1} and len(anthropic.batches) == 1
+    from litwatch.fulltext.worker import TextPassWorker  # noqa: PLC0415
+    from tests.working import take  # noqa: PLC0415
+
+    await conn.execute(  # the dead run's item, its lease run out, taken back
+        "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
+        "not_before = now() WHERE kind = 'fulltext'"
+    )
+    if still_running:  # the dead night's batch deadline, which its lease carries, past
+        await conn.execute(
+            "UPDATE work_items SET batch_until = now() - interval '1 minute' "
+            "WHERE kind = 'fulltext'"
+        )
+    item = await take(WorkGate(db), ["fulltext"])
+    assert item is not None and item.batch_until is not None
+    passes = TextPassWorker(db, ft.CONFIG, ft.archive(fake), gate)
+    with working(Work(item)):
+        if still_running:  # cancelled at the past deadline, ended unanswered: a normal call
+            worked = asyncio.create_task(passes(item))
+
+            async def cancelled() -> bool:
+                return anthropic.cancelled == ["msgbatch_1"]
+
+            await until(cancelled, 5)
+            anthropic.end("msgbatch_1", set())
+            later = await asyncio.wait_for(worked, 5)
+            assert later is not None and anthropic.calls == []
+        else:
+            anthropic.end("msgbatch_1")
+            await passes(item)
+            assert anthropic.calls == []
+    if still_running:
+        async with db.write("test: the gate puts it back") as unit:
+            assert await queue.again(unit, item, later.at)
+        again = await take(WorkGate(db), ["fulltext"])
+        assert again is not None and again.id == item.id and again.batch_until is None
+        with working(Work(again)):
+            await passes(again)
+        assert len(anthropic.calls) == 1
+    (row,) = await ft.passes(conn)
+    found = await conn.execute("SELECT counts FROM runs WHERE kind = 'fulltext'")
+    written = [(r["counts"] or {}).get("briefs_written") for r in await found.fetchall()]
+    assert row["state"] == "done" and written.count(1) == 1
+    assert len(anthropic.batches) == 1
     await gate.close()
 
 
-@asynccontextmanager
-async def nightly_running(conn: Session):
-    """Another session holds the run lock, as a nightly does."""
-    async with gate_on(conn) as other, other.held("run"):
-        yield
-
-
-async def batching_work(conn: Session, writer, fake, anthropic, until=None):
-    """`fulltext.work` as a nightly runs it, batching until `until` (the night's deadline)."""
-    async with (
-        gate_on(conn) as db,
-        factory(writer.respond, anthropic, db, ft.CONFIG) as gate,
-        model_run(db, "nightly", models=gate) as run,
-    ):
-        with spending(deadline=until or tonight()[1]):
-            return await fulltext.work(db, ft.CONFIG, ft.archive(fake), run=run)
-
-
-async def test_during_a_nightly_its_automatic_passes_are_its_own_batched(conn: Session):
-    """V8: the service's worker leaves an automatic pass to the nightly, which batches it."""
+async def test_a_batching_night_batches_the_automatic_pass_it_takes_on(
+    conn: Session, db, monkeypatch
+):
+    """V8 (A3's D2): the automatic pass's own item, a plain one, taken while the night batches,
+    carries the night's batch deadline on its lease and batches its call to it."""
     await passing(conn)
     fake, writer = ft.ready(FakeArchive()), ft.Writer()
+    monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
     anthropic = BatchingProvider("anthropic", writer.respond)
-    async with nightly_running(conn):
-        assert await ft.work(conn, fake, writer) == {}  # the worker
-        assert (await ft.passes(conn))[0]["state"] == "awaiting_text"
-        assert await batching_work(conn, writer, fake, anthropic) == {"briefs_written": 1}
+    async with factory(writer.respond, anthropic, db, ft.CONFIG) as gate:
+        await night_and_passes(conn, db, gate, ft.archive(fake))
+    (item,) = await (
+        await conn.execute("SELECT * FROM work_items WHERE kind = 'fulltext'")
+    ).fetchall()
+    (parent,) = await (await conn.execute("SELECT scope FROM work_items WHERE turns")).fetchall()
+    until_ = datetime.fromisoformat(parent["scope"]["inputs"]["batch_until"])
+    assert item["parent_id"] is None and item["batch_until"] == until_
     assert (len(anthropic.submitted), anthropic.calls) == (1, [])
 
 
-async def test_a_worker_leaves_the_nightly_its_passes_from_the_claim_after_it_starts(
-    conn: Session, monkeypatch
-):
-    """V8: a worker already working when the nightly starts takes no automatic pass after."""
-    await passing(conn)
-    other = ft.P.model_copy(update={"id": "2610.00099"})  # its Brief queued after P's
-    await in_write(conn, papers_store.upsert, [other])
-    cols = ", ".join(c for c in (await ft.passes(conn))[0] if c not in ("id", "paper_id"))
-    await conn.execute(
-        f"INSERT INTO fulltext_passes (paper_id, {cols}) SELECT %s, {cols} "
-        "FROM fulltext_passes WHERE paper_id = %s",
-        (other.id, ft.P.id),
-    )
-    starts = iter([False, True, True])  # the nightly takes the lock after the first claim
-
-    async def held(self, name, *, mine=None):
-        return next(starts)
-
-    monkeypatch.setattr(DatabaseGate, "held_elsewhere", held)
-    monkeypatch.setattr(fulltext, "BATCH", 1)
-    assert await ft.work(conn, ft.ready(FakeArchive()), ft.Writer()) == {"briefs_written": 1}
-
-
-@pytest.mark.parametrize("batched", [True, False], ids=["batched", "late"])
 @pytest.mark.parametrize("action", ["now", "pdf"])
-async def test_during_a_nightly_the_owners_pass_is_the_workers_at_once(
-    conn: Session, monkeypatch, action, batched
+async def test_during_a_batching_night_the_owners_pass_is_not_batched(
+    conn: Session, db, monkeypatch, action
 ):
-    """V8: "run it now" and "Use the PDF" make the pass the owner's: the nightly leaves it,
-    batching or not (`late`: past its deadline), and the service's worker runs it with a normal
-    call while the nightly holds the lock."""
+    """V8: "run it now" and "Use the PDF" make the pass the owner's: the night takes it on
+    without its batch deadline, so its item runs it with a normal call at once."""
     read = PdfText("From the PDF. " * 40, ((0, 560),))
     monkeypatch.setattr("litwatch.archive.text.read_pdf", lambda pdf: read)
     await passing(conn)
@@ -1326,13 +1335,13 @@ async def test_during_a_nightly_the_owners_pass_is_the_workers_at_once(
     _, http = ft.client(conn)
     async with http:
         assert (await http.post(f"/api/settings/fulltext/{row['id']}/{action}")).status_code == 204
+    await conn.execute("DELETE FROM work_items")
     fake = ft.ready(FakeArchive())
+    monkeypatch.setattr(fulltext, "archive_for", lambda config: ft.archive(fake))
     anthropic = BatchingProvider("anthropic", writer.respond)
-    until = None if batched else datetime.now(UTC)
-    async with nightly_running(conn):
-        assert await batching_work(conn, writer, fake, anthropic, until) == {}
-        assert await ft.work(conn, fake, writer) == {"briefs_written": 1}
-    assert anthropic.batches == {}
+    async with factory(writer.respond, anthropic, db, ft.CONFIG) as gate:
+        await night_and_passes(conn, db, gate, ft.archive(fake))
+    assert anthropic.batches == {} and len(anthropic.calls) == 1
 
 
 async def test_topics_digests_written_together_are_those_written_one_after_another(conn: Session):
@@ -1950,7 +1959,7 @@ async def test_a_batched_refusal_is_settled_on_its_row_though_its_call_was_cance
     that waited on it."""
     gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask("refuse")))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     anthropic.end("msgbatch_1")
@@ -1967,7 +1976,7 @@ async def test_a_flight_outliving_its_cancelled_first_call_saves_the_reply_the_w
     flight saves the batch's reply on its row, and the waiter is given it, reused."""
     gw, anthropic, _, _ = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     first = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     second = asyncio.create_task(gw.ask("brief", ask(1)))
     (flight,) = gw.gate.flights.values()
     await until(lambda: flight.callers == 2)
@@ -2050,7 +2059,7 @@ async def test_a_settled_batch_read_again_does_not_observe_its_account_error_aga
     dead = CallJournal(db, await started(conn, "nightly"))
     gw, anthropic, _, clock = batching(dead, hold=True)
     asked = [asyncio.create_task(gw.ask("brief", ask(n))) for n in (0, "account")]
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     for task in asked:
         task.cancel()
     await asyncio.gather(*asked, return_exceptions=True)
@@ -2122,7 +2131,7 @@ async def test_an_item_asking_again_takes_the_refusal_its_dead_attempts_batch_ga
     gw, anthropic, openrouter, clock = batching(CallJournal(db, dead), hold=True)
     with working(a_work_item(item)):
         asked = asyncio.create_task(gw.ask("brief", ask("refuse")))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -2207,7 +2216,7 @@ async def test_a_call_without_a_deadline_looks_once_at_a_batch_recovery_follows(
     neither cancelled nor given up on, and accounted for once it ends."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -2278,7 +2287,7 @@ async def test_a_batch_whose_item_is_claimed_again_is_taken_over_from_the_dead_c
     gw, anthropic, _, clock = batching(CallJournal(db, dead), hold=True)
     with working(a_work_item(await item_of(conn, dead))):
         asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -2339,7 +2348,7 @@ async def test_a_run_past_its_deadline_waits_for_a_dead_runs_batch_it_asks_again
     and waits for it, keeping the answer it had; a call without a deadline would look once."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -2401,7 +2410,7 @@ async def test_a_call_without_a_deadline_looks_once_at_a_live_items_batch_this_g
     gw.batchers["anthropic"].poll = 60.0
     with working(a_work_item(await item_of(conn, run))):
         asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     await asyncio.sleep(0.05)  # its first look made: the next in a minute
     anthropic.end("msgbatch_1")
     job = Tonight(gw.gate, CallJournal(db, await started(conn, "job")), deadline=None)
@@ -2626,7 +2635,7 @@ async def test_a_call_whose_look_fails_takes_the_answer_saved_meanwhile_not_a_no
     for a normal call."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -2960,7 +2969,7 @@ async def test_a_call_asked_again_after_its_lease_was_lost_waits_on_its_batch_wi
     item = a_work_item(await item_of(conn, run))
     with working(item):
         asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     with working(item):
@@ -2994,7 +3003,7 @@ async def test_a_call_without_a_deadline_waiting_on_a_batched_request_looks_once
 
     monkeypatch.setattr(anthropic, "status", counted)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     await until(lambda: looks)  # its first look made: the next in a minute
     job = Tonight(gw.gate, CallJournal(db, await started(conn, "job")), deadline=None)
     answer = await asyncio.wait_for(job.ask("brief", ask(1)), 3)
@@ -3106,7 +3115,7 @@ async def test_a_caller_cancelled_once_its_batch_is_made_leaves_its_flight_to_sa
 
     monkeypatch.setattr(anthropic, "results", counted)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     anthropic.end("msgbatch_1")
@@ -3343,7 +3352,7 @@ async def test_a_flight_whose_starter_left_makes_no_normal_call_after_its_batch_
     gw, anthropic, _, _ = batching(CallJournal(db, first), hold=True)
     anthropic.unanswered = lambda request: True
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     (flight,) = gw.gate.flights.values()
     door = Tonight(gw.gate, CallJournal(db, await started(conn, "nightly")))
     other = asyncio.create_task(door.ask("brief", ask(1)))
@@ -3371,7 +3380,7 @@ async def test_a_flight_without_a_deadline_whose_starter_left_waits_for_its_batc
     flight waits for the batch's end rather than one look, and saves the batch's answer."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(0)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -3466,7 +3475,7 @@ async def test_a_call_waits_on_an_older_batch_when_the_newest_is_a_live_claims_n
     adopted, rather than paying for a normal call or a new batch."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()  # the run dies with its batch open
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()
@@ -3495,7 +3504,7 @@ async def test_a_call_waits_on_a_batch_followed_here_before_adopting_a_newer_one
     which needs no provider read, rather than adopting the newer one."""
     gw, anthropic, _, clock = batching(CallJournal(db, await started(conn, "nightly")), hold=True)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
-    await until(batch_recorded(conn))
+    await until(batch_recorded(conn), 20)
     asked.cancel()  # the run dies with its batch open
     await asyncio.gather(asked, return_exceptions=True)
     await gw.close()

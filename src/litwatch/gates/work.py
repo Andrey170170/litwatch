@@ -56,7 +56,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import psycopg
 
@@ -109,8 +109,8 @@ class Done:
 
 @dataclass(frozen=True)
 class Later:
-    """The item cannot run yet (its pass is held by another owner, the run lock is taken): it
-    waits until `at` and runs again."""
+    """The item cannot run yet (its pass is held by another owner, say): it waits until `at`
+    and runs again."""
 
     at: datetime
 
@@ -134,6 +134,16 @@ class TerminalError(Exception):
 type Result = Done | Later | Settled
 # A Worker runs one item of its kind and says how it ended; None is `Done()`.
 type Worker = Callable[[WorkItem], Awaitable[Result | None]]
+
+
+@runtime_checkable
+class Admitting(Protocol):
+    """A Worker that keeps, in the unit that claims its item, what every try of it must read
+    the same (`WorkGate._take`): a scheduled fire's first decision whether it runs
+    (`jobs.nightly.NightlyWorker`). Returns the item as it now stands."""
+
+    async def admitted(self, unit: WriteUnit, item: WorkItem) -> WorkItem: ...
+
 
 # The database errors that say the database went away, whatever class psycopg gives them: an
 # idle-in-transaction and a transaction timeout end the session (`InternalError`).
@@ -180,15 +190,21 @@ def conflicted(exc: BaseException) -> bool:
     return isinstance(exc, psycopg.Error) and exc.sqlstate in _CONFLICTS
 
 
+class TryAgain(Exception):  # noqa: N818 - a request to the gate, not a failure of its own
+    """A Worker asks for its item to be tried again, as a retryable error has it (`retryable`):
+    what its failed end must write did not commit (a parent's `finish`), so the item stays open
+    rather than end with that left undone. Its cause is the error that stopped it."""
+
+
 def retryable(exc: BaseException) -> bool:
     """Whether the item `exc` ended is tried again, after a delay that grows with each retry
     in a row (`backoff`), rather than failed: the database was lost under it, or a statement
-    lost a conflict (`database_lost`, `conflicted`); a group of errors when each of them is one
-    or the other (a task group's, the digests'). A command's item fails instead
-    (`store.work.once`)."""
+    lost a conflict (`database_lost`, `conflicted`), or its Worker asked (`TryAgain`); a group
+    of errors when each of them is one of these (a task group's, the digests'). A command's
+    item fails instead (`store.work.once`)."""
     if isinstance(exc, BaseExceptionGroup):
         return all(retryable(e) for e in exc.exceptions)
-    return database_lost(exc) or conflicted(exc)
+    return isinstance(exc, TryAgain) or database_lost(exc) or conflicted(exc)
 
 
 async def _finished[T](task: asyncio.Task[T]) -> None:
@@ -272,16 +288,22 @@ class WorkGate:
             async with self.db.write(f"work: {name}", work_gate=True) as unit:
                 yield unit
 
-    async def _take(self, kinds: list[str]) -> tuple[WorkItem, float] | None:
+    async def _take(
+        self, kinds: list[str], workers: Mapping[str, Worker]
+    ) -> tuple[WorkItem, float] | None:
         """Lease the next item of `kinds` that is due and admitted, if any, with a time on the
-        event loop's clock no later than its lease's start: the lease runs from it."""
+        event loop's clock no later than its lease's start: the lease runs from it. Its Worker,
+        if `Admitting`, keeps what it decides in the same unit, so it commits with the claim."""
         try:
             async with self._write("take") as unit:
                 claimed = await queue.take(unit, kinds, self.lease, self._keys)
                 if claimed is None:
                     return None
                 since = asyncio.get_running_loop().time()
-                return await queue.stamp(unit, claimed, self.lease), since
+                item = await queue.stamp(unit, claimed, self.lease)
+                if isinstance(worker := workers.get(item.kind), Admitting):
+                    item = await worker.admitted(unit, item)
+                return item, since
         except psycopg.errors.UniqueViolation:
             # One of the same admission was claimed past the claim lock (an image before
             # declared work); its settling wakes us.
@@ -383,7 +405,7 @@ class WorkGate:
         """Take the next claim, through its commit, and hand it to a supervisor of its own;
         whether there was one to take. Stopped meanwhile, a claim that committed is given
         back."""
-        taking = asyncio.create_task(self._take(kinds))
+        taking = asyncio.create_task(self._take(kinds, workers))
         try:
             await _finished(taking)
         except asyncio.CancelledError:
@@ -411,10 +433,11 @@ class WorkGate:
 
     async def _supervise(self, item: WorkItem, worker: Worker, since: float) -> None:
         """Own one committed claim to its settling: run its Worker under its lease, unless the
-        lease ran out before it could start, or its owner cancelled it before. Its count of
-        retries in a row goes with the claim: only `_settle` trying it again puts it back."""
+        lease ran out before it could start, or its owner cancelled it before (a parent's turn
+        runs, and ends it as its Orchestrator does). Its count of retries in a row goes with
+        the claim: only `_settle` trying it again puts it back."""
         retries = self._retries.pop(item.id, 0)
-        if item.cancel_asked is not None:
+        if item.cancel_asked is not None and not item.turns:
             await self._change("cancel", lambda unit: _cancelled(unit, item))
             return
         if asyncio.get_running_loop().time() >= since + self.lease.total_seconds():
@@ -433,7 +456,7 @@ class WorkGate:
         handler = asyncio.create_task(self._handle(item, worker))
         beat = asyncio.create_task(self._heartbeat(item, handler, lost, since))
         stopper = None
-        if queue.once(item.kind):  # only a command's owner cancels it
+        if queue.cancellable(item):  # only a command's owner cancels it; a parent's turn ends it
             stopper = asyncio.create_task(_stop_when(cancelling, handler))
             self._running[item.id] = cancelling
         try:
@@ -464,7 +487,10 @@ class WorkGate:
                 return
             await self._settle(item, handler, retries)
         finally:
-            self._running.pop(item.id, None)
+            # Only this claim's listener: a newer claim of the item, taken once this one
+            # settled, may have put its own in place while this supervisor was still exiting.
+            if self._running.get(item.id) is cancelling:
+                del self._running[item.id]
             if stopper is not None:
                 stopper.cancel()
             beat.cancel()
@@ -487,7 +513,7 @@ class WorkGate:
         error = handler.exception()
         if isinstance(error, LeaseLostError):
             log.warning("work: %s %s (item %s) lost its lease", *_name(item))
-        elif error is not None and retryable(error) and queue.once(item.kind):
+        elif error is not None and retryable(error) and queue.tried_once(item):
             log.warning("work: %s %s (item %s) stopped: %s", *_name(item), error)
             lost_db = f"{queue.STOPPED}: {_describe(error)}"
             await self._change(
@@ -530,7 +556,7 @@ class WorkGate:
         """Give back a claim whose Worker has stopped (or never started), its lease live or not,
         so whoever runs next takes it at once; a command's ends failed instead (`STOPPED`), and
         its command submits it again."""
-        if queue.once(item.kind):
+        if queue.tried_once(item):
             await self._change(
                 "end",
                 lambda unit: queue.end(unit, item, Outcome.FAILED, error=queue.STOPPED, live=False),

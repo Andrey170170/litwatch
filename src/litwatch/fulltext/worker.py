@@ -7,12 +7,23 @@ holds it (a settle relabelling it), and claims it there as every worker does, wi
 own lease (`store.fulltext.decide`); it works it as the queue's workers did: a text pass as a
 wave of one on a `fulltext` run of its own, a Deep pass as one job on the deep service. A pass
 it does not claim says what follows:
-- one another owner holds (the nightly inline, or a process gone whose claim has not lapsed):
+- one another owner holds (`litwatch fulltext`, or a process gone whose claim has not lapsed):
   the item waits until that claim's lease ends, and then takes it over or finds it done;
-- one held back while a nightly runs (an automatic text pass, which the nightly batches) or is
-  due (a re-run's Deep pass), or while the deep service is paused: the item waits and looks
-  again;
+- one held back while the deep service is paused: the item waits and looks again;
 - one done, gone, or no longer the regular queue's: there is nothing to do.
+
+A text pass's try not the owner's taken while a nightly batches runs to the night's batch
+deadline (docs/plans/a3-lanes.md, D2): its take decided so, outside the passes lane's capacity,
+and its lease carries it (`WorkItem.batch_until`, kept when the item is taken back after its
+process died). The Worker reads it there, never the night: it claims the pass until that
+deadline, and the batches' drain, is past, and sends its calls in the batches for it, on a
+`fulltext` run of its own as every try's. A claim that takes over a pass a try sent in batches
+left (its process gone) finds the batch the earlier try left. A try admitted so whose pass the
+owner asked for before it claimed it is admitted again at once, as the owner's: its gate puts it
+back, the deadline dropped and its class the owner's (`store.work.again`). Such a try sends only
+batched calls: one that would go as a normal call (a fallback rung that does not batch, a batch
+that would not take it, the deadline past) gives its pass back unworked and is put back to take
+the lane's ordinary admission first (`llm.context.NeedsAdmission`, `store.work.NORMAL_CALLS`).
 
 A pass awaiting its text is tried again after `TEXT_WAIT`, and a Deep pass the service failed
 after its pause, as the same item. An item whose
@@ -22,8 +33,8 @@ try submitted for when its claim lapses."""
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 
 from litwatch import fulltext
 from litwatch.archive import ArchiveClient
@@ -36,20 +47,19 @@ from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Later, database_lost
 from litwatch.integrations.deep import Deep
 from litwatch.llm import ModelGate
+from litwatch.llm.batches import DRAIN
+from litwatch.llm.context import NeedsAdmission, spending
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
-from litwatch.store import jobs as jobs_store
+from litwatch.store import work as queue
 from litwatch.store.fulltext import Claimed, Decision
 
 
 def _unclaimed(decision: Decision) -> Later | None:
     """What follows for an item that did not claim its pass (`store.fulltext.decide`): the end
-    of another owner's claim; another look after `TEXT_WAIT` when a claim could take it but for
-    what holds it back; else nothing to do."""
+    of another owner's claim; else nothing to do."""
     if decision.held_until is not None:
         return Later(decision.held_until)
-    if decision.held_back:
-        return Later(datetime.now(UTC) + TEXT_WAIT)
     return None
 
 
@@ -73,7 +83,7 @@ async def _tried_again(db: DatabaseGate, item: WorkItem, c: Claimed) -> AsyncGen
     try:
         yield
     except Exception as exc:
-        if not database_lost(exc):
+        if not database_lost(exc) and not isinstance(exc, NeedsAdmission):
             async with db.write(f"{item.kind} pass: tried again") as unit:
                 await store_.submit(unit, c.id, c.lease_until)
         raise
@@ -81,34 +91,62 @@ async def _tried_again(db: DatabaseGate, item: WorkItem, c: Claimed) -> AsyncGen
 
 class TextPassWorker:
     """Works text passes, reading their texts from `archive`, through `models`, the process's
-    Model gate."""
+    Model gate. With `nights_only` (the schedule off: only a CLI nightly runs), a pass not the
+    owner's and not started only while a nightly runs (`store.fulltext.decide`), the owner's and
+    a started one at once; another ends with nothing done, and the next nightly's passes step,
+    or the startup sweep of a `serve` with the schedule on, submits it again."""
 
     def __init__(
-        self, db: DatabaseGate, config: Config, archive: ArchiveClient, models: ModelGate
+        self,
+        db: DatabaseGate,
+        config: Config,
+        archive: ArchiveClient,
+        models: ModelGate,
+        *,
+        nights_only: bool = False,
     ) -> None:
         self.db, self.config, self.archive, self.models = db, config, archive, models
+        self.nights_only = nights_only
 
     async def sweep(self) -> None:
         """Make sure each text pass a claim can take has an item."""
         await _sweep(self.db, deep=False)
 
     async def __call__(self, item: WorkItem) -> Later | None:
-        # While another job holds the run lock (a nightly batching the others), the owner's
-        # alone (models.md, batches).
-        owners = True if await self.db.held_elsewhere("run") else None
+        until = item.batch_until
+        lease = LEASE if until is None else _wide(until)
         async with self.db.write("claim a text pass") as unit:
-            decision = await store_.decide(unit, int(item.key), LEASE, owners=owners)
+            decision = await store_.decide(
+                unit, int(item.key), lease, nights_only=self.nights_only, batched=until is not None
+            )
+        if decision.again:  # the owner's now: admitted again, as theirs
+            return Later(datetime.now(UTC))
         if (c := decision.claimed) is None:
             return _unclaimed(decision)
-        async with _tried_again(self.db, item, c):
-            done = await fulltext.wave(
-                self.db,
-                self.config,
-                self.archive,
-                [c],
-                models=self.models,
-            )
+        batched = spending(deadline=until, normal=False) if until is not None else nullcontext()
+        try:
+            with batched:
+                async with _tried_again(self.db, item, c):
+                    done = await fulltext.wave(
+                        self.db,
+                        self.config,
+                        self.archive,
+                        [c],
+                        models=self.models,
+                        batched=until is not None,
+                    )
+        except NeedsAdmission:  # its next take is admitted as the lane's, its calls normal
+            async with self.db.write("text pass: normal calls") as unit:
+                await store_.release(unit, c, ready=True)  # it had its text; it goes on
+                await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: True})
+            return Later(datetime.now(UTC))
         return _awaiting(done["awaiting_text"] > 0)
+
+
+def _wide(until: datetime) -> timedelta:
+    """How long a try sent in a night's batches claims its pass: past the batch deadline
+    `until`, and its drain, by a lease (`fulltext.work` claims a re-run's so)."""
+    return LEASE + DRAIN + max(until - datetime.now(UTC), timedelta(0))
 
 
 class DeepPassWorker:
@@ -127,13 +165,7 @@ class DeepPassWorker:
         if until := await deep_passes.paused(self.db):
             return Later(until)
         async with self.db.write("claim a deep pass") as unit:
-            # A re-run's Deep pass waits while a nightly is due or running.
-            background = not await jobs_store.nightly_waits(
-                unit, fires=self.config.schedule.enabled
-            )
-            decision = await store_.decide(
-                unit, int(item.key), self.deep.lease, deep=True, background=background
-            )
+            decision = await store_.decide(unit, int(item.key), self.deep.lease, deep=True)
             # A pass with an attempt open has started: its job is followed whatever the paper
             # wants.
             c = decision.claimed

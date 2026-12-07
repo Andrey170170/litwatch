@@ -9,9 +9,9 @@ a `litwatch` command through its real CLI (`command`)."""
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
@@ -19,11 +19,14 @@ from fastapi import FastAPI
 from typer.testing import CliRunner
 from typer.testing import Result as Ran
 
+from litwatch import fulltext
 from litwatch.api import create_app
+from litwatch.archive import ArchiveClient
 from litwatch.config import Config, Schedule
 from litwatch.core import work as classes
 from litwatch.core.work import (
     DECLARED,
+    NIGHTLY,
     Declaration,
     Hold,
     ItemState,
@@ -33,10 +36,14 @@ from litwatch.core.work import (
     WorkClass,
     WorkItem,
 )
+from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates import work as work_gate
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
+from litwatch.jobs import nightly, scheduler
 from litwatch.jobs.worker import JobWorker
+from litwatch.llm import ModelGate
+from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import work as queue
 from tests.sessions import Bridge, Session, in_read
@@ -297,8 +304,8 @@ async def on_tonight(conn: Session, job_id: int) -> None:
 async def nightly_due(conn: Session) -> None:
     """A scheduled nightly fire waits to run: its item is pending."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lasting) "
-        "VALUES ('nightly', 'a fire', 'nightly', true)"
+        "INSERT INTO work_items (kind, key, admission, lasting, turns) "
+        "VALUES ('nightly', 'a fire', 'nightly', true, true)"
     )
 
 
@@ -348,15 +355,92 @@ async def night(db: DatabaseGate, conn: Session) -> None:
     """The nightly as `litwatch nightly` runs it, without fetching or digests: an item
     (`jobs.commands`) the test's `serve` works, through to its end."""
     name = str(uuid4())
-    scope = {"fetch": False, "days": None, "limit": None, "digests": False}
+    scope = nightly.scope(fetch=False, digests=False)
     async with db.write("litwatch nightly") as unit:
-        item = await queue.submit(unit, classes.command("nightly"), name, scope=scope)
+        item = await queue.submit(unit, classes.NIGHTLY_COMMAND, name, scope=scope, turns=True)
 
     async def ended() -> bool:
         return (await state_of(conn, item.id))["state"] == "ended"
 
     await until(ended, "the nightly ends")
     assert (await state_of(conn, item.id))["outcome"] == "done"
+
+
+def nightly_workers(
+    db: DatabaseGate, config: Config, models: ModelGate, archive: ArchiveClient | None = None
+) -> dict[str, Worker]:
+    """The Workers `serve` runs a nightly with: its parents' (the CLI's and a scheduled
+    fire's), its steps', and with `archive` the text passes'."""
+    archived = archive is not None
+    workers: dict[str, Worker] = {
+        classes.NIGHTLY_COMMAND.kind: nightly.worker(db, config, models, archived=archived),
+        NIGHTLY.kind: scheduler.nightly_worker(db, config, models, archived=archived),
+        **nightly.step_workers(db, config, models, archived=archived),
+    }
+    if archive is not None:
+        workers[fulltext_store.TEXT_WORK] = TextPassWorker(db, config, archive, models)
+    return workers
+
+
+async def nightly_run(
+    db: DatabaseGate,
+    config: Config,
+    *,
+    models: ModelGate,
+    fetch: bool = True,
+    days: int | None = None,
+    limit: int | None = None,
+    today: date | None = None,
+    with_digests: bool = True,
+    night: tuple[datetime, datetime] | None | Literal["schedule"] = "schedule",
+    workers: Mapping[str, Worker] | None = None,
+) -> int:
+    """One nightly as `litwatch nightly` submits it, with its flags (and a test's `today` and
+    `night`, the night's start and deadline, None outside one, by default the schedule's), run
+    through to its end on a Work gate of its own serving the nightly's Workers (`workers`, by
+    default `nightly_workers`, the text passes read from `fulltext.archive_for(config)`): its
+    parent, its steps and the passes it takes on. Returns its run's id."""
+    scope = nightly.scope(fetch=fetch, days=days, limit=limit, digests=with_digests)
+    if today is not None:
+        scope["today"] = today.isoformat()
+    if night != "schedule":
+        scope["night"] = None if night is None else [t.isoformat() for t in night]
+    async with db.write("test: litwatch nightly") as unit:
+        item = await queue.submit(
+            unit, classes.NIGHTLY_COMMAND, str(uuid4()), scope=scope, turns=True
+        )
+    archive = None if workers is not None else fulltext.archive_for(config)
+    try:
+        served = workers or nightly_workers(db, config, models, archive)
+        async with serving(WorkGate(db), served):
+            await until(ended(db, item.id), "the nightly ends")
+    finally:
+        if archive is not None:
+            await archive.aclose()
+    async with db.read("test: the nightly's run") as unit:
+        found = await queue.get(unit, item.id)
+    assert found is not None and found.run_id is not None, found
+    return found.run_id
+
+
+async def a_night(db: DatabaseGate, run_id: int) -> int:
+    """A nightly's parent for a test that runs its steps itself: an item as `litwatch nightly`
+    submits it, not taken, on the test's run `run_id`. Returns its id."""
+    async with db.write("test: a nightly's parent") as unit:
+        item = await queue.submit(
+            unit, classes.NIGHTLY_COMMAND, str(uuid4()), scope=nightly.scope(), turns=True
+        )
+        await unit.execute("UPDATE work_items SET run_id = %s WHERE id = %s", (run_id, item.id))
+    return item.id
+
+
+def ended(db: DatabaseGate, item_id: int) -> Callable[[], Awaitable[bool]]:
+    async def check() -> bool:
+        async with db.read("test: has it ended") as unit:
+            found = await queue.get(unit, item_id)
+        return found is not None and found.state == ItemState.ENDED
+
+    return check
 
 
 async def state_of(conn: Session, item_id: int) -> dict[str, Any]:
@@ -370,9 +454,12 @@ async def state_of(conn: Session, item_id: int) -> dict[str, Any]:
     return found
 
 
-async def take(gate: WorkGate, kinds: list[str]) -> WorkItem | None:
-    """The gate's next claim, leased as `run` leases it."""
-    taken = await gate._take(kinds)
+async def take(
+    gate: WorkGate, kinds: list[str], workers: Mapping[str, Worker] | None = None
+) -> WorkItem | None:
+    """The gate's next claim, leased as `run` leases it, kept by its Worker in `workers` as
+    `run` keeps it (`gates.work.Admitting`)."""
+    taken = await gate._take(kinds, workers or {})
     return None if taken is None else taken[0]
 
 

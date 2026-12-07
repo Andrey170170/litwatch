@@ -18,7 +18,16 @@ from pydantic import BaseModel, Field
 from litwatch import events
 from litwatch.concurrency import bounded
 from litwatch.config import Grading
-from litwatch.core import Depth, Fit, Opinion, Paper, Status, Taxonomy, Topic, Verdict
+from litwatch.core import (
+    Depth,
+    Fit,
+    Opinion,
+    Paper,
+    Status,
+    Taxonomy,
+    Topic,
+    Verdict,
+)
 from litwatch.core.grading import FIT_DEFINITIONS, grading_topics
 from litwatch.core.grading import grade as derived
 from litwatch.gates.database import ReadUnit, WriteUnit
@@ -109,6 +118,9 @@ class Graded:
     # grading at once, ungraded (pipeline.md, section 4).
     refused: frozenset[str] = frozenset()
     stops: bool = False
+    # Set by `record` when another try's failure from the same runs was recorded first: this
+    # failure stands, recorded once (the nightly's judging evidence still counts it, D8).
+    duplicate: bool = False
 
 
 async def _fit(gateway: Gateway, role: str, d: Due, refused: set[str]) -> Opinion:
@@ -275,18 +287,30 @@ async def due(
     return due, passes
 
 
-async def record(unit: WriteUnit, g: Graded) -> bool:
+async def record(unit: WriteUnit, g: Graded, *, versioned: bool = False) -> bool:
     """Store one grading with `verdict.recorded`, or record its failure, in the unit of a
     change of the paper (`word.change`), which settles it: its effective grade, rarity and
     library state follow. Returns False when there was nothing to record: the paper's text
-    changed meanwhile, it was dismissed, or the topic is no longer active (paused during the
-    call: a paused topic grades nothing)."""
+    changed meanwhile, it was dismissed, the topic is no longer active (paused during the
+    call: a paused topic grades nothing), or another job's grading recorded a verdict first
+    (record once): one on the paper's text, or `versioned`, a re-run's, one under the topic's
+    version it graded; or, for a failure, the grading's ladder moved since it began, another
+    try's failure recorded meanwhile (`failures.moved`)."""
     paper, slug = g.due.paper, g.due.topic.slug
     if not await papers_store.still_current(unit, paper):
         return False
-    if slug not in {t.slug for t in await taxonomy_store.topics(unit, Status.ACTIVE)}:
+    live = await taxonomy_store.topic(unit, slug)
+    if live is None or live.status != Status.ACTIVE:
+        return False
+    version = g.due.topic.version if versioned else None
+    if await store.recorded(unit, paper.id, slug, paper.revision, version):
         return False
     if g.verdict is None:
+        if await failures.moved(
+            unit, paper, "grading", g.due.failed_runs, topic=slug, refused=sorted(g.due.refused)
+        ):
+            g.duplicate = True
+            return False
         error = g.error or "no answer"
         await failures.failed(
             unit,

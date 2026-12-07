@@ -87,6 +87,12 @@ async def topics(unit: ReadUnit, status: Status | None = None) -> list[Topic]:
     return [_topic(r) for r in rows]
 
 
+async def topic(unit: ReadUnit, slug: str) -> Topic | None:
+    """The followed topic `slug`, read by its key; None when it is not followed."""
+    row = await (await unit.execute("SELECT * FROM topics WHERE class = %s", (slug,))).fetchone()
+    return _topic(row) if row else None
+
+
 async def load(unit: ReadUnit) -> Taxonomy | None:
     """The current taxonomy, None before one is saved."""
     require_lock(unit)

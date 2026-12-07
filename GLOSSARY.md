@@ -185,7 +185,8 @@ _Avoid_: task, background job
 **Step**:
 One stage of the pipeline (intake, classify, analyse, grade, text passes, digests) run over a scope of papers, every
 paper due for it or a list of ids, with its own counts. The nightly runs its steps in order, each a work item with
-its own record; a job's chunk runs the steps its work needs inline. From the rework's A3 ([specs/architecture/a3-lanes.md](docs/specs/architecture/a3-lanes.md)).
+its own record, and the text passes its steps queue are its children too; a job's chunk runs the steps its work needs
+inline. From the rework's A3 ([specs/architecture/a3-lanes.md](docs/specs/architecture/a3-lanes.md)).
 
 **Lane**:
 A share of the Work gate's capacity that some kinds of work run in (nightly, owner, background, passes, deliveries),
@@ -196,6 +197,17 @@ One short run of a parent work item, such as the nightly: its code runs from the
 that child's outcome if the child ended, submitting it if it has none, or ending the turn if it is still open. The
 parent then **waits**, holding no lease, until the children it waits on have ended or the wait's deadline passes;
 how each wait was released is recorded, so the next turn decides the same way. From A3.
+
+**Orchestrator**:
+A parent work item run in turns, which runs a flow of steps as its children and decides only from their records and
+its own inputs: the nightly, scheduled or the CLI's. It calls no model and holds no lease between turns, but keeps
+its declared holds to its end. From A3.
+
+**Hold**:
+A named resource a class of work declares it holds while it runs, shared or exclusive: the Work gate never runs two
+items whose holds conflict. A parent keeps its holds from its first turn to its end, so the nightly's `nightly` and
+`digests` keep a second nightly, the intake commands and the other digest writers waiting until it ends. From A3.
+_Avoid_: admission (the previous image's single hold), run lock (gone in A3)
 
 **Lease**:
 A worker's hold on a work item, renewed while it works. An item whose lease lapses is taken back and tried again,

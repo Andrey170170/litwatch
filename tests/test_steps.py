@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from litwatch import classification
+from litwatch import analysis, classification
 from litwatch.analysis import Output
 from litwatch.api import create_app
 from litwatch.api import settings as settings_api
@@ -19,7 +19,7 @@ from litwatch.core import FAILED_RUNS, Cause, Paper
 from litwatch.core.budget import CallStart
 from litwatch.gates.database import WriteUnit
 from litwatch.jobs import context as job_context
-from litwatch.jobs import nightly
+from litwatch.jobs import steps
 from litwatch.jobs.context import model_run, run_record
 from litwatch.llm import ModelGate, ProviderError, Usage
 from litwatch.store import classifications as classifications_store
@@ -27,7 +27,7 @@ from litwatch.store import failures, runs
 from litwatch.store import papers as papers_store
 from litwatch.store import taxonomy as taxonomy_store
 from tests import settling
-from tests.conftest import TREE, AppClient
+from tests.conftest import TREE, AppClient, gate_on
 from tests.fakes import ScriptedProvider
 from tests.scripted import (
     ANALYSIS,
@@ -44,6 +44,7 @@ from tests.scripted import (
     rows,
 )
 from tests.sessions import Session, in_read, in_write
+from tests.working import nightly_run
 
 
 @pytest.fixture
@@ -235,6 +236,71 @@ async def test_an_unusable_answer_moves_one_model_down_each_run_one_call_a_run(
     assert len(await calls_for(conn, A.id, "analyse")) == FAILED_RUNS  # left for the owner
 
 
+async def test_each_judging_step_records_what_it_took_on_with_its_results(conn: Session, models):
+    """A's analysis is unusable: the night records, with each result in its own unit, every
+    paper classify and analyse took on and whether it failed there, A failed in analysis, which
+    D8 reads whatever the run's counts kept (review round 1 of P3e, item 6)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    await night(conn, models, LISTED)
+    found = await rows(conn, "SELECT step, paper_id, failed FROM judged ORDER BY step, paper_id")
+    assert {(r["step"], r["paper_id"]) for r in found} >= {
+        ("classify", A.id), ("classify", B.id), ("analyse", A.id)
+    }  # fmt: skip
+    assert {(r["step"], r["paper_id"]) for r in found if r["failed"]} == {("analyse", A.id)}
+
+
+async def test_a_paper_an_earlier_night_failed_on_counts_neither_way_in_the_share(
+    conn: Session, models
+):
+    """A's analysis is unusable night after night: the first night's share counts it failed,
+    beside B analysed; the second, trying again a paper an earlier night failed on, counts it
+    neither way, so a quiet night retrying a stuck paper keeps its digests (owner decision 3 of
+    P3e's review round 2)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    await night(conn, models, LISTED)
+    await night(conn, models, LISTED)
+    first, second = [r["id"] for r in await rows(conn, "SELECT id FROM runs ORDER BY id")]
+    assert (await in_read(conn, runs.judged_shares, first))["analyse"] == (2, 1)
+    assert "analyse" not in await in_read(conn, runs.judged_shares, second)
+
+
+async def test_a_failure_another_try_recorded_first_still_counts_for_the_night(
+    conn: Session, models, monkeypatch
+):
+    """A's analysis is unusable, and another try's failure from the same rung is recorded just
+    before the night's: the ladder moves once and the run counts no failure of its own, but the
+    night's judging evidence has A failed (review round 2 of P3e, item 3)."""
+    for model in ANALYSE:
+        models.said[(model, A.title)] = ANALYSIS | {"gist": "Too short."}  # invalid
+    real = analysis.record
+
+    async def raced(unit: WriteUnit, a: analysis.Analysed) -> bool:
+        if a.paper.id == A.id:  # the other try's, recorded first
+            await failures.failed(unit, a.paper, "analysis", "invalid", counts=True)
+        return await real(unit, a)
+
+    monkeypatch.setattr(analysis, "record", raced)
+    counts = await night(conn, models, LISTED)
+    assert "analysis_failed" not in counts
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
+    found = await rows(conn, "SELECT paper_id, failed FROM judged WHERE step = 'analyse'")
+    assert {(r["paper_id"], r["failed"]) for r in found} == {(A.id, True), (B.id, False)}
+
+
+async def test_only_the_nightlys_judging_steps_record_judging_evidence(conn: Session, models):
+    """A Process job's classification and analysis of A, run by the same step Services, record
+    their results and no judging evidence: D8 reads the nightly's alone (review round 2 of
+    P3e, item 13)."""
+    async with gate_on(conn) as db, model_run(db, "job", models=models.gate(CONFIG)) as run:
+        await steps.classify(db, CONFIG, run, ids=[A.id])
+        await steps.analyse(db, CONFIG, run, ids=[A.id])
+    assert await rows(conn, "SELECT 1 FROM analyses WHERE paper_id = %s", A.id) != []
+    assert await rows(conn, "SELECT 1 FROM judged") == []
+
+
 async def test_an_answer_further_down_is_kept_and_the_paper_settled(conn: Session, models):
     models.said[(ANALYSE[0], A.title)] = ANALYSIS | {"gist": "Too short."}
     await night(conn, models, LISTED)
@@ -323,18 +389,42 @@ async def test_a_failure_whose_text_the_database_refuses_is_recorded_cut(conn: S
     assert "bad ? key" in failure["last_error"] and len(failure["last_error"]) == 2000
 
 
+async def test_two_failed_analyses_begun_on_one_rung_count_one_run(conn: Session, models):
+    """Two tries analyse A at once from the same rung and both fail: the second's failure
+    finds the ladder moved and adds no run (review round 1, item 10)."""
+    for landed in (True, False):
+        failed = analysis.Analysed(A, "interpretability", error="x", unusable=True)
+        async with settling.change(conn, A.id, cause=Cause.VERDICT) as change:
+            assert await analysis.record(change.unit, failed) is landed
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
+
+
+async def test_two_failed_classifications_begun_on_one_rung_count_one_run(conn: Session, models):
+    """Two tries classify A at once from the same rung and both fail: the second's failure
+    finds the ladder moved and adds no run, as for analysis and grading (review round 1 of
+    P3e, item 10)."""
+    for landed in (True, False):
+        failed = classification.Classification(A, "x", {}, error="x", unusable=True)
+        async with settling.change(conn, A.id, cause=Cause.VERDICT) as change:
+            assert await classification.record(change.unit, failed) is landed
+    (row,) = await rows(conn, "SELECT failed_runs FROM step_failures WHERE paper_id = %s", A.id)
+    assert row["failed_runs"] == 1
+
+
 async def test_a_retry_that_did_not_count_still_comes_after_new_papers(conn: Session, models):
     # A is older than B by id; a failure that adds no failed run still sends it to the back.
     await in_write(conn, failures.failed, A, "classification", "timeout: x", counts=False)
-    assert [p.id for p in await in_read(conn, classifications_store.due, FAILED_RUNS, limit=1)] == [
-        B.id
-    ]
+    assert [
+        p.id for p, _ in await in_read(conn, classifications_store.due, FAILED_RUNS, limit=1)
+    ] == [B.id]
 
 
-async def test_a_failing_record_stops_every_call_before_the_run_closes(
+async def test_a_failing_record_stops_every_call_and_the_night_names_its_step(
     conn: Session, db, models, monkeypatch
 ):
-    """B's call never returns; recording A fails. The run must not end with B still asking."""
+    """B's call never returns; recording A fails. The classify step fails without B still
+    asking, and the night goes on: its run closes done, its error naming the step."""
     stalled, cancelled = asyncio.Event(), []
 
     class Stalling(ScriptedProvider):
@@ -356,11 +446,21 @@ async def test_a_failing_record_stops_every_call_before_the_run_closes(
         raise RuntimeError("the database went away")
 
     monkeypatch.setattr(classification, "record", boom)
-    with pytest.raises(RuntimeError):
-        await nightly.run(db, CONFIG, fetch=False, models=gate)
+    await nightly_run(db, CONFIG, fetch=False, models=gate)
     assert cancelled == [B.id]
     (run,) = await rows(conn, "SELECT error, finished_at FROM runs")
-    assert run["finished_at"] and "the database went away" in run["error"]
+    assert run["finished_at"]
+    assert run["error"] == (  # and so no digests (D8)
+        "classify failed: RuntimeError: the database went away"
+        "; no digests written: the night's judging failed"
+    )
+    steps = await rows(conn, "SELECT kind, outcome FROM work_items WHERE parent_id IS NOT NULL")
+    assert {s["kind"]: s["outcome"] for s in steps} == {
+        "nightly:classify": "failed",
+        "nightly:analyse": "done",
+        "nightly:grade": "done",
+        "nightly:passes": "done",  # no digests step: the night's judging failed (D8)
+    }
 
 
 @pytest.mark.parametrize(
@@ -447,6 +547,8 @@ async def test_a_classifier_refusal_stops_at_once(conn: Session, models):
 
 async def test_a_paper_awaiting_classification_is_counted_and_listed(client):
     status = (await client.get("/api/summary")).json()["status"]
+    # Its last night tried again only A, which earlier nights failed on: it counts neither way,
+    # so that night's judging held, and A waits for the owner (D8, as amended).
     assert status["state"] == "attention" and status["awaiting_classification"] == 1
     assert await awaiting(client) == [A.id]
     quality = (await client.get("/api/settings/quality")).json()
@@ -461,7 +563,7 @@ async def test_dismissing_drops_the_paper_from_processing(client, conn: Session,
     dismissed = await client.post(f"/api/settings/classification/{A.id}/dismiss", json=AT_1)
     assert dismissed.status_code == 204
     assert await awaiting(client) == []
-    assert (await client.get("/api/summary")).json()["status"]["state"] == "quiet"
+    assert (await client.get("/api/summary")).json()["status"]["awaiting_classification"] == 0
     rewritten = A.model_copy(update={"abstract": "An entirely different abstract about robots."})
     await in_write(conn, papers_store.upsert, [rewritten])
     models.asked.clear()

@@ -220,3 +220,35 @@ async def escalated_share(unit: ReadUnit, topic: str, last: int = 200) -> float:
         )
     ).fetchone()
     return 1.0 if row["share"] is None else float(row["share"])
+
+
+async def standing(unit: ReadUnit, paper_id: str, topic: str, revision: int) -> Fit | None:
+    """The Fit of the latest verdict for the topic on the paper's text at `revision`, while
+    that is still its text, it is not dropped and the topic is active; else None."""
+    row = await (
+        await unit.execute(
+            "SELECT v.fit FROM verdicts v JOIN papers p ON p.id = v.paper_id "
+            "AND p.revision = v.paper_revision AND NOT p.dropped "
+            "WHERE v.paper_id = %s AND v.topic = %s AND v.paper_revision = %s AND EXISTS "
+            "(SELECT 1 FROM topics t WHERE t.class = v.topic AND t.status = 'active') "
+            "ORDER BY v.recorded_at DESC, v.id DESC LIMIT 1",
+            (paper_id, topic, revision),
+        )
+    ).fetchone()
+    return None if row is None else Fit(row["fit"])
+
+
+async def recorded(
+    unit: ReadUnit, paper_id: str, topic: str, revision: int, version: str | None = None
+) -> bool:
+    """Whether the paper's text at `revision` has a verdict for the topic, its latest under
+    `version` when given (a re-run's, `ungraded_under`): a grading's write that finds one,
+    under the paper's lock, records nothing (another job's grading recorded first)."""
+    row = await (
+        await unit.execute(
+            "SELECT v.topic_version FROM verdicts v WHERE v.paper_id = %s AND v.topic = %s "
+            "AND v.paper_revision = %s ORDER BY v.recorded_at DESC, v.id DESC LIMIT 1",
+            (paper_id, topic, revision),
+        )
+    ).fetchone()
+    return row is not None and (version is None or row["topic_version"] == version)

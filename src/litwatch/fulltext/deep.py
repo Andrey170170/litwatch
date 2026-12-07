@@ -50,7 +50,6 @@ from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.integrations.deep import Deep, RejectedError
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
-from litwatch.store import jobs as jobs_store
 from litwatch.store import outbox
 from litwatch.store.fulltext import Claimed
 
@@ -85,26 +84,19 @@ async def work(
     *,
     rules: word.Rules,
     limit: int | None = None,
-    fires: bool = True,
     left: Callable[[str], Awaitable[None]] | None = None,
 ) -> Counter[str]:
     """Work the Deep passes that are due, one at a time, up to `limit` claimed (`litwatch
-    fulltext --deep`); their papers are settled by `rules`. A re-run's (background) passes
-    wait while a nightly run is running or due (pipeline.md, section 10): a scheduled fire
-    counts with `fires`, the configured schedule on (`store.jobs.nightly_waits`). Returns how
-    the tries ended. Stopped (the command's item ended under it), it lets go of the pass it
-    works (`_let_go`), telling `left` of one whose job goes on."""
+    fulltext --deep`); their papers are settled by `rules`. Returns how the tries ended.
+    Stopped (the command's item ended under it), it lets go of the pass it works (`_let_go`),
+    telling `left` of one whose job goes on."""
     counts: Counter[str] = Counter()
     tried: set[int] = set()
     while limit is None or len(tried) < limit:
         if await paused(db):
             break
         async with db.write("claim a deep pass") as unit:
-            # Asked at each claim: a nightly may have come due meanwhile.
-            background = not await jobs_store.nightly_waits(unit, fires=fires)
-            claimed = await store_.claim(
-                unit, deep.lease, 1, tried, deep=True, background=background
-            )
+            claimed = await store_.claim(unit, deep.lease, 1, tried, deep=True)
             # A pass with an attempt open has started: its job is followed whatever the paper
             # wants.
             attempt = await cards.open_attempt(unit, claimed[0].id) if claimed else None
