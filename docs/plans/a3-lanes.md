@@ -338,10 +338,12 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
   night failed on, tried again, counts neither way, so a quiet night retrying one stuck paper still writes its
   digests). Otherwise
   the night writes no digests and records none, and ends done with failures naming the step and the share. Its
-  papers stay due, so the next night's dailies carry them; and the nightly writes the last full week's weekly
-  whenever it does not exist yet, not only on a Monday, so a withheld weekly is written by the next night whose
-  judging holds. A topic's weekly waits while a re-run of that topic runs: the nightly skips it, and the first
-  night after the re-run ends writes it, as a missing weekly. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
+  papers stay due, so the next night's dailies carry them; and the nightly writes every weekly a topic is missing,
+  not only on a Monday: those of the full weeks after its newest published weekly up to the last full week, at most
+  three (`DUE_WINDOW`: a paper a weekly left out is lost only once it falls out of the next one's window), oldest
+  first, the last full week's alone for a topic with none, each recapping the dailies up to that night. So withheld
+  weeklies are written by the next night whose judging holds. A topic's weekly waits while a re-run of that topic
+  runs: the nightly skips it, read again as it comes to the weekly, and a later night writes it, still missing. Nothing is recorded failed, so the failed-digest retry is unchanged. `litwatch digests write` is
   the owner's explicit request and writes from what exists, as today, whatever the last night's judging did. Failures under the bar show in the run's counts and on the status
   line. Chosen over writing digests from whatever exists, which can highlight papers wrongly when judging is
   incomplete.
@@ -597,8 +599,8 @@ section 6's leases).
   such a pass (its process gone) is the pass's one item's, `store.fulltext.decide`'s `_TAKEABLE`.
 - The digests' wait is a timer (D2): before the digests step the parent reads `digests.waiting`: the open Focus
   Briefs and Area re-checks (`store.digests.waiting_passes`, whenever queued) of the papers each digest the night
-  writes (`digests.tonight`: failed ones again over their first window, the daily, a missing weekly recapping the
-  dailies up to the night's day, none of a topic a re-run of it is running, `store.jobs.rerunning`) would take (`digests.selection`, the
+  writes (`digests.tonight`: failed ones again, the daily, the missing weeklies, `digests._missing_weeks`, none of
+  a topic a re-run of it is running, `store.jobs.rerunning`) would take (`digests.selection`, the
   writer's own, an Area's papers whose re-check is pending included), each look a turn raising `Wait` for
   `WAIT_TICK` (two minutes) on, never past the cutoff; past it, only those running under a claim made by the cutoff
   (`running_by`), up to the cutoff plus `DRAIN`. The parent's turns take the taxonomy lock shared, as the wait reads
@@ -617,9 +619,11 @@ section 6's leases).
   night's failure stood on as the night took it on, `retried`, counts neither way; `store.runs.judged_shares`). The run's counts keep their per-topic tallies for Runs, and the
   status line names the last run's papers judging failed on (`judging_failed`). Withheld, the night runs no digests step and neither waits nor writes nor records a digest; the run's
   error names each step and its share and "no digests written". The papers stay due for the next night's dailies,
-  and `digests.nightly` writes the last full week's weekly of every topic that has none yet on any day, not only a
-  Monday, so a withheld weekly is written by the next night whose judging holds; `digests write` and the
-  failed-digest retry are unchanged.
+  and `digests.nightly` writes every topic's missing weeklies on any day, not only a Monday
+  (`digests._missing_weeks`: the full weeks after its newest published weekly, at most three, oldest first), each
+  with its failed ones recapping the dailies up to the night's day, so a withheld weekly is written by the next
+  night whose judging holds; it reads `store.jobs.rerunning` again before each weekly, after the topic's daily, and
+  skips one a re-run of the topic began meanwhile; `digests write` and Write again are unchanged.
 - Re-runs leave alone the papers the open night is still due to grade: while a started nightly's grade step has
   not ended (`store.work.night_grading`), a re-run's grading leaves the papers `grading.due` gives the night for its
   topic (`night`) and those the night has yet to classify (`pending`, `store.classifications.unclassified`).
@@ -639,7 +643,8 @@ section 6's leases).
   (`store.work.end_unstarted`) nor its first claim's check (`jobs.scheduler.unserved`) ends it unrun.
 - A failed grading or analysis is recorded only while its ladder is as the try read it (`store.failures.moved`,
   under the paper's lock): two tries begun on one rung record one failure, so no fallback is skipped.
-- The passes step's retry sweep is the base's (`store.fulltext.retry_failed`), run once: a standalone failure
+- The passes step's retry sweep is the base's (`store.fulltext.retry_failed`), on the regular queue's passes only (a
+  re-run's failed ones come to it as the re-run ends), run once: a standalone failure
   during the night, a Brief begun before it and failing as it grades, is retried, as the base retried every failure
   from before its wave.
 - Job chunks run on the step Services (D3). The jobs Worker's registry (`open`, `starting`, `active`) changes
@@ -751,12 +756,10 @@ UPDATE work_items SET lane = 'owner' WHERE kind = 'deep' AND state <> 'ended';
 DELETE FROM work_holds h USING work_items w WHERE h.item_id = w.id AND w.kind = 'job' AND w.state <> 'ended';
 INSERT INTO work_holds (item_id, resource, exclusive)
 SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
--- A re-run's papers P3 left to a night (`jobs.deferred`), which the image before does not read: its cursor goes
--- back to the first of them and the list is cleared, so its re-run grades them from there, one graded since skipped.
-UPDATE jobs j SET deferred = '[]', done = least(j.done, (
-    SELECT min(e.n) - 1 FROM jsonb_array_elements_text(j.scope -> 'papers') WITH ORDINALITY e(id, n)
-    WHERE e.id IN (SELECT jsonb_array_elements_text(j.deferred))))
-WHERE j.deferred <> '[]';
+-- A re-run with papers P3 left to a night (`jobs.deferred`), which the image before does not read: its cursor goes
+-- back to the start of its scope and the list and its failure total are cleared, so its re-run grades again what has
+-- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh.
+UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed' WHERE deferred <> '[]';
 COMMIT;
 SQL
 ```

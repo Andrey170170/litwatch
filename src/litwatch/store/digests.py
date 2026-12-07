@@ -534,6 +534,18 @@ async def released(unit: ReadUnit, day: date) -> bool:
     return row["released"]
 
 
+async def newest_weekly(unit: ReadUnit, topic: str) -> date | None:
+    """The Monday of the topic's newest published weekly digest (`PUBLISHED`), or None."""
+    row = await (
+        await unit.execute(
+            f"SELECT max(day) AS day FROM digests WHERE topic = %s AND period = 'week' "
+            f"AND state IN {_PUBLISHED}",
+            (topic,),
+        )
+    ).fetchone()
+    return row["day"] if row else None
+
+
 async def state_of(
     unit: ReadUnit, topic: str, period: DigestPeriod, day: date
 ) -> DigestState | None:

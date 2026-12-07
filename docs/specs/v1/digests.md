@@ -134,9 +134,11 @@ calls), so digests carry them and are written by about 08:00; a pass that finish
 the digests. A run without a deadline waits at most `[digests] wait_minutes` (default 120). A night whose intake, classify, analyse
 or grade step failed, or failed more than 10% of the papers it first took on that night (a stuck paper an earlier
 night failed on, tried again, counts neither way), writes no digests: its papers stay due for the next night's
-dailies, and the last full week's weekly is written by the first night after its Monday whose steps held. A topic's
-weekly waits while a re-run of that topic runs: the nightly skips it, and the first night after the re-run ends
-writes it.
+dailies, and the weeklies it would have written are written by the next night whose steps held. A topic's weekly
+waits while a re-run of that topic runs: the nightly skips it. Each night writes every weekly a topic is missing,
+oldest first, after its daily: those of the full weeks since its newest published weekly, up to three (a paper a
+weekly left out is lost only once it falls out of the next weekly's three-week window), or the last full week's
+for a topic with none; each recaps the dailies written up to that night, a failed one written again too.
 
 - A Focus paper without its Brief at that point is listed anyway; the writer reads its abstract instead.
 - An Area paper whose re-check has not finished, or failed in this run, is not due yet: it becomes due when the re-check finishes, and is a
@@ -144,8 +146,8 @@ writes it.
   due on its abstract Weight, so a failure never hides a paper.
 - A pass that finishes later updates its paper, not a digest already published.
 
-Weekly digests are written on Monday after that night's daily digests, for the Monday-to-Sunday week before, in the
-configured timezone.
+Weekly digests are usually written on Monday after that night's daily digests, for the Monday-to-Sunday week before,
+in the configured timezone; a weekly a night skipped or withheld stays due, and a later night writes it as above.
 
 ## A digest is a record
 

@@ -445,6 +445,21 @@ async def test_a_requested_card_is_written_for_the_topics_that_graded_the_paper(
     assert sent["extensions"] == []
 
 
+async def test_the_retry_sweep_leaves_a_reruns_failed_pass_to_its_job(db: Session):
+    """P's Deep pass failed once, and is a re-run's: the nightly's retry sweep leaves it to the
+    job, whose end hands it to the regular queue; once it is the queue's, the sweep retries it
+    (review round 3 of P3e, item 7)."""
+    await grade(db, Fit.CENTRAL)
+    failed = {"error": "cell budget exhausted", "failure": "paper", "stats": USAGE, "trace": []}
+    assert await work(db, with_text(P), make(FakeDeep(failed))) == {"card_failed": 1}
+    scope = {"topic": "agents", "revision": 1, "scopes": ["members"], "papers": [P.id]}
+    job = await in_write(db, jobs_store.create, "rerun", scope, 1, "running", ceiling=1.0)
+    await db.execute("UPDATE fulltext_passes SET job_id = %s WHERE state = 'failed'", (job,))
+    assert await retry_failed(db) == 0
+    await db.execute("UPDATE fulltext_passes SET job_id = NULL")
+    assert await retry_failed(db) == 1
+
+
 async def test_a_failed_job_records_its_usage_and_waits_for_the_owner_after_three_runs(db: Session):
     await grade(db, Fit.CENTRAL)
     failed = {"error": "cell budget exhausted", "failure": "paper", "stats": USAGE, "trace": []}

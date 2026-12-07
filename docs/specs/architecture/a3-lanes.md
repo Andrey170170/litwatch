@@ -67,7 +67,8 @@ pattern, built on the Work gate's own rows.
   that night (amended 2026-12-06: a stuck paper an earlier night failed on, tried again, counts neither way);
   otherwise none is written, the papers stay due for the next night's dailies, and a withheld weekly is written by
   the next night whose judging holds, since a digest from incomplete judging can mislead. A topic's weekly waits
-  while a re-run of that topic runs, and the first night after it ends writes it.
+  while a re-run of that topic runs. Each night writes every weekly a topic is missing since its newest published
+  one, up to three weeks, oldest first.
 - **No workflow library** (Temporal, DBOS, Hatchet), for A2's D1 reasons: a submission commits in the caller's
   unit, the lease fence runs inside our units, and attribution and A4's records sit on our rows. DBOS also keeps a
   waiting workflow as a live coroutine, closer to the long-held parent rejected here. This is today's preference,

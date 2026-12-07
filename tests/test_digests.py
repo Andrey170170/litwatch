@@ -1553,13 +1553,11 @@ async def test_a_weekly_written_late_recaps_the_dailies_up_to_its_day(
     assert state == "written" and sorted(p for p, _ in papers) == sorted([Q.id, R.id])
 
 
-async def test_a_failed_weekly_written_again_keeps_the_window_it_was_first_written_for(
-    db: Session, gate
-):
+async def test_a_failed_weekly_written_again_recaps_the_dailies_up_to_the_night(db: Session, gate):
     """Friday's daily lists Q; R, announced Friday too, becomes due after it, and Tuesday's
-    daily lists it. The week before's weekly is failed: Wednesday's night writes it again over
-    the window it was first written for, the dailies up to the Monday after its Sunday, so it
-    recaps Q alone, not Tuesday's R (review round 2 of P3e, item 5)."""
+    daily lists it. The week before's weekly is failed: Wednesday's night writes it again
+    recapping the dailies up to its own day, so it keeps R, which a first attempt that day
+    would have taken and the next weekly's window would not (review round 3 of P3e, item 5)."""
     friday, last_week = MON - timedelta(days=3), MON - timedelta(days=7)
     for p in (P, Q, R, S):
         await focus(db, p, "central")
@@ -1579,7 +1577,82 @@ async def test_a_failed_weekly_written_again_keeps_the_window_it_was_first_writt
     config = Config()
     await nightly_run(gate, config, fetch=False, models=w.gate(config), today=WED, night=None)
     state, papers = await shown(db, FAITH.slug, "week", last_week)
-    assert state == "written" and [p for p, _ in papers] == [Q.id]
+    assert state == "written" and sorted(p for p, _ in papers) == sorted([Q.id, R.id])
+
+
+async def test_a_night_writes_every_weekly_a_topic_is_missing_up_to_three(db: Session, gate):
+    """The Focus topic's newest published weekly is five weeks old (two withheld Mondays, a
+    re-run spanning two more): the next Tuesday's night writes the three last full weeks'
+    weeklies, oldest first, the week before's with Friday's Q, which the weeks after would
+    not cover; a topic with no published weekly gets the last full week's alone (review round
+    3 of P3e, item 4)."""
+    friday, last_week, monday = (
+        MON - timedelta(days=3),
+        MON - timedelta(days=7),
+        MON + timedelta(days=7),
+    )
+    for p in (P, Q, R, S):
+        await focus(db, p, "central")
+        await in_write(db, verdicts.passed, [(p.id, 1)])  # no grading left
+    w = Writer()
+    await listed(db, friday, Q)
+    await day(db, w, friday)
+    await db.execute(
+        "INSERT INTO digests (topic, period, day, state) VALUES (%s, 'week', %s, 'nothing_new')",
+        (FAITH.slug, MON - timedelta(days=28)),
+    )
+    config = Config()
+    tuesday = monday + timedelta(days=1)
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=tuesday, night=None)
+    found = await (
+        await db.execute(
+            "SELECT topic, day FROM digests WHERE period = 'week' AND state <> 'failed' "
+            "AND day > %s ORDER BY id",
+            (MON - timedelta(days=28),),
+        )
+    ).fetchall()
+    faith = [r["day"] for r in found if r["topic"] == FAITH.slug]
+    assert faith == [MON - timedelta(days=14), last_week, MON]
+    assert [r["day"] for r in found if r["topic"] == INTERP.slug] == [MON]
+    assert (await shown(db, FAITH.slug, "week", last_week))[1] == [(Q.id, "listed")]
+
+
+async def test_a_weekly_waits_for_a_rerun_of_its_topic_begun_as_the_night_writes(
+    db: Session, gate, monkeypatch
+):
+    """Tuesday's night plans the Focus topic's missing weekly; a re-run of the topic is
+    admitted while its daily is being written. The weekly is skipped, still missing, and the
+    night after the re-run ends writes it (review round 3 of P3e, item 3)."""
+    from litwatch.store import jobs as jobs_store  # noqa: PLC0415
+
+    friday, last_week = MON - timedelta(days=3), MON - timedelta(days=7)
+    for p in (P, Q, R, S):
+        await focus(db, p, "central")
+        await in_write(db, verdicts.passed, [(p.id, 1)])  # no grading left
+    w = Writer()
+    await listed(db, friday, Q)
+    await day(db, w, friday)
+    await listed(db, TUE, P)
+    scope = {"topic": FAITH.slug, "revision": 1, "scopes": ["members"], "papers": [Q.id]}
+    jobs: list[int] = []
+    real = digests.write
+
+    async def write(*args, **kwargs):
+        done = await real(*args, **kwargs)
+        topic, period = args[3], args[4]
+        if topic.slug == FAITH.slug and period == DigestPeriod.DAY and not jobs:
+            jobs.append(await in_write(db, jobs_store.create, "rerun", scope, 1, "running"))
+        return done
+
+    monkeypatch.setattr(digests, "write", write)
+    config = Config()
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=TUE, night=None)
+    assert (await shown(db, FAITH.slug, "day", TUE))[0] == "written"
+    weekly = "SELECT 1 FROM digests WHERE topic = %s AND period = 'week' AND day = %s"
+    assert await (await db.execute(weekly, (FAITH.slug, last_week))).fetchall() == []
+    await db.execute("UPDATE jobs SET state = 'done' WHERE id = %s", (jobs[0],))
+    await nightly_run(gate, config, fetch=False, models=w.gate(config), today=WED, night=None)
+    assert await shown(db, FAITH.slug, "week", last_week) == ("written", [(Q.id, "listed")])
 
 
 async def test_a_topics_weekly_waits_while_a_rerun_of_the_topic_runs(db: Session, gate):

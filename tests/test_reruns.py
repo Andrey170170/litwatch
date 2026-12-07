@@ -348,34 +348,37 @@ def rollback_of_deferred() -> str:
     """The plan's rollback statement for the papers a re-run left to a night (`Rolling back
     from P3`), as written there."""
     plan = Path(__file__).parents[1] / "docs" / "plans" / "a3-lanes.md"
-    found = re.search(r"^UPDATE jobs j SET deferred = .*?;$", plan.read_text(), re.M | re.S)
+    found = re.search(r"^UPDATE jobs SET done = 0, .*?;$", plan.read_text(), re.M | re.S)
     assert found is not None
     return found[0]
 
 
-async def test_the_rollback_rewinds_a_reruns_cursor_to_the_papers_it_left_to_the_night(
+async def test_the_rollback_rewinds_a_reruns_cursor_to_the_start_of_its_scope(
     conn: Session, db, models
 ):
-    """A re-run over A, B and C left B to a started night and graded A and C. Rolled back to
-    the image before P3, whose re-run reads no `deferred`, its cursor goes back to B and the
-    list is cleared: its base path grades B, skips C, graded already, and ends done (review
-    round 2 of P3e, item 1)."""
-    await classified(conn, A, "interpretability")
-    await classified(conn, B, AGENTS.slug)
-    await classified(conn, C, "interpretability")
+    """A re-run over B and A failed B and left A to a started night. Rolled back to the image
+    before P3, whose re-run reads no `deferred`, its cursor goes back to the start of its scope
+    and its failures and list are cleared: its base path grades both and ends done, no failure
+    left (review round 2 of P3e, item 1; round 3, item 8)."""
+    await classified(conn, A, AGENTS.slug)
+    await classified(conn, B, "interpretability")
     await night_started(conn)
-    job = await rerun(conn, AGENTS.slug, [A.id, B.id, C.id], ceiling=1.0)
+    models.scripted.fits[("field_grade", B.title)] = {"fit": "nowhere"}
+    job = await rerun(conn, AGENTS.slug, [B.id, A.id], ceiling=1.0)
     w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
     await work_out(w)
-    assert (await job_of(conn, job))["deferred"] == [B.id]
+    left = await job_of(conn, job)
+    assert (left["deferred"], left["counts"]["grading_failed"]) == ([A.id], 1)
     await night_ended(conn)
     await conn.execute(rollback_of_deferred())  # the rollback, as the plan runs it
     rewound = await job_of(conn, job)
-    assert (rewound["done"], rewound["deferred"]) == (1, [])
+    assert (rewound["done"], rewound["deferred"]) == (0, [])
+    assert "grading_failed" not in rewound["counts"]
+    del models.scripted.fits[("field_grade", B.title)]
     await work_out(w)
-    assert models.sent("field_grade") == [A.title, C.title, B.title]
     done = await job_of(conn, job)
-    assert (done["state"], done["counts"]["graded"]) == ("done", 3)
+    assert (done["state"], done["error"], done["counts"]["graded"]) == ("done", None, 2)
+    assert done["counts"].get("grading_failed", 0) == 0
 
 
 def meanwhile(monkeypatch, action) -> None:

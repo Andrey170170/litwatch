@@ -1047,20 +1047,21 @@ async def candidates(unit: ReadUnit, lookback: timedelta) -> list[str]:
 
 
 async def retry_failed(unit: WriteUnit, runs: int) -> int:
-    """Make every failed pass with fewer than `runs` failed runs ready: the run tries it again,
-    and the archive what it gave up on. The unit holds the taxonomy lock shared, as every settle
-    does, so this never deadlocks with a taxonomy save dropping passes."""
+    """Make every failed pass of the regular queue with fewer than `runs` failed runs ready: the
+    run tries it again, and the archive what it gave up on. A re-run's failed passes stay its
+    own, which come to the queue as it ends (`release_job`). The unit holds the taxonomy lock
+    shared, as every settle does, so this never deadlocks with a taxonomy save dropping
+    passes."""
     require_lock(unit)
     rows = await (
         await unit.execute(
             "UPDATE fulltext_passes SET state = 'ready', retry_text = true "
-            "WHERE state = 'failed' AND failed_runs < %s RETURNING id, job_id",
+            "WHERE state = 'failed' AND failed_runs < %s AND job_id IS NULL RETURNING id",
             (runs,),
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order
-        if r["job_id"] is None:
-            await submit(unit, r["id"])
+        await submit(unit, r["id"])
     return len(rows)
 
 
