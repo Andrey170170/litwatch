@@ -773,7 +773,9 @@ section 6's leases).
   class's offer afresh under the row on Jobs, ticked with its scopes and dates, the owner seeing the new count and
   ceiling (`POST /jobs/{id}/again` answers 409 for one, as it would fail at once); one whose class is gone offers
   nothing and says so (`reruns.RETIRED`). A class retired while the judging remains fails the job so; once the
-  judging is done, the job finishes the text passes it queued, under its ceiling. The night's deferral, D3's step Services and resume are as for a topic
+  judging is done, the job finishes the text passes it queued, under its ceiling. Its judging remains while its
+  cursor is short or a paper it kept for after the night is still owed under its pin, read before these checks
+  (`reruns.still_owed`): one the night has judged since is not. The night's deferral, D3's step Services and resume are as for a topic
   re-run.
 - The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
   `topic` names its class, and the page calls it a Class re-run.

@@ -1978,6 +1978,44 @@ async def test_a_class_rerun_judged_before_its_class_is_retired_finishes_its_pas
     assert (brief["state"], brief["job_id"]) == ("done", job)
 
 
+async def test_a_class_rerun_whose_kept_paper_the_night_judged_finishes_its_passes_retired(
+    conn: Session, db, models
+):
+    """A class re-run of Agents over A and B grades A, whose Brief it queues; B, kept for after
+    the night (`deferred`), has been judged by the night since, as the re-run would. Agents'
+    class is retired: nothing is left to judge, so the job is not failed; it works A's Brief
+    under its ceiling and ends done, the pass its own."""
+    await classify_priced(conn)
+    await analysed(conn, "incremental", A.id)
+    await answered(conn, A, FAITH.slug, **{FAITH.slug: 0.9})
+    for role in ("judge", "check"):
+        models.scripted.fits[(role, A.title)] = {"reason": "On the subject.", "fit": "central"}
+    # B, classified and graded by the night as the re-run would.
+    await answered(conn, B, FAITH.slug, **{FAITH.slug: 0.9})
+    v = Verdict(
+        paper_id=B.id, topic=FAITH.slug, topic_version=FAITH.version, paper_revision=1,
+        fit=Fit("none"), reason="r", opinions={},
+    )  # fmt: skip
+    await in_write(conn, verdicts_store.add, v)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
+    assert await step(w)  # the judging
+    assert (await text_pass(conn))["job_id"] == job
+    # B kept for after the night (`deferred`), as if the night had held it then.
+    await conn.execute("UPDATE jobs SET deferred = %s WHERE id = %s", (json.dumps([B.id]), job))
+    tree = await live_tree(conn)
+    retired = Taxonomy(
+        classes=[c for c in tree.classes if c.slug != AGENTS.slug],
+        topics=[t for t in tree.topics if t.slug != AGENTS.slug],
+    )
+    await settling.save_taxonomy(conn, retired)
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["briefs_written"]) == ("done", None, 1)
+    brief = await text_pass(conn)
+    assert (brief["state"], brief["job_id"]) == ("done", job)
+
+
 async def test_a_class_rerun_takes_a_topic_held_from_earlier_text_only_until_it_is_graded(
     conn: Session, db, models
 ):

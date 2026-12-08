@@ -255,8 +255,24 @@ def edited_since(job: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) ->
 
 
 def _judging(job: dict[str, Any]) -> bool:
-    """Whether the re-run's judging remains: papers past its cursor, or kept (`deferred`)."""
+    """Whether the re-run's judging remains: papers past its cursor, or kept (`deferred`; a
+    class re-run's as `still_owed` leaves them)."""
     return job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
+
+
+async def still_owed(db: DatabaseGate, job: dict[str, Any], tree: Taxonomy) -> dict[str, Any]:
+    """The class re-run with only the kept papers (`deferred`) it still owes under its pin
+    (`steps.owed`): one the night has judged since is no longer its judging, so its class
+    retired or the tree edited after leaves it to work its text passes under its ceiling
+    (`gone`), as one it judged itself would. Read before those checks; a topic re-run, or one
+    with none kept, is as it was."""
+    deferred = list(job.get("deferred") or [])
+    if "class" not in job["scope"] or not deferred:
+        return job
+    async with db.read("re-run: kept papers") as unit:
+        owed = await steps.owed(unit, tree, steps.Pin.of(job["scope"]), deferred)
+    due = {*owed.classify, *owed.rederive, *(p for p, _ in owed.grade)}
+    return job | {"deferred": [p for p in deferred if p in due]}
 
 
 def stale(scope: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
