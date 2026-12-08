@@ -323,7 +323,8 @@ describe("importLine", () => {
   const none = { classes: 4, topics: 3, revised_classes: [], retired_classes: [], revised_topics: [], unfollowed_topics: [], classes_reordered: false, topics_reordered: false, resorting: 0 };
   it("says what an import changed and the papers it re-sorts", () => {
     expect(importLine({ ...none, revised_classes: ["a", "b"], unfollowed_topics: ["c"], resorting: 12 })).toBe("Imported: 2 classes revised, 1 topic unfollowed. Re-sorting 12 papers.");
-    expect(importLine(none)).toBe("Imported; nothing changed.");
+    // A badge or a status changed revises no version: it imported, not "nothing changed".
+    expect(importLine(none)).toBe("Imported.");
   });
   it("says a new order, which no revision shows", () => {
     expect(importLine({ ...none, topics_reordered: true, resorting: 3 })).toBe("Imported: the topics in another order. Re-sorting 3 papers.");

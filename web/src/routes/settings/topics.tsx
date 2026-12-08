@@ -172,6 +172,11 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
   // What the last save here sent and replaced, and the papers it queued to re-sort: the offer reads these, not the
   // form, which may be edited again. A topic just moved here opens on its move's.
   const [saved, setSaved] = useState<{ before: Topic | null; after: Topic; resorting: number } | null>(arrived);
+  // The move is consumed once its editor opens: the entry is replaced without it, so Back or Forward onto the entry
+  // starts from the topic as saved by then, never from the move's snapshot.
+  useEffect(() => {
+    if (arrived) void navigate({ to: "/settings/topics/$slug", params: { slug: cls.slug }, state: ({ moved: _, ...s }) => s, replace: true });
+  }, [arrived, navigate, cls.slug]);
   // The keyword being typed, or null while the "+ keyword" button shows.
   const [typing, setTyping] = useState<string | null>(null);
   const matches = useQuery(keywordsQuery(cls.slug, !!current));

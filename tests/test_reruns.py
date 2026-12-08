@@ -1713,6 +1713,47 @@ async def test_a_class_rerun_classifies_again_a_paper_whose_newest_classificatio
     assert (await job_of(conn, job))["state"] == "done"
 
 
+async def test_what_a_class_rerun_owes_reads_each_papers_newest_classification_by_its_index(
+    conn: Session, db, models
+):
+    """`classifications.newest`, which every chunk of a class re-run reads (`steps.owed`), finds
+    each paper's classifications of its current text through `classifications_paper`, never
+    by walking the table (docs/agents/verification.md, hot paths). A collection's worth of
+    classified papers makes the statistics a collection's, where walking the primary key
+    backward to each paper's newest would read most of the table."""
+    await classified_under(conn, A, "a tree")
+    await classified(conn, B, "other")
+    # 2000 papers like C, each classified once.
+    many = [C.model_copy(update={"id": f"{C.id}.{i}", "title": f"C {i}"}) for i in range(2000)]
+    await in_write(conn, papers_store.upsert, many)
+    await conn.execute(
+        "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+        "primary_class, model) SELECT id, 1, 'a tree', 'other', 'm' FROM papers "
+        "WHERE id LIKE %s",
+        (f"{C.id}.%",),
+    )
+    await conn.execute("ANALYZE papers")
+    await conn.execute("ANALYZE classifications")
+
+    class Recorded:
+        asked: list = []
+
+        async def execute(self, query, params=None):
+            self.asked.append((query, params))
+            return self
+
+        async def fetchall(self):
+            return []
+
+    await classifications_store.newest(Recorded(), [A.id, B.id])  # ty: ignore[invalid-argument-type]
+    ((query, params),) = Recorded.asked
+    async with db.read("test: plan") as unit:
+        await unit.execute("SET LOCAL enable_seqscan = off")
+        rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+    plan = "\n".join(r["QUERY PLAN"] for r in rows)
+    assert "classifications_paper" in plan and "Seq Scan on classifications" not in plan, plan
+
+
 @pytest.mark.parametrize("edit", ["interests", "activated"])
 async def test_a_class_rerun_ends_stale_when_a_topic_it_grades_for_changes_between_chunks(
     conn: Session, db, models, monkeypatch, edit

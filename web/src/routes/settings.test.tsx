@@ -1883,6 +1883,49 @@ describe("The taxonomy write API", () => {
       expect(await screen.findByText("Saved. Re-sorting 1 paper; papers it brings in show ungraded until a re-run grades them.")).toBeInTheDocument();
     });
 
+    it("starts its entry, revisited, from the topic as saved since, not from the move", async () => {
+      viewport(true);
+      const edited = { ...moved, subject: "Linear probes, and what they say of a model's features.", rubric: "central: it probes features" };
+      const calls: Call[] = scriptFetch({
+        ...common,
+        "GET /api/settings/taxonomy": () => {
+          const puts = calls.filter((c) => c.method === "PUT").length;
+          return puts === 0 ? before : puts === 1 ? after : { classes: [cls, { ...probing, description: edited.subject }], topics: [edited] };
+        },
+        "GET /api/settings/topics/mi/keywords": {},
+        "GET /api/settings/topics/probing/keywords": {},
+        "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+        "PUT /api/settings/topics/mi": { topic: moved, resorting: 1 },
+        "PUT /api/settings/topics/probing": (c: Call) => ({ topic: c.body, resorting: 0 }),
+        "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      const { router } = renderApp("/settings/topics/mi", client);
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      const subject = await screen.findByRole("textbox", { name: "Subject" });
+      await waitFor(() => expect(subject).toHaveValue(topic.subject));
+      // Edited and saved after the move.
+      await userEvent.clear(subject);
+      await userEvent.type(subject, edited.subject);
+      await userEvent.clear(screen.getByRole("textbox", { name: "Rubric" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Rubric" }), edited.rubric);
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.filter((c) => c.url === "/api/settings/topics/probing")).toHaveLength(1));
+      // Away, and back onto the move's entry.
+      await router.navigate({ to: "/settings/$page", params: { page: "topics" } });
+      await screen.findByRole("button", { name: /^Move/ });
+      router.history.back();
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(edited.subject);
+      expect(screen.getByRole("textbox", { name: "Rubric" })).toHaveValue(edited.rubric);
+      await userEvent.type(screen.getByRole("textbox", { name: "Interests" }), "probes");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.filter((c) => c.url === "/api/settings/topics/probing")).toHaveLength(2));
+      expect(calls.filter((c) => c.url === "/api/settings/topics/probing").at(-1)?.body).toMatchObject({ subject: edited.subject, rubric: edited.rubric, interests: "probes" });
+    });
+
     it("opens the destination from the topic saved, not the class's defaults cached before", async () => {
       viewport(true);
       script();

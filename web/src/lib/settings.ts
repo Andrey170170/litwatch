@@ -370,7 +370,8 @@ export function classSavedLine(resorting: number): string {
 }
 
 /** What an import changed, in a line: the classes and topics revised, retired or unfollowed, put in another
- * order, and the papers it re-sorts. */
+ * order, and the papers it re-sorts. With none of these it says only that it imported: a change to a topic's badge
+ * or status revises no version, so an empty report does not mean nothing changed. */
 export function importLine(i: Schemas["Imported"]): string {
   const n = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
   const changes = [
@@ -382,7 +383,7 @@ export function importLine(i: Schemas["Imported"]): string {
     i.topics_reordered && "the topics in another order",
   ].filter(Boolean);
   const resort = i.resorting > 0 ? ` Re-sorting ${n(i.resorting, "paper")}.` : "";
-  return changes.length ? `Imported: ${changes.join(", ")}.${resort}` : `Imported; nothing changed.${resort}`;
+  return changes.length ? `Imported: ${changes.join(", ")}.${resort}` : `Imported.${resort}`;
 }
 
 /** A re-sorting chip's state for what reaches through `slugs` (a class, or a topic's class and those above it):
