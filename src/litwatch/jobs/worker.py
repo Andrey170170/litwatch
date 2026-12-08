@@ -330,8 +330,6 @@ class JobWorker:
         async with self.db.read("re-run: taxonomy") as unit:
             tree = await taxonomy_store.load(unit)
         thresholds = self.config.classification.thresholds
-        if tree is not None:
-            job = await reruns.still_owed(self.db, job, tree)
         if (why := reruns.gone(job, tree, thresholds)) is not None or tree is None:
             await self._end_rerun(job, "failed", why)
             await self._close(job["id"])
