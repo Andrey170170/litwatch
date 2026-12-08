@@ -83,6 +83,11 @@ Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and 
 - **Weekly recap anchored on the daily's date:** choose a weekly's recap papers by the day of the daily that showed
   them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no late paper
   (A3 P3 review, 2026-12-06; accepted edge).
+- **A class re-run's kept papers once the night judged them:** a paper a class re-run kept for after the night
+  counts as judging left until its next chunk takes it, so a retirement or taxonomy edit in between fails the job
+  as stale and its queued passes run as ordinary work, outside its ceiling and its job. The clean fix keeps each
+  kept paper's obligations under the pin, and the move to the text passes, in the database (A3 P5 review,
+  2026-12-07; accepted edge).
 
 ### Live updates in the web app
 

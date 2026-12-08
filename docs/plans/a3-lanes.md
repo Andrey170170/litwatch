@@ -773,7 +773,10 @@ section 6's leases).
   class's offer afresh under the row on Jobs, ticked with its scopes and dates, the owner seeing the new count and
   ceiling (`POST /jobs/{id}/again` answers 409 for one, as it would fail at once); one whose class is gone offers
   nothing and says so (`reruns.RETIRED`). A class retired while the judging remains fails the job so; once the
-  judging is done, the job finishes the text passes it queued, under its ceiling. The night's deferral, D3's step Services and resume are as for a topic
+  judging is done, the job finishes the text passes it queued, under its ceiling. A paper kept for after the
+  night still counts as judging left once the night has judged it, until the job's next chunk takes it: a
+  retirement or edit in between fails the job, and its passes run as ordinary work outside its ceiling. The owner
+  accepted this (2026-12-07): the same Briefs at the same cost, a small leak in the ceiling's bookkeeping. The night's deferral, D3's step Services and resume are as for a topic
   re-run.
 - The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
   `topic` names its class, and the page calls it a Class re-run.
