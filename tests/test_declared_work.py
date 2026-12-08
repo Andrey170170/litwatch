@@ -13,8 +13,10 @@ from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import psycopg
 import pytest
 
+from litwatch import store
 from litwatch.config import Config
 from litwatch.core import work as classes
 from litwatch.core.fulltext import (
@@ -44,7 +46,7 @@ from litwatch.store import work as queue
 from tests.fakes import scripted_gate
 from tests.scripted import CONFIG
 from tests.sessions import Session, sibling, staged
-from tests.working import declared, served, take, until, waiting_on_a_lock
+from tests.working import declared, rollback_from, served, take, until, waiting_on_a_lock
 
 LONG = timedelta(minutes=5)
 CLAIM_LOCK = "SELECT 1 FROM work_claims"  # a claim waiting for another (`queue.take`)
@@ -244,17 +246,17 @@ async def test_serve_start_gives_each_open_item_its_prioritys_level(conn: Sessio
     automatic = await submit(db, classes.DEEP_AUTOMATIC, "7")
     await conn.execute("UPDATE work_items SET priority = 0 WHERE id = %s", (automatic.id,))
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, priority) "
-        "SELECT 'test:old', p::text, 'old:' || p, p FROM generate_series(-2, 4) p"
+        "INSERT INTO work_items (kind, key, priority) "
+        "SELECT 'test:old', p::text, p FROM generate_series(-2, 4) p"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, priority, state, lease_token, lease_until, "
-        "attempts) VALUES ('test:old', 'running', 'old:running', 2, 'running', "
+        "INSERT INTO work_items (kind, key, priority, state, lease_token, lease_until, "
+        "attempts) VALUES ('test:old', 'running', 2, 'running', "
         "gen_random_uuid(), now() - interval '1 minute', 1)"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, priority, state, outcome, level) "
-        "VALUES ('test:old', 'ended', 'old:ended', 2, 'ended', 'done', 0)"
+        "INSERT INTO work_items (kind, key, priority, state, outcome, level) "
+        "VALUES ('test:old', 'ended', 2, 'ended', 'done', 0)"
     )
     async with served(db, Config(), models=scripted_gate(lambda *_: "{}", CONFIG)):
         rows = await (
@@ -314,8 +316,8 @@ async def test_two_takers_in_different_lanes_racing_for_one_resource_get_one(
 ):
     """Another process claims an item of the owner lane holding `r` exclusive, and this one
     claims at once an item of the passes lane holding `r` shared: this claim waits for the
-    claim lock, then sees the other's claim and takes nothing. Their admissions differ, so
-    only the claim lock keeps the second out."""
+    claim lock, then sees the other's claim and takes nothing: only the claim lock keeps the
+    second out."""
     gate = WorkGate(db)
     owner = declared("test:race", holds="r")
     passes = declared("test:race", holds=[Hold("r", Mode.SHARED), Hold("t")], lane=Lane.PASSES)
@@ -339,7 +341,7 @@ async def test_a_claim_decides_again_on_a_candidate_redeclared_before_it_locked_
 ):
     """A claim's decision reads its candidate and what it holds as they stood when it began.
     A resubmission commits meanwhile, giving the candidate a shared hold of what something
-    running holds exclusive (its admission its own); once the claim locks the candidate it
+    running holds exclusive; once the claim locks the candidate it
     decides again, sees that, and passes it over. The decision is paused by a need of the
     candidate's that waits on a row another session holds."""
     await conn.execute("CREATE TABLE pause (id int PRIMARY KEY)")
@@ -357,7 +359,7 @@ async def test_a_claim_decides_again_on_a_candidate_redeclared_before_it_locked_
         claim = asyncio.create_task(take(gate, ["test:race"]))
         await until(lambda: waiting_on_a_lock(conn, "WITH active"), "the claim decides")
         moved = await submit(db, fast, "c")
-        assert moved.id == candidate.id and moved.admission == "z"
+        assert moved.id == candidate.id
     async with asyncio.timeout(10):
         assert await claim is None
     assert await holds(conn, candidate.id) == {"z": True, "y": False}
@@ -528,27 +530,44 @@ async def test_a_parent_between_turns_keeps_its_holds_and_resumes(conn: Session,
     assert await keys(gate, kinds) == ["b2", None]  # `p2`, never claimed, holds nothing
 
 
-async def test_an_item_without_hold_rows_holds_its_admission_exclusive(conn: Session, db):
-    """Items written before declared work, or by the image before it after a rollback, have no
-    hold rows: they hold their admission exclusive, as that image admits them, both ways. An
-    item written now keeps writing its admission, its first exclusive hold."""
-    gate = WorkGate(db)
-    await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until, attempts) "
-        "VALUES ('test:old', '1', 'deep', 'running', gen_random_uuid(), now() + interval '1 hour', "
-        "1)"
-    )
+async def test_admission_comes_back_with_the_rollback_and_goes_with_the_upgrade_again(
+    conn: Session, db
+):
+    """P6's rollback statement gives every item its `admission` again as the image before
+    writes it (its first exclusive hold, a nightly's `nightly`; holding none, its kind and key),
+    with one running item per admission, and forgets 0063. The upgrade again applies 0063 once
+    more: an open item the image before wrote, with no hold rows, holds its admission
+    exclusive, as that image admitted it, the others keep their holds, and the column goes."""
+    night = await submit(db, classes.NIGHTLY, "a fire", turns=True)
+    ping = await submit(db, classes.command("ping"), "k")
     deep = await submit(db, classes.DEEP_AUTOMATIC, "7")
-    assert deep.admission == "deep" and await holds(conn, deep.id) == {"deep": True}
-    assert await take(gate, ["deep"]) is None
-
-    await submit(db, declared("test:new", holds=[Hold("x", Mode.SHARED)]), "1")
-    await conn.execute(
-        "INSERT INTO work_items (kind, key, admission) VALUES ('test:old', '2', 'x')"
-    )
-    taken = await take(gate, ["test:new", "test:old"])
-    assert taken is not None and taken.kind == "test:new"
-    assert await take(gate, ["test:new", "test:old"]) is None  # the old one waits for `x`
+    assert await take(WorkGate(db), ["deep"]) is not None
+    await conn.execute(rollback_from("P6"))
+    found = await (await conn.execute("SELECT admission FROM work_items ORDER BY id")).fetchall()
+    assert [r["admission"] for r in found] == ["nightly", "command:ping:k", "deep"]
+    with pytest.raises(psycopg.errors.UniqueViolation):  # `deep` runs already
+        await conn.execute(
+            "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until) "
+            "VALUES ('deep', '9', 'deep', 'running', gen_random_uuid(), now() + interval '1 hour')"
+        )
+    old = await (
+        await conn.execute(  # the image before queues a Deep pass
+            "INSERT INTO work_items (kind, key, admission) VALUES ('deep', '8', 'deep') "
+            "RETURNING id"
+        )
+    ).fetchone()
+    assert old is not None
+    assert await store.migrate(conn) == ["0063_drop_admission.sql"]
+    assert await holds(conn, night.id) == {"nightly": True, "digests": True}
+    assert await holds(conn, ping.id) == {"command:ping:k": True}
+    assert await holds(conn, deep.id) == await holds(conn, old["id"]) == {"deep": True}
+    column = await (
+        await conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'work_items' AND column_name = 'admission'"
+        )
+    ).fetchall()
+    assert column == []
 
 
 async def test_a_resubmission_that_changes_an_items_class_redeclares_it(conn: Session, db):
@@ -570,7 +589,7 @@ async def test_a_resubmission_that_changes_an_items_class_redeclares_it(conn: Se
     lane = await (
         await conn.execute("SELECT lane, work_class FROM work_items WHERE id = %s", (moved.id,))
     ).fetchone()
-    assert moved.id == pending.id and moved.admission == "y"
+    assert moved.id == pending.id
     assert (lane["lane"], lane["work_class"]) == ("passes", str(fast))
     assert await holds(conn, moved.id) == {"y": True}
 
@@ -597,7 +616,7 @@ async def test_a_resubmission_that_changes_an_items_class_redeclares_it(conn: Se
 async def test_a_child_cannot_hold_what_its_parent_holds(conn: Session, db):
     """A parent holds what it holds to its end, so a child holding the same would wait for it
     forever: such a child is refused, and so is a resubmission that would make a child, pending
-    or running, of a class that holds it. A parent without hold rows holds its admission."""
+    or running, of a class that holds it."""
     parent = await submit(db, declared("test:parent", holds="r"), "p", turns=True)
     grabby = declared("test:child", holds=[Hold("r", Mode.SHARED)])
     with pytest.raises(ValueError, match="which it holds"):
@@ -617,12 +636,6 @@ async def test_a_child_cannot_hold_what_its_parent_holds(conn: Session, db):
         )
     ).fetchone()
     assert (row["work_class"], row["wanted_class"]) == (str(low), None)
-
-    await conn.execute("DELETE FROM work_holds WHERE item_id = %s", (parent.id,))
-    other = await submit(db, low, "d", parent=parent.id)
-    with pytest.raises(ValueError, match="which it holds"):
-        await submit(db, grabby, "d")
-    assert await holds(conn, other.id) == {"s": True}
 
 
 async def test_a_started_parent_keeps_its_holds_to_its_end(conn: Session, db):
@@ -702,4 +715,5 @@ async def test_a_take_back_returns_the_item_as_its_wanted_class_made_it(conn: Se
     )
     async with db.write("take back") as unit:
         (back,) = await queue.take_back(unit, ["test:back"])
-    assert (back.id, back.admission, back.level) == (taken.id, "y", Level.OWNER)
+    assert (back.id, back.level) == (taken.id, Level.OWNER)
+    assert await holds(conn, back.id) == {"y": True}

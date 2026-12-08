@@ -211,17 +211,19 @@ async def classified(conn: Session, p, area: str) -> None:
 
 
 async def night_started(conn: Session) -> None:
-    await conn.execute(  # a fire started, between its turns
-        "INSERT INTO work_items (kind, key, admission, lane, turns, attempts, not_before) "
-        "VALUES ('nightly', 'a fire', 'nightly', 'nightly', true, 1, now() + interval '1 hour')"
+    await conn.execute(  # a fire started, between its turns, holding what a fire holds
+        "WITH i AS (INSERT INTO work_items (kind, key, lane, turns, attempts, not_before) "
+        "VALUES ('nightly', 'a fire', 'nightly', true, 1, now() + interval '1 hour') "
+        "RETURNING id) INSERT INTO work_holds (item_id, resource, exclusive) "
+        "SELECT id, r, true FROM i, unnest(ARRAY['nightly', 'digests']) r"
     )
 
 
 async def night_ended(conn: Session) -> None:
     """The started nightly's grade step and the nightly itself ended."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, parent_id, state, outcome) "
-        "SELECT 'nightly:grade', id || ':grade', 'nightly:grade', 'nightly', id, 'ended', 'done' "
+        "INSERT INTO work_items (kind, key, lane, parent_id, state, outcome) "
+        "SELECT 'nightly:grade', id || ':grade', 'nightly', id, 'ended', 'done' "
         "FROM work_items WHERE kind = 'nightly'"
     )
     await conn.execute(
@@ -284,8 +286,8 @@ async def test_a_rerun_beside_a_night_past_its_grade_step_grades_at_once(conn: S
     await conn.execute("UPDATE papers SET announced = %s", (today - timedelta(days=8),))
     await night_started(conn)
     await conn.execute(  # past its grade step
-        "INSERT INTO work_items (kind, key, admission, lane, parent_id, state, outcome) "
-        "SELECT 'nightly:grade', id || ':grade', 'nightly:grade', 'nightly', id, 'ended', 'done' "
+        "INSERT INTO work_items (kind, key, lane, parent_id, state, outcome) "
+        "SELECT 'nightly:grade', id || ':grade', 'nightly', id, 'ended', 'done' "
         "FROM work_items WHERE kind = 'nightly'"
     )
     job = await rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)

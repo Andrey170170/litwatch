@@ -11,7 +11,7 @@ import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, LiteralString, cast
 from uuid import uuid4
 
 import pytest
@@ -136,10 +136,10 @@ class StoppedError(Exception):
 
 
 async def in_an_item[T](
-    db: DatabaseGate, name: str, work: Callable[[], Awaitable[T]], *, admission: str | None = None
+    db: DatabaseGate, name: str, work: Callable[[], Awaitable[T]], *, holds: str | None = None
 ) -> T:
     """`work` run as `serve` runs a work item: the item `test:<name>` (key `name`, holding
-    `admission` exclusive, by default its key) on a Work gate of its own, which renews its
+    `holds` exclusive, by default its key) on a Work gate of its own, which renews its
     lease; what `work` returns or raises; `StoppedError` when the gate stopped it."""
     kind = f"test:{name}"
     ended: asyncio.Future[T] = asyncio.get_running_loop().create_future()
@@ -158,7 +158,7 @@ async def in_an_item[T](
         ended.set_result(found)
 
     async with db.write("test: the item") as unit:
-        await queue.submit(unit, declared(kind, holds=admission or name), name)
+        await queue.submit(unit, declared(kind, holds=holds or name), name)
     # Its lease the module's as it is now: a test may shorten it.
     gate = WorkGate(db, lease=work_gate.LEASE)
     async with serving(gate, {kind: worker}, keys={kind: [name]}):
@@ -294,6 +294,15 @@ async def stranded(conn: Session) -> list[int]:
     return sorted(set(runnable) - {int(r["key"]) for r in rows})
 
 
+def rollback_from(stage: str) -> LiteralString:
+    """The statement of A3's plan for rolling back from `stage` (docs/plans/a3-lanes.md), its
+    transaction the caller's."""
+    plan = (Path(__file__).parents[1] / "docs/plans/a3-lanes.md").read_text()
+    section = plan.split(f"## Rolling back from {stage}\n", 1)[1]
+    rollback = section.split("<<'SQL'\n", 1)[1].split("\nSQL\n", 1)[0]
+    return cast(LiteralString, rollback.replace("BEGIN;\n", "").replace("COMMIT;", ""))
+
+
 async def on_tonight(conn: Session, job_id: int) -> None:
     """Put the job not run on tonight's run, as With tonight's run does: under the `tonight`
     lock."""
@@ -302,10 +311,12 @@ async def on_tonight(conn: Session, job_id: int) -> None:
 
 
 async def nightly_due(conn: Session) -> None:
-    """A scheduled nightly fire waits to run: its item is pending."""
+    """A scheduled nightly fire waits to run: its item is pending, holding what a fire holds."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lasting, turns) "
-        "VALUES ('nightly', 'a fire', 'nightly', true, true)"
+        "WITH i AS (INSERT INTO work_items (kind, key, lasting, turns) "
+        "VALUES ('nightly', 'a fire', true, true) RETURNING id) "
+        "INSERT INTO work_holds (item_id, resource, exclusive) "
+        "SELECT id, r, true FROM i, unnest(ARRAY['nightly', 'digests']) r"
     )
 
 

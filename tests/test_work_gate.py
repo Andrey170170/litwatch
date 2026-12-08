@@ -56,13 +56,13 @@ CLAIM_LOCK = "SELECT 1 FROM work_claims"
 
 
 async def submit(
-    db: DatabaseGate, kind: str, key: str, *, admission: str | None = None, priority: int = 0,
+    db: DatabaseGate, kind: str, key: str, *, holds: str | None = None, priority: int = 0,
     **kwargs,
 ) -> WorkItem:  # fmt: skip
-    """Submit an item of a test class of `kind` that holds `admission` (by default its kind)
+    """Submit an item of a test class of `kind` that holds `holds` (by default its kind)
     exclusive, at `priority` in the owner's level."""
     async with db.write("submit") as unit:
-        work = declared(kind, holds=admission, priority=priority)
+        work = declared(kind, holds=holds, priority=priority)
         return await queue.submit(unit, work, key, **kwargs)
 
 
@@ -129,12 +129,10 @@ async def test_an_open_key_is_the_same_item(conn: Session, db):
 async def test_due_items_are_taken_by_priority_then_by_how_long_they_waited(conn: Session, db):
     gate = WorkGate(db)
     past = datetime.now(UTC) - timedelta(minutes=5)
-    await submit(db, "pass", "old", not_before=past, admission="a", priority=1)
-    await submit(db, "pass", "urgent", admission="b")
-    await submit(
-        db, "pass", "newer", not_before=past + timedelta(minutes=1), admission="c", priority=1
-    )
-    await submit(db, "pass", "moved", not_before=past, admission="d", priority=2)
+    await submit(db, "pass", "old", not_before=past, holds="a", priority=1)
+    await submit(db, "pass", "urgent", holds="b")
+    await submit(db, "pass", "newer", not_before=past + timedelta(minutes=1), holds="c", priority=1)
+    await submit(db, "pass", "moved", not_before=past, holds="d", priority=2)
     # Submitted again more urgently (the owner's request), a pending item moves up, and keeps
     # its time; one later than it has keeps it too.
     soon = datetime.now(UTC) + timedelta(hours=1)
@@ -174,7 +172,7 @@ async def records(conn: Session, key: str) -> list[tuple]:
 
 async def test_a_resubmitted_item_that_ends_leaves_its_record_and_a_successor(conn: Session, db):
     gate = WorkGate(db)
-    first = await submit(db, "fulltext", "7", scope={"pass": 7}, admission="text")
+    first = await submit(db, "fulltext", "7", scope={"pass": 7}, holds="text")
     taken = await take(gate, ["fulltext"])
     assert taken is not None
     # The owner's retry while it runs: the same item, marked.
@@ -187,7 +185,11 @@ async def test_a_resubmitted_item_that_ends_leaves_its_record_and_a_successor(co
     ]
     successor = await take(gate, ["fulltext"])
     assert successor is not None and successor.id != first.id
-    assert (successor.scope, successor.admission, successor.attempts) == ({"pass": 7}, "text", 1)
+    assert (successor.scope, successor.attempts) == ({"pass": 7}, 1)
+    held = await (
+        await conn.execute("SELECT resource FROM work_holds WHERE item_id = %s", (successor.id,))
+    ).fetchall()
+    assert [h["resource"] for h in held] == ["text"]
 
 
 async def test_a_resubmission_during_a_claim_marks_the_claimed_item(conn: Session, db, other):
@@ -374,17 +376,17 @@ async def test_admission_is_one_per_kind(conn: Session, db):
 
 async def test_admission_is_one_per_integration_for_deliveries(conn: Session, db):
     gate = WorkGate(db)
-    await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
-    await submit(db, "deliver", "webhook:2", admission="deliver:webhook")
-    await submit(db, "deliver", "zotero:1", admission="deliver:zotero")
+    await submit(db, "deliver", "webhook:1", holds="deliver:webhook")
+    await submit(db, "deliver", "webhook:2", holds="deliver:webhook")
+    await submit(db, "deliver", "zotero:1", holds="deliver:zotero")
     taken = [await take(gate, ["deliver"]) for _ in range(3)]
     assert [t.key if t else None for t in taken] == ["webhook:1", "zotero:1", None]
 
 
 async def test_two_processes_claiming_for_one_admission_get_one(conn: Session, db, other):
     gate = WorkGate(db)
-    await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
-    await submit(db, "deliver", "webhook:2", admission="deliver:webhook")
+    await submit(db, "deliver", "webhook:1", holds="deliver:webhook")
+    await submit(db, "deliver", "webhook:2", holds="deliver:webhook")
     async with other.transaction():
         # Another process's claim, made and not yet committed.
         mine = await queue.take(staged(other), ["deliver"], LONG)
@@ -403,8 +405,8 @@ async def test_a_claim_kept_waiting_by_a_peer_starts_its_lease_when_it_wins(
     conn: Session, db, other
 ):
     gate = WorkGate(db, lease=SHORT)
-    await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
-    await submit(db, "deliver", "webhook:2", admission="deliver:webhook")
+    await submit(db, "deliver", "webhook:1", holds="deliver:webhook")
+    await submit(db, "deliver", "webhook:2", holds="deliver:webhook")
     before = (await (await conn.execute("SELECT clock_timestamp() AS at")).fetchone())["at"]
     async with other.transaction():
         # A peer's claim, held open, then rolled back: the waiting claim, which decides only
@@ -440,11 +442,11 @@ async def test_a_lane_admits_up_to_its_capacity_and_its_admissions_hold_inside_i
     """The passes lane runs four items at once, whichever their admissions: two items of one
     admission still run one at a time, and a full lane holds back no other lane."""
     gate = WorkGate(db)
-    await submit(db, "fulltext", "1", admission="fulltext:shared")
-    await submit(db, "fulltext", "2", admission="fulltext:shared")
+    await submit(db, "fulltext", "1", holds="fulltext:shared")
+    await submit(db, "fulltext", "2", holds="fulltext:shared")
     for n in range(3, 7):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
-    await submit(db, "deliver", "webhook:1", admission="deliver:webhook")
+        await submit(db, "fulltext", str(n), holds=f"fulltext:{n}")
+    await submit(db, "deliver", "webhook:1", holds="deliver:webhook")
     kinds = ["fulltext", "deliver"]
     taken = [await take(gate, kinds) for _ in range(5)]
     assert [f"{t.kind} {t.key}" if t else None for t in taken] == [
@@ -478,7 +480,7 @@ async def test_two_processes_claiming_in_one_lane_never_exceed_its_capacity(
     claim waits for the lane, then finds it full and takes nothing."""
     gate = WorkGate(db)
     for n in range(1, 6):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+        await submit(db, "fulltext", str(n), holds=f"fulltext:{n}")
     for _ in range(3):
         assert await take(gate, ["fulltext"]) is not None
     async with other.transaction():
@@ -497,7 +499,7 @@ async def test_a_gate_waits_for_a_full_lanes_items_as_for_a_taken_admission(conn
     until a lease could lapse, rather than looking again every second while the lane is full."""
     gate = WorkGate(db, lease=LONG)
     for n in range(1, 6):
-        await submit(db, "fulltext", str(n), admission=f"fulltext:{n}")
+        await submit(db, "fulltext", str(n), holds=f"fulltext:{n}")
     for _ in range(4):
         assert await take(gate, ["fulltext"]) is not None
     async with db.read("next wait") as unit:
@@ -517,13 +519,13 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     decision again once the candidate is locked, are planned and run as they stood: what they
     read of the holds is what is held now, not their history."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
-        "SELECT 'fulltext', n::text, 'fulltext:' || n, 'passes', 'ended', 'done', now() "
+        "INSERT INTO work_items (kind, key, lane, state, outcome, ended_at) "
+        "SELECT 'fulltext', n::text, 'passes', 'ended', 'done', now() "
         "FROM generate_series(1, 3000) n"
     )
     await conn.execute(
         "INSERT INTO work_holds (item_id, resource, exclusive) "
-        "SELECT id, admission, true FROM work_items UNION ALL "
+        "SELECT id, 'fulltext:' || key, true FROM work_items UNION ALL "
         "SELECT id, 'deliver:archive', false FROM work_items"
     )
     monkeypatch.setitem(
@@ -540,7 +542,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
     async with db.write("submit") as unit:
         await queue.submit(unit, declared("fulltext", needs=["test-quiet"]), "needy")
     await submit(db, "job", "1")
-    await submit(db, "test:holder", "1", admission="deliver:archive")
+    await submit(db, "test:holder", "1", holds="deliver:archive")
     gate = WorkGate(db)
     assert await take(gate, ["job"]) is not None
     assert await take(gate, ["test:holder"]) is not None
@@ -575,7 +577,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
                 "work_items_line",  # the due items, in line
                 "work_holds_pkey",  # what each holds, by item
                 "work_items_lane_running",  # the running items, and how many of a lane's run
-                "work_items_turns",  # the parents between turns
+                "work_items_started",  # the parents between turns
                 "work_items_key",  # the need's open items of a kind
             ),
         ),
@@ -586,7 +588,7 @@ async def test_the_take_reads_by_its_indexes(conn: Session, db, monkeypatch):
                 "work_items_pkey",  # the candidate, by its id
                 "work_holds_pkey",
                 "work_items_lane_running",
-                "work_items_turns",
+                "work_items_started",
                 "work_items_key",
             ),
         ),
@@ -645,43 +647,46 @@ async def test_a_claim_walks_what_is_held_now_and_the_line_up_to_its_pick(
     and walk the line only up to what they pick: their rows walked stay far below one
     comparison of every held-back item with every running one."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at) "
+        "INSERT INTO work_items (kind, key, lane, state, outcome, ended_at) "
         "SELECT CASE WHEN n % 2 = 0 THEN 'fulltext' ELSE 'deep' END, 'old ' || n, "
-        "CASE WHEN n % 2 = 0 THEN 'fulltext:old ' || n ELSE 'deep' END, 'passes', 'ended', "
+        "'passes', 'ended', "
         "'done', now() FROM generate_series(1, 100000) n"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until, "
+        "INSERT INTO work_items (kind, key, lane, state, lease_token, lease_until, "
         "batch_until, level, priority, work_class) SELECT 'fulltext', 'run ' || n, "
-        "'fulltext:run ' || n, 'passes', 'running', gen_random_uuid(), now() + interval '1 hour', "
+        "'passes', 'running', gen_random_uuid(), now() + interval '1 hour', "
         "now() + interval '2 hours', 1, 0, 'fulltext/automatic' FROM generate_series(1, 1100) n"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until, "
-        "level, work_class) VALUES ('deep', 'reading', 'deep', 'passes', 'running', "
+        "INSERT INTO work_items (kind, key, lane, state, lease_token, lease_until, "
+        "level, work_class) VALUES ('deep', 'reading', 'passes', 'running', "
         "gen_random_uuid(), now() + interval '1 hour', 1, 'deep/automatic')"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, level, priority, work_class, "
-        "not_before) SELECT 'deep', 'held ' || n, 'deep', 'passes', 1, 0, 'deep/automatic', "
+        "INSERT INTO work_items (kind, key, lane, level, priority, work_class, "
+        "not_before) SELECT 'deep', 'held ' || n, 'passes', 1, 0, 'deep/automatic', "
         "now() - interval '1 day' FROM generate_series(1, 1100) n"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, level, priority, work_class, "
-        "not_before) SELECT 'fulltext', 'due ' || n, 'fulltext:due ' || n, 'passes', 1, 0, "
+        "INSERT INTO work_items (kind, key, lane, level, priority, work_class, "
+        "not_before) SELECT 'fulltext', 'due ' || n, 'passes', 1, 0, "
         "'fulltext/automatic', now() - interval '1 minute' * n FROM generate_series(1, 1100) n"
     )
     await conn.execute(
         "INSERT INTO work_holds (item_id, resource, exclusive) "
-        "SELECT id, admission, true FROM work_items UNION ALL "
+        "SELECT id, CASE WHEN kind = 'deep' THEN 'deep' ELSE 'fulltext:' || key END, true "
+        "FROM work_items UNION ALL "
         "SELECT id, 'deliver:archive', false FROM work_items WHERE kind = 'deep'"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, turns, attempts, not_before, scope, "
-        "level) VALUES ('nightly', 'a fire', 'nightly', 'nightly', true, 1, "
+        "WITH i AS (INSERT INTO work_items (kind, key, lane, turns, attempts, not_before, scope, "
+        "level) VALUES ('nightly', 'a fire', 'nightly', true, 1, "
         "now() + interval '1 hour', jsonb_build_object('inputs', jsonb_build_object("
         "'batch_until', now() + interval '2 hours', 'passes_batch_until', "
-        "now() + interval '2 hours')), 1)"
+        "now() + interval '2 hours')), 1) RETURNING id) "
+        "INSERT INTO work_holds (item_id, resource, exclusive) "
+        "SELECT id, r, true FROM i, unnest(ARRAY['nightly', 'digests']) r"
     )
     await conn.execute("ANALYZE work_items")
     await conn.execute("ANALYZE work_holds")
@@ -759,7 +764,7 @@ async def test_with_the_workers_share_in_use_the_gates_own_units_and_requests_st
     async with DatabaseGate(conn.test_dsn, conn.test_schema, timeout=0.5) as small:
         gate = WorkGate(small)
         await submit(small, "fulltext", "1")
-        await submit(small, "deliver", "webhook:1", admission="deliver:webhook")
+        await submit(small, "deliver", "webhook:1", holds="deliver:webhook")
         running = await take(gate, ["fulltext"])
         assert running is not None
 
@@ -1871,7 +1876,7 @@ async def test_a_cancel_and_a_steps_end_take_their_rows_in_one_order(conn: Sessi
     the parent's for fan-in (`store.work.end`); the cancel takes the parent's open steps first,
     then the parent's, so the two take turns rather than deadlock (review round 1 of the cap,
     item 2)."""
-    parent = await submit(db, "command:nightly", "the night", admission="nightly", turns=True)
+    parent = await submit(db, "command:nightly", "the night", holds="nightly", turns=True)
     child = await submit(
         db, "nightly:classify", f"{parent.id}:classify", parent=parent.id, lasting=True
     )

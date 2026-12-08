@@ -126,14 +126,6 @@ class Declaration:
                 found[name] = hold.mode
         return found
 
-    def admission(self, kind: str, key: str) -> str:
-        """The item's `admission`, which the image before declared work admits by: its first
-        exclusive hold, or, holding none, one unique to it (its kind and key)."""
-        for hold in self.holds:
-            if hold.mode == Mode.EXCLUSIVE:
-                return hold.on(key)
-        return f"{kind}:{key}"
-
 
 class UndeclaredWorkError(LookupError):
     """A class of work with no declaration: it cannot be submitted."""
@@ -329,7 +321,6 @@ class WorkItem:
     id: int
     kind: str
     key: str
-    admission: str
     state: ItemState
     not_before: datetime
     attempts: int

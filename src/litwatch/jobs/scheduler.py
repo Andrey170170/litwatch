@@ -185,9 +185,9 @@ async def _served(db: DatabaseGate, kind: str, item: WorkItem) -> bool:
 def unserved(config: Config) -> nightly.Check:
     """Why a nightly fire runs nothing, or None, decided as it is first claimed and kept for its
     every try (`jobs.nightly.NightlyWorker.admitted`): the schedule is off (every `serve`
-    runs the fires, so one a killed `serve` left started goes on, and holds its admission no
-    longer than it runs); a run served it meanwhile (under the `nightly` admission, which every
-    nightly holds, so a run not closed is a dead one); it came due past `CATCH_UP`; or the
+    runs the fires, so one a killed `serve` left started goes on, and holds what it holds no
+    longer than it runs); a run served it meanwhile (under the `nightly` hold, which every
+    nightly takes, so a run not closed is a dead one); it came due past `CATCH_UP`; or the
     schedule's expression no longer fires then. One the image before had started
     (`EARLIER_ATTEMPT`) is neither new to catch up nor stopped by the schedule turned off."""
 

@@ -171,7 +171,7 @@ async def run(gate, source, limit: int = lookups.LIMIT) -> dict[str, int]:
     """A publications run as `litwatch publications` has `serve` run one: in a work item
     admitted as `publications`."""
     return await in_an_item(
-        gate, "publications", lambda: lookups.run(gate, source, limit), admission="publications"
+        gate, "publications", lambda: lookups.run(gate, source, limit), holds="publications"
     )
 
 
@@ -206,7 +206,7 @@ async def test_saved_papers_are_looked_up_once_then_monthly_while_unpublished(db
 async def test_runs_never_overlap(db: Session, gate, tmp_path, monkeypatch):
     """Each run takes its due papers once: one beside another could die unseen (monitoring).
     `litwatch publications`, through its real command, has `serve` run it under the
-    `publications` admission; a fire after it started waits for it to end, then runs a lookup
+    `publications` hold; a fire after it started waits for it to end, then runs a lookup
     of its own, after it."""
     from tests.working import command  # noqa: PLC0415
 
@@ -256,9 +256,12 @@ async def test_runs_never_overlap(db: Session, gate, tmp_path, monkeypatch):
         await db.execute("SELECT * FROM runs WHERE kind = 'publications' ORDER BY id")
     ).fetchall()
     assert second["started_at"] >= first["finished_at"]
-    query = "SELECT * FROM work_items WHERE kind = 'command:publications'"
+    query = (
+        "SELECT w.outcome, h.resource FROM work_items w JOIN work_holds h ON h.item_id = w.id "
+        "WHERE w.kind = 'command:publications'"
+    )
     (item,) = await (await db.execute(query)).fetchall()
-    assert (item["admission"], item["outcome"]) == ("publications", "done")
+    assert (item["resource"], item["outcome"]) == ("publications", "done")
 
 
 async def test_a_run_stops_when_dblp_keeps_failing(db: Session, gate, monkeypatch):
