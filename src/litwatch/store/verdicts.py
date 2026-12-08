@@ -160,6 +160,42 @@ async def candidates(
     return rows
 
 
+async def reach(unit: ReadUnit, ids: list[str]) -> list[dict[str, Any]]:
+    """What a class re-run grades by (`grading.reached`): each of `ids` not dismissed, with its
+    current revision, its direct membership rows (`memberships`), the topic version of each
+    topic's latest verdict on its current text (`versions`), the topics whose verdict on an
+    earlier revision held a Fit above none (`held`) and the active topics a miss was reported
+    for (`missed`), as `candidates` reads them, whatever grading pass or failure it has."""
+    rows = await (
+        await unit.execute(
+            """
+            SELECT p.id AS paper_id, p.revision,
+                   (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                        'slug', m.class, 'source', m.source, 'member', m.member)), '[]')
+                    FROM memberships m WHERE m.paper_id = p.id) AS memberships,
+                   (SELECT coalesce(jsonb_object_agg(o.topic, o.topic_version), '{}') FROM (
+                        SELECT DISTINCT ON (v.topic) v.topic, v.topic_version FROM verdicts v
+                        WHERE v.paper_id = p.id AND v.paper_revision = p.revision
+                        ORDER BY v.topic, v.recorded_at DESC, v.id DESC
+                    ) o) AS versions,
+                   (SELECT coalesce(array_agg(o.topic), '{}') FROM (
+                        SELECT DISTINCT ON (v.topic) v.topic, v.fit FROM verdicts v
+                        WHERE v.paper_id = p.id AND v.paper_revision < p.revision
+                        ORDER BY v.topic, v.paper_revision DESC, v.recorded_at DESC, v.id DESC
+                    ) o WHERE o.fit <> 'none') AS held,
+                   (SELECT coalesce(array_agg(DISTINCT x.topic), '{}') FROM misses x
+                    JOIN topics t ON t.class = x.topic AND t.status = 'active'
+                    WHERE x.paper_id = p.id) AS missed
+            FROM papers p WHERE p.id = ANY(%s) AND NOT p.dropped ORDER BY p.id
+            """,
+            (ids,),
+        )
+    ).fetchall()
+    for r in rows:
+        r["memberships"] = [Membership.model_validate(m) for m in r["memberships"]]
+    return rows
+
+
 async def passed(unit: WriteUnit, passes: list[tuple[str, int]]) -> None:
     """Record the grading pass of each (paper, revision)."""
     for paper_id, revision in passes:

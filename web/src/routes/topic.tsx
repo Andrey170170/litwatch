@@ -1,9 +1,12 @@
-/** A topic's page: its head, the controls, and its papers as shelves by grade (DESIGN.md, "A topic page"). */
-import { useInfiniteQuery } from "@tanstack/react-query";
+/** A topic's page: its head, the controls, and its papers as shelves by grade (DESIGN.md, "A topic page"). While a
+ * taxonomy edit's papers re-sort through its class, one above it or one under it, the head shows the re-sorting
+ * chip; the shell's watch reads the shelves again once they are settled (`useResortWatch`). */
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ApiError } from "@/api/client";
-import { topicQuery } from "@/api/queries";
+import { resortingQuery, taxonomyQuery, topicQuery } from "@/api/queries";
 import { Badge } from "@/components/Badge";
+import { Resorting } from "@/components/Resorting";
 import { ListControls } from "@/components/ListControls";
 import { Back } from "@/components/Shell";
 import { Shelves } from "@/components/Shelves";
@@ -21,13 +24,16 @@ export function TopicPage() {
   const topic = page0?.topic;
   const query = (shelf: Shelf, limit: number) => topicQuery(slug, search, shelf, limit);
   const onChange = (next: ListSearch) => void navigate({ search: next, replace: true });
+  const reached = useReached(slug);
   // A failed later page or refetch keeps the page and its rows (the shelf offers the retry); only a topic that
   // never loaded is reported here.
-  if (first.isError && !page0)
+  // A topic no longer there (moved to another class, unfollowed) is gone, whatever page was kept.
+  const gone = first.error instanceof ApiError && first.error.status === 404;
+  if (first.isError && (!page0 || gone))
     return (
       <>
         <Back />
-        {first.error instanceof ApiError && first.error.status === 404 ? (
+        {gone ? (
           <div className="empty">No such topic.</div>
         ) : (
           <div className="loadmore">
@@ -53,7 +59,7 @@ export function TopicPage() {
             <Badge topic={topic} size="lg" />
             <div>
               <div className="dep">
-                {topic.depth} · {CADENCE[topic.depth]}
+                {topic.depth} · {CADENCE[topic.depth]} <Resorting stats={reached.stats} slugs={reached.slugs} />
               </div>
               <div className="h1">{topic.name}</div>
             </div>
@@ -66,4 +72,26 @@ export function TopicPage() {
       <Shelves shelves={TOPIC_SHELVES} query={query} topic={slug} listKey={`topic:${slug}:${JSON.stringify(search)}`} empty={total === 0 ? <div className="empty">{search.q || search.rarity || search.saved || search.code ? "Nothing matches." : "Nothing in this topic yet."}</div> : null} />
     </>
   );
+}
+
+/** What a taxonomy edit re-sorts the topic's papers through: its class, those above it, and those under it, whose
+ * standing it shows a paper at when it has no grade of its own (`store/reading.py`), with the shared status that
+ * says which re-sort, read again while any does. */
+function useReached(slug: string) {
+  const stats = useQuery(resortingQuery).data;
+  const tree = useQuery(taxonomyQuery).data;
+  return { stats, slugs: [slug, ...reachedThrough(tree, slug)] };
+}
+
+/** The classes above `slug` and under it, in the tree. */
+export function reachedThrough(tree: { classes: { slug: string; parent?: string | null }[] } | null | undefined, slug: string): string[] {
+  if (!tree) return [];
+  const parent = new Map(tree.classes.map((c) => [c.slug, c.parent ?? null]));
+  const above: string[] = [];
+  for (let p = parent.get(slug); p; p = parent.get(p)) above.push(p);
+  const under = (s: string): boolean => {
+    for (let p = parent.get(s); p; p = parent.get(p)) if (p === slug) return true;
+    return false;
+  };
+  return [...above, ...tree.classes.map((c) => c.slug).filter(under)];
 }

@@ -16,12 +16,25 @@ from pathlib import Path
 
 import pytest
 
-from litwatch import fulltext
+from litwatch import classification, digests, fulltext
+from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.api import jobs as jobs_api
 from litwatch.archive import ArchiveClient
 from litwatch.config import Models, RoleConfig, Schedule
-from litwatch.core import Cause, Depth, Fit, Label, LabelOrigin, LabelValue, Status, Verdict
+from litwatch.core import (
+    Cause,
+    Depth,
+    Fit,
+    Label,
+    LabelOrigin,
+    LabelValue,
+    Status,
+    Taxonomy,
+    Verdict,
+)
+from litwatch.core.classification import memberships, rules_version
+from litwatch.core.digests import DigestPeriod
 from litwatch.core.fulltext import BACKGROUND_PRIORITY, TEXT_REQUEST_PRIORITY
 from litwatch.feedback import word
 from litwatch.gates.database import LeaseLostError
@@ -29,8 +42,11 @@ from litwatch.jobs import reruns, steps, worker
 from litwatch.llm import CallError, ProviderError, Request, Usage, prices
 from litwatch.llm import ceiling as ceilings
 from litwatch.llm.context import spending
+from litwatch.llm.decisions import Decision
 from litwatch.llm.openai import OpenAIProvider
 from litwatch.llm.openrouter import OpenRouterProvider
+from litwatch.store import calls as calls_store
+from litwatch.store import classifications as classifications_store
 from litwatch.store import fulltext as fulltext_store
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
@@ -39,11 +55,11 @@ from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
 from tests import settling
 from tests.briefs import BODY, analysed
-from tests.conftest import AGENTS, FAITH, TREE, AppClient, paper, started
+from tests.conftest import AGENTS, FAITH, INTERP, TREE, AppClient, paper, started
 from tests.fakes import SdkClient, door, openai_response, openrouter_completion
 from tests.fakes_http import FakeArchive, mock
 from tests.priced import CONFIG, COST, Priced, charged
-from tests.scripted import LISTS, ROLES, refusal
+from tests.scripted import LISTS, NAMES, ROLES, decision, refusal
 from tests.sessions import Bridge, Session, in_read, in_write
 from tests.working import (
     QUIET,
@@ -920,6 +936,44 @@ async def test_an_openrouter_route_is_bound_by_what_its_calls_were_charged(conn:
     )
 
 
+async def test_a_routes_bound_leaves_out_evaluation_calls_and_reads_the_runs_once(conn: Session):
+    """An evaluation run's calls say nothing of the price. The statement reads the evaluation
+    runs once (an InitPlan), not once per call: over a model's every call the planner guesses
+    one call and walked `runs` for each (~2 s for `classify`'s 39k calls on production's data,
+    A3 P5's V6)."""
+    await charged(conn, "m/x", cost=0.0004, tokens_in=1000, tokens_out=1000, by="P")
+    found = await conn.execute(
+        "INSERT INTO runs (kind, started_at) VALUES ('eval', now()) RETURNING id"
+    )
+    (row,) = await found.fetchall()
+    usage: dict[str, object] = {"model": "m/x", "via": "openrouter", "prompt_tokens": 1000}
+    usage |= {"completion_tokens": 1000, "cost": 0.009, "provider": "P"}
+    await conn.execute(
+        "INSERT INTO inference_calls (run_id, operation, usage) VALUES (%s, 'check', %s)",
+        (row["id"], json.dumps(usage)),
+    )
+    chat = await in_read(conn, reruns.bound, RoleConfig(provider="openrouter", model="m/x"))
+    assert chat is not None
+    assert chat.max_price == pytest.approx({"prompt": 0.4, "completion": 0.4})  # not 9
+
+    class Recorded:
+        asked: list = []
+
+        async def execute(self, query, params=None):
+            self.asked.append((query, params))
+            return self
+
+        async def fetchone(self):
+            return {"p_in": None, "p_out": None}
+
+    await calls_store.charged_prices(Recorded(), "openrouter", "m/x")  # ty: ignore[invalid-argument-type]
+    ((query, params),) = Recorded.asked
+    plan = "\n".join(
+        r["QUERY PLAN"] for r in await (await conn.execute(f"EXPLAIN {query}", params)).fetchall()
+    )
+    assert "InitPlan" in plan and "Anti Join" not in plan, plan
+
+
 # -- V4b: its passes, in the job, under the ceiling, never while a nightly waits -----------------
 
 
@@ -1445,3 +1499,669 @@ async def test_a_reruns_coverage_check_and_cursor_are_under_its_chunks_paper_loc
     monkeypatch.setattr(verdicts_store, "ungraded_under", under_locks)
     assert await step(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
     assert held and all(n > 0 for n in held)
+
+
+# -- class re-runs (docs/plans/a3-lanes.md, P5) ---------------------------------------------------
+
+
+async def live_tree(conn: Session) -> Taxonomy:
+    tree = await in_read(conn, taxonomy_store.load)
+    assert tree is not None
+    return tree
+
+
+def pinned(tree: Taxonomy) -> steps.Pin:
+    """What a class re-run made under the tree judges under, the configuration's thresholds."""
+    return steps.Pin.made(tree, CONFIG.classification.thresholds)
+
+
+async def class_rerun(
+    conn: Session, slug: str, ids: list[str], ceiling: float, state: str = "queued"
+) -> int:
+    """A class re-run of `slug` over `ids`, made under the tree as it is now."""
+    tree = await live_tree(conn)
+    pin = pinned(tree)
+    scope = {
+        "class": slug,
+        "revision": 1,
+        "taxonomy": pin.taxonomy,
+        "rules": pin.rules,
+        "pin": pin.fingerprint,
+        "topics": [t.slug for t in tree.under(slug)],
+        "scopes": ["members"],
+        "papers": ids,
+    }
+    return await in_write(conn, jobs_store.create, "rerun", scope, len(ids), state, ceiling=ceiling)
+
+
+async def classify_priced(conn: Session, cost: float = 0.0001) -> None:
+    """A billed classification in the journal: `test/decider`'s price bound and mean cost."""
+    run_id = await started(conn, "fulltext", None, None)
+    usage = {
+        "model": "test/decider",
+        "via": "openrouter",
+        "prompt_tokens": 1000,
+        "completion_tokens": 1000,
+        "cost": cost,
+        "provider": "X",
+    }
+    await conn.execute(
+        "INSERT INTO inference_calls (run_id, operation, usage) VALUES (%s, 'classify', %s)",
+        (run_id, json.dumps(usage)),
+    )
+
+
+async def class_edited(conn: Session, slug: str, description: str) -> None:
+    """Save the class with a new description, as its editor does."""
+    tree = await live_tree(conn)
+    edited = tree.get(slug).model_copy(update={"description": description})
+    await settling.save_taxonomy(conn, tree.editing(edited))
+
+
+async def classified_under(
+    conn: Session, p, version: str, member: str | None = None, rules: str | None = None
+) -> None:
+    """The paper classified at its revision under the tree's `version`, a member of `member`,
+    its memberships derived under `rules` (none: recorded before rules were)."""
+    await conn.execute(
+        "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+        "primary_class, model, rules) VALUES (%s, 1, %s, %s, 'm', %s)",
+        (p.id, version, member or "other", rules),
+    )
+    if member is not None:
+        await conn.execute(
+            "INSERT INTO memberships (paper_id, class, source, probability, class_version, "
+            "paper_revision) VALUES (%s, %s, 'classifier', 0.9, 'v', 1)",
+            (p.id, member),
+        )
+
+
+async def answered(conn: Session, p, primary: str, **probabilities: float) -> None:
+    """The paper classified under the tree as it is now, the classifier's answer stored and its
+    memberships derived from it under the rules now."""
+    tree = await live_tree(conn)
+    thresholds = CONFIG.classification.thresholds
+    response = {
+        "probabilities": dict.fromkeys(NAMES, 0.0) | probabilities,
+        "choices": {"primary_class": {"option": NAMES[primary], "probability": 0.9}},
+    }
+    decided = classification.classified(tree, Decision.model_validate(response))
+    found = memberships(tree, decided, p.title, p.abstract, thresholds)
+    rules = rules_version(tree.topics, thresholds)
+
+    async def record(unit):
+        await classifications_store.add(
+            unit, p, tree.classes_version, primary, response, "m", rules
+        )
+        await classifications_store.replace(
+            unit, p, found, {c.slug: c.version for c in tree.classes}
+        )
+
+    await in_write(conn, record)
+
+
+async def test_a_class_rerun_classifies_its_scope_again_then_grades_what_it_reaches(
+    conn: Session, db, models
+):
+    """After Agents' class was edited, its description Agents' subject, a class re-run over A,
+    B and C: A, classified under the tree before in Other and never graded, is classified
+    again against the whole tree, now in Agents, and graded for Agents, which it newly reaches;
+    C, a member of Agents with a verdict under Agents' version before the edit, is classified
+    again and graded again under the topic as it is; B, classified under the tree and the
+    rules as they are now, is left as it is. Every call is on the job's run."""
+    await classify_priced(conn)
+    await classified(conn, A, "other")
+    await classified(conn, C, AGENTS.slug)
+    await graded_before(conn, C, AGENTS.slug, AGENTS.version)
+    await class_edited(conn, AGENTS.slug, "Language models that act over many steps with tools.")
+    tree = await live_tree(conn)
+    await classified_under(conn, B, tree.classes_version, rules=pinned(tree).rules)
+    models.scripted.decisions[A.title] = decision(AGENTS.slug, agents=0.9)
+    models.scripted.decisions[C.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, B.id, C.id], ceiling=1.0)
+
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+
+    assert sorted(models.sent("classify")) == sorted([A.title, C.title])
+    assert sorted(models.sent("field_grade")) == sorted([A.title, C.title])
+    found = await rows(
+        conn,
+        "SELECT paper_id FROM classifications WHERE taxonomy_revision = %s ORDER BY paper_id",
+        tree.classes_version,
+    )
+    assert [r["paper_id"] for r in found] == [A.id, B.id, C.id]
+    members = await rows(conn, "SELECT class FROM memberships WHERE paper_id = %s AND member", A.id)
+    assert [r["class"] for r in members] == [AGENTS.slug]
+    revised = tree.topic(AGENTS.slug)
+    assert revised is not None and revised.version != AGENTS.version
+    verdicts = await rows(
+        conn, "SELECT paper_id FROM verdicts WHERE topic = %s AND topic_version = %s",
+        AGENTS.slug, revised.version,
+    )  # fmt: skip
+    assert sorted(r["paper_id"] for r in verdicts) == [A.id, C.id]
+    calls = await job_calls(conn, job)
+    assert sorted(c["operation"] for c in calls) == [
+        "classify", "classify", "field_grade", "field_grade"
+    ]  # fmt: skip
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["graded"]) == ("done", None, 3)
+
+
+async def test_a_class_rerun_is_bound_by_one_ceiling_over_its_classification_and_grading(
+    conn: Session, db, models
+):
+    """A ceiling too low for even a classification sends no call: the class re-run stops at it,
+    saying where, and waits for Run now. Classification and grading reserve against the job's
+    one ceiling, as the topic re-run's grading and passes do."""
+    await classify_priced(conn)
+    await classified(conn, A, "other")
+    await class_edited(conn, AGENTS.slug, "Language models that act over many steps with tools.")
+    job = await class_rerun(conn, AGENTS.slug, [A.id], ceiling=0.000001)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [] and models.sent("field_grade") == []
+    stopped = await job_of(conn, job)
+    assert (stopped["state"], stopped["error"]) == (
+        "stopped",
+        "stopped at the ceiling after 0 of 1",
+    )
+
+
+async def test_a_class_rerun_fails_its_classifications_for_try_again_and_on_a_tree_edit(
+    conn: Session, db, models
+):
+    """A classification that fails is the job's: nothing is recorded on the paper, and the job
+    fails saying so, for Try again. A tree edited before the re-run is done fails it: its
+    classifications would be under two trees."""
+    await classify_priced(conn)
+    await classified(conn, A, "other")
+    models.scripted.decisions[A.title] = {"not": "a decision"}
+    job = await class_rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    await work_out(w)
+    failed = await job_of(conn, job)
+    assert (failed["state"], failed["error"]) == ("failed", "classification failed on 1")
+    assert await rows(conn, "SELECT 1 FROM step_failures WHERE paper_id = %s", A.id) == []
+
+    later = await class_rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await class_edited(conn, "other", "Papers that fit none of the classes above.")
+    await work_out(w)
+    gone = await job_of(conn, later)
+    assert (gone["state"], gone["error"]) == (
+        "failed",
+        "the taxonomy was edited since; re-run it from there",
+    )
+
+
+async def test_a_class_rerun_classifies_again_a_paper_whose_newest_classification_is_elsewhere(
+    conn: Session, db, models
+):
+    """A, classified under the tree as it is now, then under another (A, then B), and the tree
+    back as it was: its newest classification is not under the job's tree, so the class re-run
+    classifies it again. B, dismissed after the re-run was made, costs no call."""
+    await classify_priced(conn)
+    tree = await live_tree(conn)
+    await classified_under(conn, A, tree.classes_version)
+    await classified_under(conn, A, "another tree", AGENTS.slug)
+    await classified(conn, B, "other")
+    models.scripted.decisions[A.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    await conn.execute("UPDATE papers SET dismissed_at = now() WHERE id = %s", (B.id,))
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [A.title]
+    newest = await in_read(conn, classifications_store.current, A.id)
+    assert newest is not None and newest["taxonomy_revision"] == tree.classes_version
+    assert (await job_of(conn, job))["state"] == "done"
+
+
+async def test_what_a_class_rerun_owes_reads_each_papers_newest_classification_by_its_index(
+    conn: Session, db, models
+):
+    """`classifications.newest`, which every chunk of a class re-run reads (`steps.owed`), finds
+    each paper's classifications of its current text through `classifications_paper`, never
+    by walking the table (docs/agents/verification.md, hot paths). A collection's worth of
+    classified papers makes the statistics a collection's, where walking the primary key
+    backward to each paper's newest would read most of the table."""
+    await classified_under(conn, A, "a tree")
+    await classified(conn, B, "other")
+    # 2000 papers like C, each classified once.
+    many = [C.model_copy(update={"id": f"{C.id}.{i}", "title": f"C {i}"}) for i in range(2000)]
+    await in_write(conn, papers_store.upsert, many)
+    await conn.execute(
+        "INSERT INTO classifications (paper_id, paper_revision, taxonomy_revision, "
+        "primary_class, model) SELECT id, 1, 'a tree', 'other', 'm' FROM papers "
+        "WHERE id LIKE %s",
+        (f"{C.id}.%",),
+    )
+    await conn.execute("ANALYZE papers")
+    await conn.execute("ANALYZE classifications")
+
+    class Recorded:
+        asked: list = []
+
+        async def execute(self, query, params=None):
+            self.asked.append((query, params))
+            return self
+
+        async def fetchall(self):
+            return []
+
+    await classifications_store.newest(Recorded(), [A.id, B.id])  # ty: ignore[invalid-argument-type]
+    ((query, params),) = Recorded.asked
+    async with db.read("test: plan") as unit:
+        await unit.execute("SET LOCAL enable_seqscan = off")
+        rows = await (await unit.execute(f"EXPLAIN {query}", params)).fetchall()
+    plan = "\n".join(r["QUERY PLAN"] for r in rows)
+    assert "classifications_paper" in plan and "Seq Scan on classifications" not in plan, plan
+
+
+@pytest.mark.parametrize("edit", ["interests", "activated"])
+async def test_a_class_rerun_ends_stale_when_a_topic_it_grades_for_changes_between_chunks(
+    conn: Session, db, models, monkeypatch, edit
+):
+    """A class re-run of Agents over A and C, a chunk each: after A's chunk, Agents' interests
+    are edited, or the paused Focus topic made active. Its gradings would be under two topic
+    snapshots, so it ends stale, as a tree edit does, before C is judged."""
+    monkeypatch.setattr(worker, "CHUNK", 1)
+    await classify_priced(conn)
+    await edited(conn, FAITH, status=Status.PAUSED)
+    for p in (A, C):
+        await classified(conn, p, "other")
+        models.scripted.decisions[p.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, C.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(w)
+    assert models.sent("field_grade") == [A.title]
+    if edit == "interests":
+        await edited(conn, AGENTS, interests="Planning over long horizons.")
+    else:
+        await edited(conn, FAITH, status=Status.ACTIVE)
+    await work_out(w)
+    ended = await job_of(conn, job)
+    assert (ended["state"], ended["error"]) == ("failed", reruns.STALE)
+    assert models.sent("classify") == [A.title] and models.sent("field_grade") == [A.title]
+    found = await rows(
+        conn, "SELECT DISTINCT topic_version FROM verdicts WHERE topic = %s", "agents"
+    )
+    assert len(found) == 1
+
+
+async def test_a_class_rerun_leaves_alone_the_papers_a_started_night_is_due_to_grade(
+    conn: Session, db, models
+):
+    """A, a member of Agents never graded, is due to the started night's grade step: the class
+    re-run leaves it alone, neither classified nor graded, and keeps it for after the night."""
+    await classify_priced(conn)
+    await classified(conn, A, AGENTS.slug)
+    await classified(conn, C, "other")
+    await night_started(conn)
+    job = await class_rerun(conn, AGENTS.slug, [A.id, C.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [C.title]
+    waiting = await job_of(conn, job)
+    assert (waiting["state"], waiting["deferred"]) == ("running", [A.id])
+
+
+async def test_a_class_described_anew_then_its_members_offer_grades_its_topic_again(
+    conn: Session, db, models
+):
+    """C, a member of Agents, graded for Agents: Agents' class described anew, which revises
+    Agents' subject, then its Members offer run. C is classified again and graded for Agents
+    again, under the topic's new version; the job is done only then."""
+    await classify_priced(conn)
+    await answered(conn, C, AGENTS.slug, agents=0.9)
+    await graded_before(conn, C, AGENTS.slug, AGENTS.version)
+    await class_edited(conn, AGENTS.slug, "Language models that act over many steps with tools.")
+    models.scripted.decisions[C.title] = decision(AGENTS.slug, agents=0.9)
+    body = {"class": AGENTS.slug, "scopes": ["members"], "ceiling": 1.0, "run": True}
+    async with api(conn) as http:
+        (row,) = (await http.post("/api/jobs/reruns", json=body)).json()["running"]
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [C.title] and models.sent("field_grade") == [C.title]
+    revised = (await live_tree(conn)).topic(AGENTS.slug)
+    assert revised is not None
+    found = await rows(
+        conn, "SELECT 1 FROM verdicts WHERE paper_id = %s AND topic_version = %s",
+        C.id, revised.version,
+    )  # fmt: skip
+    assert len(found) == 1
+    done = await job_of(conn, row["id"])
+    assert (done["state"], done["counts"]["graded"]) == ("done", 1)
+
+
+async def test_a_keyword_added_then_a_keywords_class_rerun_grades_the_topic_it_now_reaches(
+    conn: Session, db, models
+):
+    """A, classified under the tree as it is, in Other, its answer stored: a keyword matching it
+    added to Faithfulness, then a class re-run of Faithfulness's class over its keyword matches.
+    A's memberships are derived again from its answer under the new keywords, no call, and it
+    is graded for Faithfulness, which its keyword now reaches."""
+    now = datetime.now(UTC)
+    await in_write(conn, papers_store.upsert, [A.model_copy(update={"published": now.isoformat()})])
+    await classify_priced(conn)
+    await answered(conn, A, "other", other=0.9)
+    await edited(conn, FAITH, keywords=[*FAITH.keywords, "probes"])
+    body = {"class": FAITH.slug, "scopes": ["keywords"], "ceiling": 1.0, "run": True}
+    async with api(conn) as http:
+        (row,) = (await http.post("/api/jobs/reruns", json=body)).json()["running"]
+    assert row["papers"] == 1
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == []
+    keyword = await rows(
+        conn, "SELECT 1 FROM memberships WHERE paper_id = %s AND class = %s AND source = 'keyword'",
+        A.id, FAITH.slug,
+    )  # fmt: skip
+    assert keyword
+    graded = await rows(conn, "SELECT topic FROM verdicts WHERE paper_id = %s", A.id)
+    assert FAITH.slug in {r["topic"] for r in graded}
+    assert (await job_of(conn, row["id"]))["counts"]["graded"] == 1  # its passes then wait
+
+
+async def test_a_paused_topic_made_draft_between_chunks_ends_the_class_rerun_stale(
+    conn: Session, db, models, monkeypatch
+):
+    """A class re-run of Interpretability over A and C, a chunk each, both classified into
+    Faithfulness's class, Faithfulness paused: after A's chunk, an import makes Faithfulness a
+    draft. No active topic changed, yet a topic's status did: the job ends stale before C is
+    judged."""
+    monkeypatch.setattr(worker, "CHUNK", 1)
+    await classify_priced(conn)
+    await edited(conn, FAITH, status=Status.PAUSED)
+    for p in (A, C):
+        await classified(conn, p, "other")
+        models.scripted.decisions[p.title] = decision(FAITH.slug, **{FAITH.slug: 0.9})
+    job = await class_rerun(conn, INTERP.slug, [A.id, C.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(w)
+    await edited(conn, FAITH, status=Status.DRAFT)
+    await work_out(w)
+    ended = await job_of(conn, job)
+    assert (ended["state"], ended["error"]) == ("failed", reruns.STALE)
+    assert models.sent("classify") == [A.title]
+
+
+async def test_a_class_rerun_grades_again_a_topic_outside_its_class_whose_verdict_is_outdated(
+    conn: Session, db, models
+):
+    """C, classified under the tree and the rules as they are, a member of Agents and of
+    Interpretability, graded for Agents under its version and for Interpretability under an
+    earlier one: a class re-run of Agents grades it for Interpretability, outside its class,
+    and not for Agents. Every topic a paper reaches is graded under the topic as it is."""
+    await classify_priced(conn)
+    await answered(conn, C, AGENTS.slug, agents=0.9, interpretability=0.9)
+    await graded_before(conn, C, AGENTS.slug, AGENTS.version)
+    await graded_before(conn, C, INTERP.slug, "an earlier version")
+    job = await class_rerun(conn, AGENTS.slug, [C.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("classify") == [] and models.sent("field_grade") == []
+    assert models.sent("judge") == [C.title]
+    newest = await rows(
+        conn, "SELECT topic_version FROM verdicts WHERE paper_id = %s AND topic = %s "
+        "ORDER BY id DESC LIMIT 1", C.id, INTERP.slug,
+    )  # fmt: skip
+    assert newest[0]["topic_version"] == INTERP.version
+    done = await job_of(conn, job)
+    assert (done["state"], done["counts"]["graded"]) == ("done", 1)
+
+
+async def test_a_class_rerun_chunk_tried_again_after_its_progress_was_lost_writes_nothing_twice(
+    conn: Session, db, models, monkeypatch
+):
+    """The database goes away as a class re-run's chunk records its progress, after it derived
+    A's memberships again (a keyword added to Faithfulness), classified C again and graded
+    them: the chunk is tried again, owes them nothing, and writes nothing twice: one
+    classification of C, one announcement each, one verdict per topic."""
+    import psycopg  # noqa: PLC0415
+
+    await classify_priced(conn)
+    await answered(conn, A, "other", other=0.9)
+    await classified(conn, C, "other")
+    await edited(conn, FAITH, keywords=[*FAITH.keywords, "probes"])
+    models.scripted.decisions[C.title] = decision(AGENTS.slug, agents=0.9)
+    job = await class_rerun(conn, FAITH.slug, [A.id, C.id], ceiling=1.0)
+    real, lost = jobs_store.progress, []
+
+    async def drops(unit, job_id, done, counts, *args, **kwargs):
+        if not lost:
+            lost.append(True)
+            raise psycopg.OperationalError("the server closed the connection unexpectedly")
+        return await real(unit, job_id, done, counts, *args, **kwargs)
+
+    monkeypatch.setattr(jobs_store, "progress", drops)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert lost and models.sent("classify") == [C.title]
+    tree = await live_tree(conn)
+    classified_c = await rows(
+        conn, "SELECT 1 FROM classifications WHERE paper_id = %s AND taxonomy_revision = %s",
+        C.id, tree.classes_version,
+    )  # fmt: skip
+    assert len(classified_c) == 1
+    announced = await rows(
+        conn, "SELECT paper_id, count(*) AS n FROM outbox WHERE type = 'paper.classified' "
+        "GROUP BY paper_id ORDER BY paper_id",
+    )  # fmt: skip
+    assert [(r["paper_id"], r["n"]) for r in announced] == [(A.id, 1), (C.id, 1)]
+    twice = await rows(
+        conn, "SELECT paper_id, topic FROM verdicts GROUP BY paper_id, topic HAVING count(*) > 1"
+    )
+    assert twice == []
+    graded = await rows(conn, "SELECT DISTINCT paper_id FROM verdicts ORDER BY paper_id")
+    assert [r["paper_id"] for r in graded] == [A.id, C.id]
+    assert (await job_of(conn, job))["counts"]["graded"] == 2  # its passes then wait
+
+
+async def test_a_class_rerun_judged_before_its_class_is_retired_finishes_its_passes(
+    conn: Session, db, models
+):
+    """A class re-run of Agents over A, classified into Faithfulness, grades it central there,
+    and the Brief it queues is the job's. Agents' class is retired once the judging is done:
+    the job is not failed; it works its Brief under its ceiling and ends done, the pass its
+    own."""
+    await classify_priced(conn)
+    await analysed(conn, "incremental", A.id)
+    await answered(conn, A, FAITH.slug, **{FAITH.slug: 0.9})
+    for role in ("judge", "check"):
+        models.scripted.fits[(role, A.title)] = {"reason": "On the subject.", "fit": "central"}
+    job = await class_rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    w = worker.JobWorker(db, CONFIG, models.gate(CONFIG), archive=archive(with_text(A)))
+    assert await step(w)  # the judging
+    assert (await text_pass(conn))["job_id"] == job
+    tree = await live_tree(conn)
+    retired = Taxonomy(
+        classes=[c for c in tree.classes if c.slug != AGENTS.slug],
+        topics=[t for t in tree.topics if t.slug != AGENTS.slug],
+    )
+    await settling.save_taxonomy(conn, retired)
+    await work_out(w)
+    done = await job_of(conn, job)
+    assert (done["state"], done["error"], done["counts"]["briefs_written"]) == ("done", None, 1)
+    brief = await text_pass(conn)
+    assert (brief["state"], brief["job_id"]) == ("done", job)
+
+
+async def test_a_class_rerun_takes_a_topic_held_from_earlier_text_only_until_it_is_graded(
+    conn: Session, db, models
+):
+    """C's second text, in Agents only, was graded by the night for Agents and, held from its
+    first text's related, for Faithfulness (none). Faithfulness' rubric is edited: a class re-run
+    of Agents grades nothing, as the nightly would not, for the held topic has a verdict on the
+    current text and C's memberships do not reach it."""
+    await classify_priced(conn)
+    await conn.execute("UPDATE papers SET revision = 2 WHERE id = %s", (C.id,))
+    second = C.model_copy(update={"revision": 2})
+    await answered(conn, second, AGENTS.slug, agents=0.9)
+    for topic, version, revision, fit in (
+        (FAITH.slug, FAITH.version, 1, "related"),
+        (FAITH.slug, FAITH.version, 2, "none"),
+        (AGENTS.slug, AGENTS.version, 2, "related"),
+    ):
+        v = Verdict(
+            paper_id=C.id, topic=topic, topic_version=version, paper_revision=revision,
+            fit=Fit(fit), reason="r", opinions={},
+        )  # fmt: skip
+        await in_write(conn, verdicts_store.add, v)
+    await edited(conn, FAITH, rubric="A method or benchmark for detecting such mismatch at scale.")
+    job = await class_rerun(conn, AGENTS.slug, [C.id], ceiling=1.0)
+    await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+    assert models.sent("judge") == [] and models.sent("check") == []
+    assert models.sent("field_grade") == []
+    done = await job_of(conn, job)
+    assert (done["state"], done["counts"]["graded"]) == ("done", 1)
+
+
+async def test_try_again_on_a_stale_class_rerun_is_a_fresh_offer_and_a_retired_class_says_so(
+    conn: Session, db, models
+):
+    """A class re-run of Agents over its members and a date range fails stale, the taxonomy
+    edited before it ran: its row's Try again is the offer afresh (`offer`), with its scopes and
+    dates, and Try again as a move is refused, as it would fail at once. One failed under the
+    taxonomy as it is keeps Try again. Once their class is gone, the rows say so and offer
+    nothing."""
+    await classified(conn, C, AGENTS.slug)
+    body = {
+        "class": AGENTS.slug, "scopes": ["members", "range"], "since": "2026-11-01",
+        "until": "2026-11-30", "ceiling": 1.0, "run": True,
+    }  # fmt: skip
+    async with api(conn) as http:
+        (row,) = (await http.post("/api/jobs/reruns", json=body)).json()["running"]
+        await class_edited(conn, "other", "Papers that fit none of the classes above.")
+        await work_out(worker.JobWorker(db, CONFIG, models.gate(CONFIG)))
+        current = await class_rerun(conn, AGENTS.slug, [C.id], ceiling=1.0, state="failed")
+        failed = {r["id"]: r for r in (await http.get("/api/jobs")).json()["failed"]}
+        stale = failed[row["id"]]
+        assert (stale["error"], stale["actions"]) == (reruns.STALE, ["offer"])
+        assert (stale["scopes"], stale["since"], stale["until"]) == (
+            ["members", "range"], "2026-11-01", "2026-11-30"
+        )  # fmt: skip
+        assert failed[current]["actions"] == ["again"]
+        refused = await http.post(f"/api/jobs/{row['id']}/again")
+        assert (refused.status_code, refused.json()["detail"]) == (409, reruns.STALE)
+
+        tree = await live_tree(conn)
+        without = Taxonomy(
+            classes=[c for c in tree.classes if c.slug != AGENTS.slug],
+            topics=[t for t in tree.topics if t.slug != AGENTS.slug],
+        )
+        await settling.save_taxonomy(conn, without)
+        failed = {r["id"]: r for r in (await http.get("/api/jobs")).json()["failed"]}
+        assert [(failed[j]["error"], failed[j]["actions"]) for j in (row["id"], current)] == [
+            (reruns.RETIRED, []),
+            (reruns.RETIRED, []),
+        ]
+
+
+async def test_the_class_offer_selects_its_scopes_and_waits_while_its_class_resorts(
+    conn: Session, models
+):
+    """A class's offer: labelled or missed for a topic at or under the class, the class's
+    members (its subtree's), the keywords of the topic following it (none for a class no topic
+    follows), a date range; estimated by classification. Run makes a class re-run of the tree
+    as it is; while papers of the class's subtree re-sort, the offer says so and Run is refused
+    (409)."""
+    now = datetime.now(UTC)
+    await in_write(conn, papers_store.upsert, [B.model_copy(update={"published": now.isoformat()})])
+    await classify_priced(conn, cost=0.002)
+    label = Label(
+        paper_id=C.id, topic=FAITH.slug, value=LabelValue.RELATED, origin=LabelOrigin.READER
+    )
+    await settling.label(conn, label)
+    await classified(conn, A, FAITH.slug)
+    params = {"class": "interpretability", "scopes": ["labels", "members", "keywords"]}
+    async with api(conn) as http:
+        offer = (await http.get("/api/jobs/reruns/offer", params=params)).json()
+        assert offer["of"] == "class" and offer["topic"]["slug"] == "interpretability"
+        assert {r["scope"]: r["papers"] for r in offer["rows"]} == {
+            "labels": 1,  # C, labelled for FAITH under it
+            "members": 2,  # A, in FAITH's class under it, and C, graded by its label
+            "keywords": 0,  # Interpretability's topic has no keywords
+            "range": 0,
+        }
+        assert offer["papers"] == 2 and offer["estimate"] == pytest.approx(0.004)
+        faith = {"class": FAITH.slug, "scopes": ["keywords"]}
+        keyed = (await http.get("/api/jobs/reruns/offer", params=faith)).json()
+        assert keyed["papers"] == 1  # B: "faithful" in its title, published today
+        other = {"class": "other", "scopes": ["keywords"]}
+        assert (await http.get("/api/jobs/reruns/offer", params=other)).json()["papers"] == 0
+
+        body = {"class": "interpretability", "scopes": ["labels", "members"], "ceiling": 2.0}
+        started = (await http.post("/api/jobs/reruns", json=body | {"run": True})).json()
+        (row,) = started["running"]
+        assert (row["of"], row["topic"]["slug"], row["papers"]) == ("class", "interpretability", 2)
+        job = await job_of(conn, row["id"])
+        tree = await live_tree(conn)
+        pin = pinned(tree)
+        assert (job["scope"]["taxonomy"], job["scope"]["rules"], job["scope"]["pin"]) == (
+            pin.taxonomy, pin.rules, pin.fingerprint
+        )  # fmt: skip
+        assert await in_read(conn, jobs_store.rerunning) == set()  # queued, not running
+
+        async with Bridge(conn).write("test: an edit", taxonomy="exclusive") as unit:
+            await word.queue(unit, {A.id: [FAITH.slug]})
+        assert (await http.get("/api/jobs/reruns/offer", params=params)).json()["resorting"]
+        refused = await http.post("/api/jobs/reruns", json=body | {"run": False})
+        assert refused.status_code == 409 and refused.json()["detail"] == jobs_api.RESORTING
+        both = await http.post("/api/jobs/reruns", json=body | {"topic": FAITH.slug, "run": True})
+        assert both.status_code == 422
+
+
+async def test_a_class_rerun_holds_no_weekly(conn: Session, models):
+    """A class re-run running its text phase (its papers classified, their passes left) leaves
+    the weeklies of the topics at and under its class planned: only a topic re-run holds its
+    topic's weekly (digests.md, timing)."""
+    await classified(conn, A, FAITH.slug)
+    body = {"class": "interpretability", "scopes": ["members"], "ceiling": 2.0, "run": True}
+    async with api(conn) as http:
+        (row,) = (await http.post("/api/jobs/reruns", json=body)).json()["running"]
+    await conn.execute(
+        "UPDATE jobs SET state = 'running', done = 1, deferred = %s WHERE id = %s",
+        (json.dumps([A.id]), row["id"]),
+    )
+    assert await in_read(conn, jobs_store.rerunning) == set()
+    planned = await in_read(conn, digests.tonight, await live_tree(conn), datetime.now(UTC).date())
+    weeklies = {t.slug for t, period, _ in planned if period == DigestPeriod.WEEK}
+    assert {FAITH.slug, INTERP.slug} <= weeklies
+
+
+def rollback_of_class_reruns() -> str:
+    """The plan's rollback statement for class re-runs (`Rolling back from P5`), as written."""
+    plan = Path(__file__).parents[1] / "docs" / "plans" / "a3-lanes.md"
+    section = plan.read_text().split("## Rolling back from P5", 1)[1]
+    found = re.search(r"<<'SQL'\n(.*?)\nSQL\n", section, re.S)
+    assert found is not None
+    return found[1]
+
+
+async def test_the_rollback_holds_class_reruns_from_the_image_before_and_gives_them_back(
+    conn: Session, db, models
+):
+    """Rolled back to the image before P5, whose Worker and Jobs page read a re-run's topic,
+    every class re-run is held: discarded, its state kept, its chunk's item ended, so nothing
+    runs or lists it; a topic re-run is left as it is. Upgraded again, `serve` gives each back
+    to the state it had, one running to the queue, and the sweep submits its chunk."""
+    queued_ = await class_rerun(conn, AGENTS.slug, [A.id], ceiling=1.0)
+    offered = await class_rerun(conn, "other", [B.id], ceiling=1.0, state="offered")
+    topic = await rerun(conn, AGENTS.slug, [C.id], ceiling=1.0)
+    await conn.execute("UPDATE jobs SET state = 'running' WHERE id = %s", (queued_,))
+    assert await items_of(conn, "job", str(queued_))
+
+    await conn.execute(rollback_of_class_reruns())  # as the plan runs it
+
+    held = {j: await job_of(conn, j) for j in (queued_, offered, topic)}
+    assert [(h["state"], h["scope"].get("held")) for h in held.values()] == [
+        ("discarded", "running"),
+        ("discarded", "offered"),
+        ("queued", None),
+    ]
+    assert all(i["state"] == "ended" for i in await items_of(conn, "job", str(queued_)))
+    assert await in_read(conn, jobs_store.open_ids) == [topic]
+    async with api(conn) as http:
+        listed = (await http.get("/api/jobs")).json()
+    assert [r["id"] for g in listed.values() for r in g] == [topic]
+
+    await app_module._unhold(db)  # as `serve` starts
+    back = [await job_of(conn, j) for j in (queued_, offered)]
+    assert [(b["state"], "held" in b["scope"]) for b in back] == [
+        ("queued", False),
+        ("offered", False),
+    ]
+    await worker.JobWorker(db, CONFIG, models.gate(CONFIG)).sweep()
+    assert (await items_of(conn, "job", str(queued_)))[-1]["state"] == "pending"

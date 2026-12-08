@@ -35,7 +35,8 @@ then worked by their work items, as the owner's requests (`feedback.word.settle_
 A job is done once its papers have no step left failed; else it fails, and settles when they
 do (`store.jobs.settle_process`).
 
-A re-run (`jobs.reruns`) grades its scope for its topic, then works the text passes it queued,
+A re-run (`jobs.reruns`) grades its scope for its topic, or classifies it again and grades what
+it reaches for its class, then works the text passes it queued,
 each chunk under the job's ceiling (`llm.context`): one ceiling for the job while this process
 keeps its run, set as the run opens from what the job's runs spent, a charge still unknown
 counted at its reservation (`store.jobs.spent`). One stopped by it waits on the owner as
@@ -322,24 +323,21 @@ class JobWorker:
         return kept.ceiling
 
     async def _rerun(self, job: dict[str, Any], item: WorkItem) -> None:
-        """A re-run's next chunk. One whose topic is no longer followed and active fails; one
-        its ceiling stopped waits on the owner; one that ends lets go of the text passes it
-        left (failed, or awaiting text too long) to the regular queue."""
+        """A re-run's next chunk. One that can no longer run (`reruns.gone`: its topic no longer
+        followed and active, its class gone, or edited since) fails; one its ceiling stopped
+        waits on the owner; one that ends lets go of the text passes it left (failed, or
+        awaiting text too long) to the regular queue."""
         async with self.db.read("re-run: taxonomy") as unit:
             tree = await taxonomy_store.load(unit)
-        topic = reruns.active_topic(tree, job["scope"]["topic"])
-        if tree is None or topic is None:
-            await self._end_rerun(job, "failed", "the topic is no longer followed and active")
-            await self._close(job["id"])
-            return
-        if reruns.edited_since(job, topic):
-            await self._end_rerun(job, "failed", "the topic was edited since; re-run it from there")
+        thresholds = self.config.classification.thresholds
+        if (why := reruns.gone(job, tree, thresholds)) is not None or tree is None:
+            await self._end_rerun(job, "failed", why)
             await self._close(job["id"])
             return
         try:
             run = await self._run_of(job, item)
             # The item is the chunk, the ceiling the job's.
-            with spending(ceiling=await self._ceiling(job, reruns.roles(topic))):
+            with spending(ceiling=await self._ceiling(job, reruns.job_roles(job, tree))):
                 chunk = await reruns.work(self.db, self.config, run, job, tree, self.archive, CHUNK)
         except Exception as exc:
             if _retried(exc):
@@ -358,8 +356,7 @@ class JobWorker:
             case "stopped":
                 await self._finish(job, "stopped", chunk.where)
             case "done":
-                why = f"grading failed on {chunk.failed}" if chunk.failed else None
-                await self._end_rerun(job, "failed" if why else "done", why)
+                await self._end_rerun(job, "failed" if chunk.failed else "done", chunk.failed)
         await self._close(job["id"])
 
     async def _replay(self, job: dict[str, Any], item: WorkItem) -> None:

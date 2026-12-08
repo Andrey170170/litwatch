@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any
 
@@ -23,6 +24,21 @@ def _digest(content: dict[str, Any]) -> str:
     """SHA-256 of canonical JSON. It says whether two versions differ, not which is newer."""
     canonical = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def classes_version(classes: list[tuple[str, str]]) -> str:
+    """`Taxonomy.classes_version` from each class's slug and version, in tree order: what the
+    store reads by key, without loading the tree."""
+    return _digest({"classes": [[slug, version] for slug, version in classes]})
+
+
+def judging_version(classes: str | None, topics: Iterable[Topic], rules: str) -> str:
+    """What a class re-run judges under, one fingerprint: the tree's classes (`classes_version`),
+    every topic's slug, version and status, draft and paused included (a status decides which
+    topics a paper's memberships lead to a grading for), and the rules memberships are derived
+    under (`core.classification.rules_version`). Whichever the topics' order."""
+    found = sorted([t.slug, t.version, t.status.value] for t in topics)
+    return _digest({"classes": classes, "topics": found, "rules": rules})
 
 
 class Depth(StrEnum):
@@ -156,7 +172,7 @@ class Taxonomy(BaseModel):
     def classes_version(self) -> str:
         """The taxonomy revision a classification records: the hash of every class's version in
         tree order, which is what the classifier's request is built from. Topics do not count."""
-        return _digest({"classes": [[c.slug, c.version] for c in self.classes]})
+        return classes_version([(c.slug, c.version) for c in self.classes])
 
     def get(self, slug: str) -> TaxonomyClass:
         return next(c for c in self.classes if c.slug == slug)
@@ -210,3 +226,46 @@ class Taxonomy(BaseModel):
         at = next((i for i, t in enumerate(self.topics) if t.slug == topic.slug), len(topics))
         topics.insert(at, topic)
         return Taxonomy(classes=classes, topics=topics)
+
+    def moving(self, slug: str, topic: Topic) -> Taxonomy:
+        """This taxonomy with the topic following class `slug` moved to follow `topic`'s class
+        instead, as `topic`: its place in the owner's order kept, its new class described by its
+        subject, and `slug` left unfollowed with the description it had. ValueError unless `slug`
+        is followed and the new class is in the tree and followed by no other topic; fails as
+        construction does."""
+        if self.topic(slug) is None:
+            raise ValueError(f"class {slug!r} is not followed")
+        if topic.slug not in {c.slug for c in self.classes}:
+            raise ValueError(f"no class {topic.slug!r}")
+        if topic.slug != slug and self.topic(topic.slug) is not None:
+            raise ValueError(f"class {topic.slug!r} is followed already")
+        classes = [
+            # Validated as a class is: its description the subject, whitespace and all collapsed.
+            TaxonomyClass.model_validate(c.model_dump() | {"description": topic.subject})
+            if c.slug == topic.slug
+            else c
+            for c in self.classes
+        ]
+        topics = [topic if t.slug == slug else t for t in self.topics]
+        return Taxonomy.model_validate({"classes": classes, "topics": topics})
+
+    def editing(self, edited: TaxonomyClass) -> Taxonomy:
+        """This taxonomy with class `edited.slug`'s name, description and threshold as
+        `edited` has them, its place and parent kept. A followed class's description and its
+        topic's subject are one text: a new description is the topic's new subject, validated as
+        a topic's is; a rename or a new threshold leaves the topic as it was. Fails as
+        construction does (pydantic's ValidationError)."""
+        before = self.get(edited.slug)
+        changes = edited.model_dump(include={"name", "description", "threshold"})
+        classes = [
+            TaxonomyClass.model_validate(c.model_dump() | changes) if c.slug == edited.slug else c
+            for c in self.classes
+        ]
+        described = edited.description != before.description
+        topics = [
+            Topic.model_validate(t.model_dump() | {"subject": edited.description})
+            if described and t.slug == edited.slug
+            else t
+            for t in self.topics
+        ]
+        return Taxonomy.model_validate({"classes": classes, "topics": topics})

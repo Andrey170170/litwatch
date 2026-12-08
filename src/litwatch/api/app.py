@@ -108,7 +108,8 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
 
     Before the sweeps, every open work item is given the level it stands at, from its kind and
     priority (`store.work.relevel`), which the image before declared work, run after a
-    rollback, does not keep.
+    rollback, does not keep; and the class re-runs a rollback to the image before P5 held are
+    given back (`store.jobs.unhold`).
 
     The gate also runs the CLI's commands (`jobs.commands`), whatever the schedule: each is the
     owner's own request, which the command submits and follows. Startup and the stop run under
@@ -176,6 +177,7 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
         with attributed(SERVE):
             await _recover(models, config)
             await _relevel(db)
+            await _unhold(db)
             for sweep in swept:
                 await sweep()
             work_gate = WorkGate(db)
@@ -214,6 +216,14 @@ async def _relevel(db: DatabaseGate) -> None:
     is submitted or taken: after a rollback, the image before declared work leaves it out."""
     async with db.write("relevel work") as unit:
         await work_queue.relevel(unit)
+
+
+async def _unhold(db: DatabaseGate) -> None:
+    """Give back the class re-runs a rollback to the image before P5 held from it
+    (`store.jobs.unhold`), before the jobs Worker's sweep submits their chunks."""
+    async with db.write("unhold class re-runs") as unit:
+        if found := await jobs_store.unhold(unit):
+            log.info("gave back %s class re-runs a rollback held", found)
 
 
 async def _recover(models: ModelGate, config: Config) -> None:

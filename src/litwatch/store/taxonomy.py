@@ -15,6 +15,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from litwatch.core import Status, Taxonomy, TaxonomyClass, Topic
+from litwatch.core.taxonomy import classes_version as hashed
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
@@ -32,6 +33,8 @@ class Saved:
     changed_topics: list[str] = field(default_factory=list)
     # The owner's order of the topics kept changed: a tie between topics now breaks otherwise.
     reordered: bool = False
+    # The order of the classes kept changed (what an import says it did).
+    classes_reordered: bool = False
 
 
 def require_exclusive(unit: WriteUnit) -> None:
@@ -93,6 +96,29 @@ async def topic(unit: ReadUnit, slug: str) -> Topic | None:
     return _topic(row) if row else None
 
 
+async def classes_version(unit: ReadUnit) -> str | None:
+    """The live tree's `Taxonomy.classes_version`, from the classes' stored versions in tree
+    order, without loading the tree (a class re-run's check under each paper's lock); None before
+    a taxonomy is saved."""
+    require_lock(unit)
+    rows = await (
+        await unit.execute(
+            "SELECT slug, version FROM classes WHERE retired_at IS NULL ORDER BY position"
+        )
+    ).fetchall()
+    return hashed([(r["slug"], r["version"]) for r in rows]) if rows else None
+
+
+async def class_revision(unit: ReadUnit, slug: str) -> int | None:
+    """The class's current revision, by its key; None when it is not in the tree."""
+    row = await (
+        await unit.execute(
+            "SELECT revision FROM classes WHERE slug = %s AND retired_at IS NULL", (slug,)
+        )
+    ).fetchone()
+    return row["revision"] if row else None
+
+
 async def load(unit: ReadUnit) -> Taxonomy | None:
     """The current taxonomy, None before one is saved."""
     require_lock(unit)
@@ -150,6 +176,10 @@ async def save(unit: WriteUnit, tree: Taxonomy) -> Saved:
         ).fetchall()
     }
 
+    order = await unit.execute(
+        "SELECT slug FROM classes WHERE retired_at IS NULL ORDER BY position, slug"
+    )
+    classes_before = [r["slug"] for r in await order.fetchall()]
     latest = await _latest(unit, "class_versions")
     for position, c in enumerate(tree.classes, 1):
         revision, new = _revision(latest, c.slug, c.version)
@@ -232,8 +262,14 @@ async def save(unit: WriteUnit, tree: Taxonomy) -> Saved:
     saved.changed_topics = sorted(
         s for s in set(before) | set(after) if before.get(s) != after.get(s)
     )
-    saved.reordered = [s for s in before if s in after] != [s for s in after if s in before]
+    saved.reordered = _reordered(list(before), list(after))
+    saved.classes_reordered = _reordered(classes_before, [c.slug for c in tree.classes])
     return saved
+
+
+def _reordered(before: list[str], after: list[str]) -> bool:
+    """Whether the slugs both orders keep come in another order."""
+    return [s for s in before if s in after] != [s for s in after if s in before]
 
 
 async def set_order(unit: WriteUnit, slugs: list[str]) -> None:

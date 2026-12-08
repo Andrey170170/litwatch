@@ -21,6 +21,7 @@ from litwatch.core.classification import (
     Thresholds,
     keyword,
     memberships,
+    rules_version,
     standing,
 )
 from litwatch.core.taxonomy import Taxonomy
@@ -76,6 +77,7 @@ class Classification:
     paper: Paper
     taxonomy_revision: str  # `Taxonomy.classes_version` of the tree it was asked under
     versions: dict[str, str]  # class slug -> its version in that tree
+    rules: str | None = None  # the rules its memberships are derived under (`rules_version`)
     classified: Classified | None = None
     memberships: list[Membership] = field(default_factory=list)
     response: dict[str, Any] | None = None  # the decision as the model gave it
@@ -97,7 +99,7 @@ async def _one(
 ) -> Classification:
     found = Classification(
         paper, tree.classes_version, {c.slug: c.version for c in tree.classes},
-        failed_runs=failed_runs,
+        rules_version(tree.topics, thresholds), failed_runs=failed_runs,
     )  # fmt: skip
     try:
         answer = await gateway.decide(
@@ -152,13 +154,15 @@ async def _announce(unit: WriteUnit, paper: Paper, primary: str, by_owner: bool)
     )
 
 
-async def record(unit: WriteUnit, c: Classification) -> bool:
+async def record(unit: WriteUnit, c: Classification, *, versioned: bool = False) -> bool:
     """Store one paper's classification, or record its failure, in the unit of a change of the
     paper (`word.change`). Returns False when there was nothing to record: the paper's text
     changed meanwhile, it was dismissed, or another job's step classified it first (record
-    once: the answer is dropped, its call perhaps paid twice); or, for a failure, its failed
-    runs moved since it was selected (`failures.moved`: another try's failure recorded
-    meanwhile, so two tries begun on one count record one).
+    once: the answer is dropped, its call perhaps paid twice): one on the paper's text, or
+    `versioned`, a class re-run's, one under the tree it was asked under; or, for a failure,
+    its failed runs moved since it was selected (`failures.moved`: another try's failure
+    recorded meanwhile, so two tries begun on one count record one). A class re-run records no
+    failure: its failures are the job's.
 
     The classifier's memberships replace the paper's earlier ones; the owner's class labels
     stay and outrank them (`core.classification.standing`). The change settles the paper:
@@ -167,9 +171,12 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
     """
     if not await papers_store.still_current(unit, c.paper):
         return False
-    if await store.recorded(unit, c.paper.id, c.paper.revision):
+    version = c.taxonomy_revision if versioned else None
+    if await store.recorded(unit, c.paper.id, c.paper.revision, version):
         return False
     if c.error is not None or c.classified is None or c.model is None:
+        if versioned:
+            return False
         if await failures.moved(unit, c.paper, "classification", c.failed_runs):
             c.duplicate = True  # another try's failure was recorded meanwhile, from the same runs
             return False
@@ -185,11 +192,38 @@ async def record(unit: WriteUnit, c: Classification) -> bool:
         )
         return True
     primary = c.classified.primary
-    await store.add(unit, c.paper, c.taxonomy_revision, primary, c.response, c.model)
+    await store.add(unit, c.paper, c.taxonomy_revision, primary, c.response, c.model, c.rules)
     await store.replace(unit, c.paper, c.memberships, c.versions)
     await failures.succeeded(unit, c.paper.id, "classification")
     await _announce(unit, c.paper, primary, by_owner=False)
     return True
+
+
+async def rederive(
+    unit: WriteUnit,
+    paper: Paper,
+    tree: Taxonomy,
+    newest: dict[str, Any],
+    thresholds: Thresholds = CHOSEN,
+) -> None:
+    """Derive the paper's machine memberships again from its newest classification (`newest`,
+    a row of `store.classifications.newest`, under `tree`'s classes) under the rules now, no
+    new call (a class re-run's, once the Focus topics, their keywords or the thresholds moved),
+    and record the rules on it. The classifier's answer gives them all again; one with no
+    answer (by hand) its keyword check alone, as `by_hand` made it. In the unit of a change of the
+    paper (`word.change`), its text the classification's, which settles it."""
+    if newest["response"] is None:
+        hits = keyword(tree, paper.title, paper.abstract)
+        found = [Membership(slug=f, source=Source.KEYWORD) for f in sorted(hits)]
+        sources = [Source.KEYWORD.value]
+    else:
+        decided = classified(tree, Decision.model_validate(newest["response"]))
+        found = memberships(tree, decided, paper.title, paper.abstract, thresholds)
+        sources = store.MACHINE
+    versions = {c.slug: c.version for c in tree.classes}
+    await store.replace(unit, paper, found, versions, sources)
+    await store.derived(unit, newest["id"], rules_version(tree.topics, thresholds))
+    await _announce(unit, paper, newest["primary_class"], by_owner=newest["model"] == OWNER)
 
 
 async def by_hand(

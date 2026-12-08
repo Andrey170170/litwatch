@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { qualityQuery } from "@/api/queries";
-import { freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
+import { type Call, freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
 
 const status = { state: "quiet", papers: 2, awaiting_classification: 0, analysis_failed: 0, ungraded: 0, fulltext_failed: 0, digests_failed: 0 };
 const cls = { slug: "mi", name: "Mech interp", description: "Circuits and features.", parent: null, threshold: null };
@@ -1662,6 +1662,54 @@ describe("Jobs", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "POST")).toMatchObject({ url: "/api/jobs/7/run", body: { ceiling: 3 } }));
   });
 
+  it("opens a stale class re-run's Try again as its class's offer afresh, ticked with its scopes and dates", async () => {
+    viewport(true);
+    const stale = {
+      ...base,
+      key: "job:8",
+      id: 8,
+      kind: "rerun",
+      of: "class",
+      state: "failed",
+      paper: null,
+      topic: { slug: "agents", name: "Agents", revision: 3 },
+      scopes: ["members", "range"],
+      since: "2026-11-01",
+      until: "2026-11-30",
+      papers: 40,
+      error: "the taxonomy was edited since; re-run it from there",
+      at: at(12),
+      actions: ["offer"],
+    };
+    const rows = ["labels", "members", "keywords", "range"].map((scope) => ({ scope, papers: scope === "members" ? 52 : 3, estimate: null }));
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/jobs": { ...jobs, failed: [stale] },
+      "GET /api/settings/schedule": schedule,
+      "GET /api/jobs/reruns/offer": { of: "class", topic: { slug: "agents", name: "Agents", revision: 4 }, rows, papers: 54, estimate: null, missing: ["classify"], unpriced: [], ceiling: 5 },
+      "POST /api/jobs/reruns": jobs,
+    });
+    renderApp("/settings/runs/jobs");
+    const row = (await screen.findByText(/Agents · version 3 · members, date range/)).closest(".job") as HTMLElement;
+    expect(within(row).getByText("Class re-run")).toBeInTheDocument();
+    await userEvent.click(within(row).getByRole("button", { name: "Try again" }));
+    // The offer reads the class's scopes now, its dates those of the re-run.
+    expect(await within(row).findByRole("checkbox", { name: /class's existing members/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(row).getByRole("checkbox", { name: /A date range/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(row).getByRole("checkbox", { name: /Labelled papers/ })).toHaveAttribute("aria-checked", "false");
+    expect(within(row).getByLabelText("From")).toHaveValue("2026-11-01");
+    const offerRead = calls.find((c) => c.url.startsWith("/api/jobs/reruns/offer"))!;
+    expect(new URL(`http://t${offerRead.url}`).searchParams.get("class")).toBe("agents");
+    await userEvent.click(await within(row).findByRole("button", { name: "Run · 54 papers" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")).toMatchObject({
+        url: "/api/jobs/reruns",
+        body: { class: "agents", scopes: ["members", "range"], since: "2026-11-01", until: "2026-11-30", ceiling: 5, run: true },
+      }),
+    );
+    expect(calls.some((c) => c.url === "/api/jobs/8/again")).toBe(false);
+  });
+
   it("offers twice its ceiling to a re-run its first call stopped before it spent anything", async () => {
     viewport(true);
     const stopped = { ...base, key: "job:8", id: 8, kind: "rerun", state: "stopped", paper: null, topic: { slug: "mi", name: "Mech interp", revision: 4 }, scopes: ["members"], papers: 12, done: 0, graded: 0, cost: null, ceiling: 0.25, estimate: 0.2, error: "stopped at the ceiling after 0 of 12", at: at(12), actions: ["run", "tonight", "discard"] };
@@ -1680,5 +1728,411 @@ describe("Jobs", () => {
     expect(shown).toEqual(["A running paper", "A card that failed", "A processed paper"]);
     expect(screen.queryByRole("button", { name: "Run now" })).toBeNull();
     expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+  });
+});
+
+describe("The taxonomy write API", () => {
+  const resortLine = (n: number) => `Saved. Re-sorting ${n} papers; papers it brings in show ungraded until a re-run grades them.`;
+  const offer = (slug: string, name: string) => ({ topic: { slug, name, revision: 2 }, rows: [], papers: 12, estimate: 0.02, missing: [], unpriced: [], ceiling: 5 });
+
+  it("shows a row's re-sorting chip red while the settling keeps failing, and takes it away once settled", async () => {
+    viewport(true);
+    let reads = 0;
+    const failing = { failures: 5, error: "the database went away", failed_at: "2026-12-07T10:00:00Z" };
+    scriptFetch({ ...common, "GET /api/settings/taxonomy/stats": () => (++reads === 1 ? { ...stats, resorting: { mi: 3 }, resort_failing: failing } : stats) });
+    renderApp("/settings/taxonomy");
+    const chip = await screen.findByText("re-sorting");
+    expect(chip).toHaveClass("st", "failed");
+    expect(chip).toHaveAttribute("title", expect.stringContaining("the database went away"));
+    // Read again while anything re-sorts: settled, the chip goes.
+    await waitFor(() => expect(screen.queryByText("re-sorting")).toBeNull(), { timeout: 4000 });
+  });
+
+  it("edits a class in place, then offers the class re-run with the papers its Save re-sorts", async () => {
+    viewport(true);
+    const description = "Circuits, features and the mechanisms behind them.";
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy/stats": () => (calls.some((c) => c.method === "PUT") ? { ...stats, resorting: { mi: 3 } } : stats),
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/classes/mi": { taxonomy_class: { ...cls, description }, resorting: 3 },
+      "GET /api/jobs/reruns/offer": offer("mi", "Mech interp"),
+      "POST /api/jobs/reruns": { not_run: [], running: [], failed: [], done: [] },
+    });
+    renderApp("/settings/taxonomy");
+    await screen.findByRole("button", { name: /^Mech interp/ });
+    // The rest of the row beside the caret opens the editor: its threshold as well as its name.
+    await userEvent.click(await screen.findByText("0.50"));
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    const text = screen.getByRole("textbox", { name: "Description" });
+    await userEvent.clear(text);
+    await userEvent.type(text, "Too short.");
+    expect(save).toBeDisabled(); // a followed class's description is its topic's subject: 20 characters at least
+    await userEvent.clear(text);
+    await userEvent.type(text, description);
+    await userEvent.type(screen.getByRole("textbox", { name: "Threshold" }), "1.5");
+    expect(save).toBeDisabled();
+    await userEvent.clear(screen.getByRole("textbox", { name: "Threshold" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Threshold" }), "0.4");
+    await userEvent.click(save);
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ name: "Mech interp", description, threshold: 0.4 }));
+    expect(await screen.findByText(resortLine(3))).toBeInTheDocument();
+    expect(await screen.findByText("re-sorting")).toHaveClass("st", "running");
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/jobs/reruns/offer?class=mi"))).toBe(true));
+    expect(screen.getByRole("checkbox", { name: /The class's existing members/ })).toBeInTheDocument();
+    expect(screen.getByText("The estimate is of classifying them again; the gradings that brings share the ceiling.")).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "Run · 12 papers ≈ $0.02" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ class: "mi", scopes: ["labels", "members"], since: null, until: null, ceiling: 5, run: true }));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("imports a YAML file of the tree and says what it changed", async () => {
+    viewport(true);
+    const imported = { classes: 1, topics: 1, revised_classes: ["mi"], retired_classes: [], revised_topics: ["mi"], unfollowed_topics: [], classes_reordered: false, topics_reordered: false, resorting: 3 };
+    const calls = scriptFetch({ ...common, "POST /api/settings/taxonomy/import": imported });
+    renderApp("/settings/taxonomy");
+    await screen.findByRole("button", { name: /^Mech interp/ });
+    const yaml = "classes:\n  - slug: mi\n";
+    await userEvent.upload(screen.getByLabelText("Taxonomy YAML"), new File([yaml], "taxonomy.yaml", { type: "application/yaml" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ text: yaml }));
+    expect(await screen.findByText("Imported: 1 class revised, 1 topic revised. Re-sorting 3 papers.")).toBeInTheDocument();
+  });
+
+  it("moves a followed topic to a class no topic follows, and opens that class's editor on the move's offer", async () => {
+    viewport(true);
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const agents = { slug: "agents", name: "Agents", description: "Models that act with tools over many steps.", parent: null, threshold: null };
+    const followsAgents = { ...topic, class: "agents", monogram: "AG", subject: agents.description };
+    const before = { classes: [cls, probing, agents], topics: [topic, followsAgents] };
+    const moved = { ...topic, class: "probing" };
+    const after = { classes: [cls, { ...probing, description: topic.subject }, agents], topics: [moved, followsAgents] };
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? after : before),
+      "GET /api/settings/topics/mi/keywords": {},
+      "GET /api/settings/topics/probing/keywords": {},
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/topics/mi": { topic: moved, resorting: 5 },
+      "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+    });
+    const { router } = renderApp("/settings/topics/mi");
+    const field = await screen.findByRole("combobox", { name: "Class" });
+    // Its own class, and the classes no other topic follows.
+    expect(within(field).getAllByRole("option").map((o) => o.textContent)).toEqual(["Mech interp", "Probing"]);
+    await userEvent.selectOptions(field, "probing");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({ url: "/api/settings/topics/mi", body: { class: "probing" } }));
+    expect(await screen.findByText(resortLine(5))).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/settings/topics/probing");
+    expect(document.querySelector(".sethd .h1")).toHaveTextContent("Probing");
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/jobs/reruns/offer?topic=probing"))).toBe(true));
+  });
+
+  it("links the re-run of the topic's version kept under Not run, and no older or class re-run", async () => {
+    viewport(true);
+    const job = { key: "job:4", id: 4, kind: "rerun", of: "topic", pass_id: null, state: "offered", paper: null, topic: { slug: "mi", name: "Mech interp", revision: 2 }, scopes: ["members"], papers: 12, done: 0, cost: null, ceiling: 5, estimate: 0.02, error: null, at: "2026-12-07T10:00:00Z", actions: ["run", "tonight", "discard"] };
+    const stale = { ...job, key: "job:3", id: 3, topic: { ...job.topic, revision: 1 } };
+    const ofClass = { ...job, key: "job:5", id: 5, of: "class" };
+    let kept = [stale, ofClass];
+    scriptFetch({ ...common, "GET /api/settings/topics/mi/keywords": {}, "GET /api/jobs": () => ({ not_run: kept, running: [], failed: [], done: [] }) });
+    const first = renderApp("/settings/topics/mi");
+    await screen.findByRole("button", { name: "Save" });
+    await waitFor(() => expect(screen.getByText(/^Version 2/)).toBeInTheDocument());
+    expect(screen.queryByRole("link", { name: "re-run not run ›" })).toBeNull();
+    first.unmount();
+    kept = [stale, job];
+    renderApp("/settings/topics/mi");
+    expect(await screen.findByRole("link", { name: "re-run not run ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+  });
+
+  describe("a move", () => {
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const before = { classes: [cls, probing], topics: [topic] };
+    const moved = { ...topic, class: "probing" };
+    const after = { classes: [cls, { ...probing, description: topic.subject }], topics: [moved] };
+    /** The routes of a move, the taxonomy read after the PUT waiting on `held`. */
+    const script = (held?: Promise<void>) => {
+      const calls: Call[] = scriptFetch({
+        ...common,
+        "GET /api/settings/taxonomy": async () => {
+          if (!calls.some((c) => c.method === "PUT")) return before;
+          await held;
+          return after;
+        },
+        "GET /api/settings/topics/mi/keywords": {},
+        "GET /api/settings/topics/probing/keywords": {},
+        "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+        "PUT /api/settings/topics/mi": { topic: moved, resorting: 1 },
+        "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+      });
+      return calls;
+    };
+
+    it("takes no input while it is saved, so the navigation drops nothing typed", async () => {
+      viewport(true);
+      let release!: () => void;
+      const calls = script(new Promise<void>((r) => (release = r)));
+      renderApp("/settings/topics/mi");
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+      // The PUT answered; its reads are refreshed before the editor moves: the form waits with them.
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "Interests" })).toBeDisabled());
+      release();
+      expect(await screen.findByText("Saved. Re-sorting 1 paper; papers it brings in show ungraded until a re-run grades them.")).toBeInTheDocument();
+    });
+
+    it("starts its entry, revisited, from the topic as saved since, not from the move", async () => {
+      viewport(true);
+      const edited = { ...moved, subject: "Linear probes, and what they say of a model's features.", rubric: "central: it probes features" };
+      const calls: Call[] = scriptFetch({
+        ...common,
+        "GET /api/settings/taxonomy": () => {
+          const puts = calls.filter((c) => c.method === "PUT").length;
+          return puts === 0 ? before : puts === 1 ? after : { classes: [cls, { ...probing, description: edited.subject }], topics: [edited] };
+        },
+        "GET /api/settings/topics/mi/keywords": {},
+        "GET /api/settings/topics/probing/keywords": {},
+        "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+        "PUT /api/settings/topics/mi": { topic: moved, resorting: 1 },
+        "PUT /api/settings/topics/probing": (c: Call) => ({ topic: c.body, resorting: 0 }),
+        "GET /api/jobs/reruns/offer": offer("probing", "Probing"),
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      const { router } = renderApp("/settings/topics/mi", client);
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      const subject = await screen.findByRole("textbox", { name: "Subject" });
+      await waitFor(() => expect(subject).toHaveValue(topic.subject));
+      // Edited and saved after the move.
+      await userEvent.clear(subject);
+      await userEvent.type(subject, edited.subject);
+      await userEvent.clear(screen.getByRole("textbox", { name: "Rubric" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Rubric" }), edited.rubric);
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.filter((c) => c.url === "/api/settings/topics/probing")).toHaveLength(1));
+      // Away, and back onto the move's entry.
+      await router.navigate({ to: "/settings/$page", params: { page: "topics" } });
+      await screen.findByRole("button", { name: /^Move/ });
+      router.history.back();
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(edited.subject);
+      expect(screen.getByRole("textbox", { name: "Rubric" })).toHaveValue(edited.rubric);
+      await userEvent.type(screen.getByRole("textbox", { name: "Interests" }), "probes");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(calls.filter((c) => c.url === "/api/settings/topics/probing")).toHaveLength(2));
+      expect(calls.filter((c) => c.url === "/api/settings/topics/probing").at(-1)?.body).toMatchObject({ subject: edited.subject, rubric: edited.rubric, interests: "probes" });
+    });
+
+    it("opens the destination from the topic saved, not the class's defaults cached before", async () => {
+      viewport(true);
+      script();
+      // The unfollowed class's editor visited first, its read kept as the app keeps it.
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      const { router } = renderApp("/settings/topics/probing", client);
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(probing.description);
+      await router.navigate({ to: "/settings/topics/$slug", params: { slug: "mi" } });
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/settings/topics/probing"));
+      expect(await screen.findByRole("textbox", { name: "Subject" })).toHaveValue(topic.subject);
+      expect(screen.getByRole("textbox", { name: "Rubric" })).toHaveValue(topic.rubric);
+    });
+  });
+});
+
+describe("A taxonomy write's refresh", () => {
+  const counts = { legendary: 0, epic: 0, rare: 0, uncommon: 0, common: 0, unrated: 0 };
+  const rowOf = (id: string, title: string, rarity: string) => ({
+    id,
+    title,
+    authors: ["A. Author"],
+    published: "2026-10-13",
+    gist: null,
+    rarity,
+    badges: [{ ...badge, grade: "must_read", rarity }],
+    saved: false,
+    facets: { contribution: "method", releases_code: false, releases_weights: false },
+  });
+  /** A collection whose rarities the test sets, served shelf by shelf as Papers asks for them. */
+  const collection = (rarities: Record<string, string>) => ({ url }: Call) => {
+    const asked = new URL(url, "http://x").searchParams.getAll("rarity").flatMap((r) => r.split(","));
+    const rows = Object.entries(rarities)
+      .filter(([, r]) => !asked.length || asked.includes(r))
+      .map(([id, r]) => rowOf(id, `Paper ${id}`, r));
+    return { rows, total: rows.length, counts };
+  };
+  const paper = {
+    id: "2610.00001",
+    title: "A moved paper",
+    authors: ["A. Author"],
+    abstract: "We study things.",
+    published: "2026-10-13",
+    version: 1,
+    versions: [{ version: 1, date: "2026-10-13" }],
+    revision: 1,
+    arxiv_url: "https://arxiv.org/abs/2610.00001",
+    pdf_url: "https://arxiv.org/pdf/2610.00001",
+    source_url: "https://arxiv.org/e-print/2610.00001",
+    in_collection: true,
+    rarity: "rare",
+    badges: [{ ...badge, grade: "relevant", rarity: "rare" }],
+    gist: { text: "The gist." },
+    weight: { weight: "solid", reason: "r", source: "analysis" },
+    facets: { contribution: "method", releases_code: false, releases_weights: false },
+    saved: false,
+    topics: [],
+    states: [],
+    publication_by_owner: false,
+    card_requestable: true,
+  };
+  /** A client that keeps reads as the app does, for the way back. */
+  const appClient = () => new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const shelf = (name: string, timeout?: number) => screen.findByRole("region", { name }, { timeout });
+
+  /** A class Save on the Taxonomy page whose papers re-sort until `settle` is called. */
+  function classSave(extra: Record<string, unknown>) {
+    const server = { rarities: { "2610.00001": "rare" } as Record<string, string>, resorting: false };
+    const settle = () => {
+      server.rarities = { "2610.00001": "epic" };
+      server.resorting = false;
+    };
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy/stats": () => ({ ...stats, resorting: server.resorting ? { mi: 1 } : {} }),
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/classes/mi": () => ((server.resorting = true), { taxonomy_class: { ...cls, threshold: 0.4 }, resorting: 1 }),
+      "GET /api/jobs/reruns/offer": { topic: { slug: "mi", name: "Mech interp", revision: 2 }, rows: [], papers: 1, estimate: null, missing: [], unpriced: [], ceiling: 5 },
+      "GET /api/papers": (c: Call) => collection(server.rarities)(c),
+      ...extra,
+    });
+    const save = async () => {
+      await userEvent.click(await screen.findByText("0.50"));
+      const threshold = screen.getByRole("textbox", { name: "Threshold" });
+      await userEvent.clear(threshold);
+      await userEvent.type(threshold, "0.4");
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByText(/^Saved\./);
+    };
+    return { calls, settle, save };
+  }
+
+  it("shows Papers with the new rarity on Back after a move and its settling", async () => {
+    viewport(true);
+    const probing = { slug: "probing", name: "Probing", description: "Linear probes of what a model represents.", parent: null, threshold: null };
+    const moved = { ...topic, class: "probing" };
+    let rarity = "rare";
+    let resorting = false;
+    const calls = scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => (calls.some((c) => c.method === "PUT") ? { classes: [cls, { ...probing, description: topic.subject }], topics: [moved] } : { classes: [cls, probing], topics: [topic] }),
+      "GET /api/settings/taxonomy/stats": () => ({ ...stats, resorting: resorting ? { probing: 1 } : {} }),
+      "GET /api/settings/topics/mi/keywords": {},
+      "GET /api/settings/topics/probing/keywords": {},
+      "GET /api/settings/schedule": { enabled: true, zone: "UTC", jobs: [] },
+      "PUT /api/settings/topics/mi": () => ((resorting = true), { topic: moved, resorting: 1 }),
+      "GET /api/jobs/reruns/offer": { topic: { slug: "probing", name: "Probing", revision: 2 }, rows: [], papers: 1, estimate: null, missing: [], unpriced: [], ceiling: 5 },
+      "GET /api/papers": (c: Call) => collection({ "2610.00001": rarity })(c),
+    });
+    const { router } = renderApp("/papers", appClient());
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    await router.navigate({ to: "/settings/topics/$slug", params: { slug: "mi" } });
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Class" }), "probing");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/^Saved\./);
+    // The papers settle under their new class while the owner stays on Settings.
+    rarity = "epic";
+    resorting = false;
+    await waitFor(() => expect(calls.filter((c) => c.url.startsWith("/api/settings/taxonomy/stats")).length).toBeGreaterThan(2), { timeout: 4000 });
+    router.history.back(); // to the editor of the topic's old class, then to Papers
+    router.history.back();
+    expect(await within(await shelf("Epic and legendary")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Rare" })).toBeNull();
+  });
+
+  it("reads Papers again once the papers are settled, though the owner left Settings before", async () => {
+    viewport(true);
+    const { calls, settle, save } = classSave({});
+    const { router } = renderApp("/settings/taxonomy", appClient());
+    await save();
+    await router.navigate({ to: "/papers" });
+    // Read at once after the write: the papers have not moved yet.
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    const reads = calls.filter((c) => c.url.startsWith("/api/papers")).length;
+    settle();
+    expect(await within(await shelf("Epic and legendary", 5000)).findByText("Paper 2610.00001")).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.startsWith("/api/papers")).length).toBeGreaterThan(reads);
+  });
+
+  it("reads a paper's page and the summary again once the papers are settled", async () => {
+    viewport(true);
+    let rarity = "rare";
+    const { calls, settle, save } = classSave({ "GET /api/papers/2610.00001": () => ({ ...paper, rarity }) });
+    const { router } = renderApp("/settings/taxonomy", appClient());
+    await save();
+    await router.navigate({ to: "/paper/$", params: { _splat: "2610.00001" } });
+    await screen.findByRole("heading", { name: "A moved paper" });
+    const read = (url: string) => calls.filter((c) => c.method === "GET" && c.url === url).length;
+    const [paperReads, summaryReads] = [read("/api/papers/2610.00001"), read("/api/summary")];
+    rarity = "epic";
+    settle();
+    await waitFor(() => expect(read("/api/papers/2610.00001")).toBeGreaterThan(paperReads), { timeout: 5000 });
+    await waitFor(() => expect(read("/api/summary")).toBeGreaterThan(summaryReads));
+  });
+
+  it("reads Papers again after the topics are reordered", async () => {
+    viewport(true);
+    const two = (order: string[]) => ({ classes: ["a", "b"].map((slug) => ({ ...cls, slug, name: slug.toUpperCase() })), topics: order.map((slug) => ({ ...topic, class: slug, monogram: slug.toUpperCase() })) });
+    let order = ["a", "b"];
+    let rarity = "rare";
+    scriptFetch({
+      ...common,
+      "GET /api/settings/taxonomy": () => two(order),
+      "PUT /api/settings/topics-order": (c: Call) => ((order = (c.body as { slugs: string[] }).slugs), (rarity = "epic"), new Response(null, { status: 204 })),
+      "GET /api/papers": (c: Call) => collection({ "2610.00001": rarity })(c),
+    });
+    const { router } = renderApp("/papers", appClient());
+    expect(await within(await shelf("Rare")).findByText("Paper 2610.00001")).toBeInTheDocument();
+    await router.navigate({ to: "/settings/$page", params: { page: "topics" } });
+    Element.prototype.setPointerCapture = () => {};
+    document.elementFromPoint = () => document.querySelector('[data-slug="b"]');
+    const grip = await screen.findByRole("button", { name: "Move A" });
+    fireEvent.pointerDown(grip, { pointerId: 1 });
+    fireEvent.pointerMove(grip, { pointerId: 1, clientX: 1, clientY: 1 });
+    fireEvent.pointerUp(grip, { pointerId: 1 });
+    await waitFor(() => expect(screen.getAllByRole("button", { name: /^Move/ })[0]).toHaveAccessibleName("Move B"));
+    router.history.back();
+    expect(await within(await shelf("Epic and legendary")).findByText("Paper 2610.00001")).toBeInTheDocument();
+  });
+
+  it("keeps the paper in view where it is when rows are added above it", async () => {
+    viewport(true);
+    let rarities: Record<string, string> = { "2610.00001": "epic", "2610.00002": "epic", "2610.00003": "rare", "2610.00004": "rare" };
+    scriptFetch({ ...common, "GET /api/papers": (c: Call) => collection(rarities)(c) });
+    // Rows 100px tall in the order they stand, under the page's scroll box.
+    const box = () => document.querySelector<HTMLElement>("main.main")!;
+    const real = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function (this: Element) {
+      const rows = Array.from(document.querySelectorAll("[data-paper]"));
+      const i = rows.indexOf(this);
+      const top = i < 0 ? 0 : i * 100 - box().scrollTop;
+      return { top, bottom: i < 0 ? 0 : top + 100, left: 0, right: 0, width: 0, height: i < 0 ? 0 : 100, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    };
+    try {
+      const client = appClient();
+      renderApp("/papers", client);
+      await within(await shelf("Rare")).findByText("Paper 2610.00004");
+      // The third paper at the top of the view, half of the second above it.
+      box().scrollTop = 150;
+      fireEvent.scroll(box());
+      rarities = { "2610.00005": "legendary", ...rarities };
+      await act(() => client.invalidateQueries({ queryKey: ["papers"] }));
+      await within(await shelf("Epic and legendary")).findByText("Paper 2610.00005");
+      expect(box().scrollTop).toBe(250);
+    } finally {
+      Element.prototype.getBoundingClientRect = real;
+    }
   });
 });

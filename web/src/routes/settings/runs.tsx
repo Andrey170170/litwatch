@@ -10,6 +10,7 @@ import { dateTime, plural, rowDate } from "@/lib/format";
 import { ACTIONS, anyActive, ceilingOf, digestWhat, GROUPS, type Job, jobKind, jobMeta, jobStatus, jobTone, latestJobs, nextCeiling, rerunWhat } from "@/lib/jobs";
 import { digests, nightCost, type Quality, runFailed, spendBar, type Spend, took, usd } from "@/lib/settings";
 import { Failed, Load, PageHead, PaperLink } from "./parts";
+import { RerunOffer } from "./rerun";
 
 function SpendRow({ s }: { s: Spend }) {
   const bar = spendBar(s);
@@ -115,7 +116,8 @@ export function RunsPage() {
 }
 
 /** A job, or a Deep card asked for: its kind and paper, where it stands, the line under it, a running one's bar,
- * and on the Jobs page (`full`) the actions its state allows. */
+ * and on the Jobs page (`full`) the actions its state allows. A stale class re-run's Try again (`offer`) opens the
+ * class's offer afresh under the row, ticked with its scopes and dates: the owner sees the new count and ceiling. */
 function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }) {
   const act = useJobAction();
   const write = useWriteAgain(); // Try again on a digest is its Write again, followed to its end
@@ -125,6 +127,7 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
   const [typed, setTyped] = useState(() => usd(nextCeiling(job)));
   const ceiling = ceilingOf(typed);
   const above = ceiling != null && ceiling > (job.cost ?? 0);
+  const [offering, setOffering] = useState(false);
   const what = job.paper ? (
     <PaperLink id={job.paper.id}>{job.paper.title}</PaperLink>
   ) : job.digest ? (
@@ -169,15 +172,28 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
               <button
                 key={a}
                 className={`btn${a === "run" ? " pri" : ""}`}
-                disabled={act.isPending || write.isPending || (continues && !above)}
+                disabled={act.isPending || write.isPending || (continues && !above) || (a === "offer" && offering)}
                 title={continues && !above ? `The ceiling must be above what it spent, ${usd(job.cost ?? 0)}` : undefined}
-                onClick={() => (job.digest && a === "again" ? write.mutate(job.digest.id) : act.mutate({ job, action: a, ceiling: continues ? ceiling! : undefined }))}
+                onClick={() =>
+                  a === "offer" ? setOffering(true) : job.digest && a === "again" ? write.mutate(job.digest.id) : act.mutate({ job, action: a, ceiling: continues ? ceiling! : undefined })
+                }
               >
                 {ACTIONS[a]}
               </button>
             );
           })}
         </div>
+      )}
+      {offering && job.topic && (
+        <RerunOffer
+          of="class"
+          slug={job.topic.slug}
+          line={`${job.topic.name}: the taxonomy changed since this re-run was made. Offered again as it is now.`}
+          scopes={job.scopes}
+          since={job.since}
+          until={job.until}
+          onDone={() => setOffering(false)}
+        />
       )}
     </div>
   );

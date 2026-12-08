@@ -24,12 +24,14 @@ const reads: [string, { queryKey: readonly unknown[]; initialPageParam?: unknown
   ["runs", q.runsQuery("runs")],
   ["schedule", q.scheduleQuery],
   ["jobs", q.jobsQuery("runs")],
-  ["rerun offer", q.rerunOfferQuery("mi", ["keywords"], null, null)],
+  ["rerun offer", q.rerunOfferQuery("topic", "mi", ["keywords"], null, null)],
+  ["class rerun offer", q.rerunOfferQuery("class", "mi", ["keywords"], null, null)],
   ["replay offer", q.replayOfferQuery],
   ["config", q.configQuery],
   ["integrations", q.integrationsQuery("integrations")],
   ["settings taxonomy", q.settingsTaxonomyQuery("taxonomy")],
   ["taxonomy stats", q.taxonomyStatsQuery("taxonomy")],
+  ["re-sorting", q.resortingQuery],
   ["keywords", q.keywordsQuery("mi")],
 ];
 

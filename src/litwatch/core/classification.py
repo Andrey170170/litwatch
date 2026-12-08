@@ -7,13 +7,16 @@ grading only: the uncertain band and the keyword check.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
 from pydantic import BaseModel
 
-from litwatch.core.taxonomy import Depth, Taxonomy
+from litwatch.core.taxonomy import Depth, Taxonomy, Topic
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,17 @@ class Membership(BaseModel):
     source: Source
     member: bool = True
     probability: float | None = None
+
+
+def rules_version(topics: Iterable[Topic], t: Thresholds = CHOSEN) -> str:
+    """The rules a classification's memberships are derived under beside its tree's classes
+    (`Taxonomy.classes_version`): the Focus topics, whatever their status, with their keywords,
+    and the thresholds. With the classifier's answer the two decide the memberships, so a
+    class re-run derives them again, no new call, when these move."""
+    focus = sorted([f.slug, sorted(f.keywords)] for f in topics if f.depth == Depth.FOCUS)
+    content = {"focus": focus, "thresholds": [t.default, t.focus, t.floor]}
+    canonical = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _focus(tree: Taxonomy) -> list[str]:

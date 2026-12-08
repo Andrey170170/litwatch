@@ -80,15 +80,36 @@ Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and 
   scheduler submitting it (a retried submission widens it). A Deep pass started then holds the one `deep` admission,
   up to an hour, beside that nightly and delays its Deep reads. Deep reads are off in production. Lanes give the
   nightly its own share (found in A2 P3's review, and by Codex on #188).
-- **The taxonomy write API:** edit a class's name, description and threshold in place, with Save and the re-run
-  offer (DESIGN.md, "Taxonomy"); Import YAML from Settings (only the CLI imports now); move a followed topic to
-  another class (the topic save endpoint binds it to the URL's class). Re-runs after a class edit (classification,
-  then grading) come with it. Placeholder: `web/src/routes/settings/taxonomy.tsx`.
-- **The topic editor says a re-run of its version was not run** ("Version 4 has a re-run not run ›"), linking to
-  it: an open question from the settings sketch, settled in A3's spec.
 - **Weekly recap anchored on the daily's date:** choose a weekly's recap papers by the day of the daily that showed
   them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no late paper
   (A3 P3 review, 2026-12-06; accepted edge).
+- **A class re-run's kept papers once the night judged them:** a paper a class re-run kept for after the night
+  counts as judging left until its next chunk takes it, so a retirement or taxonomy edit in between fails the job
+  as stale and its queued passes run as ordinary work, outside its ceiling and its job. The clean fix keeps each
+  kept paper's obligations under the pin, and the move to the text passes, in the database (A3 P5 review,
+  2026-12-07; accepted edge).
+
+### Live updates in the web app
+
+Next after A3 (the owner, 2026-12-07); needs shaping first. The web app shows what it last read: data that changes
+under it (the nightly, re-runs, Process jobs, Deep reads, a taxonomy edit's settling) shows only once a page is
+read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll for
+particular changes (the Digest while the nightly runs); there is no general way for the app to learn what changed.
+Make the app update itself as data changes:
+
+- **The backend says what changed.** Pipeline steps already write their events to the outbox in the same
+  transaction as their data. Serve them to the web app as a stream (server-sent events). Shaping lists the writes
+  each read depends on and adds an event where one is missing (a settle chunk, a failed digest).
+- **The front decides how to show it.** One map from each kind of event to the reads it affects, replacing the
+  per-save lists, the polling and P5's stopgap (`taxonomyWritten`, `useResortWatch`). It keeps unsaved drafts, the
+  in-visit "settled" marks in Needs you, a save's own follow-up read, and the visible paper in place when rows
+  move.
+- **Found in A3 P5's review**, deferred here: the Taxonomy page reads the re-sorting status under its own key, so
+  the shell's watch misses a re-sort seen there after a reload; an import while the tree's first read is in flight
+  leaves the old tree on screen; Needs you keeps a retired topic's split, whose label then answers 404; an import
+  that retires the only class the queue names leaves a failing re-sort shown nowhere; the scroll anchor is lost
+  when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
+  read and Needs you's in-visit marks.
 
 ### A4. Telemetry and the activity log
 
@@ -185,6 +206,19 @@ Built between milestones, on whatever structure exists then.
   against the exact text rated (feedback.md, data.md's `text_ratings`). No table, endpoint or control yet;
   the control needs a UI decision. Moved here from A1 (2026-11-17), beside Calibrate's corrections, then out of A3
   with them (A3's spec, Q1).
+
+- **The re-run offer's keyword scan is slow, and polled.** An offer for a topic with keywords (a topic's, or a
+  followed class's) counts its keyword scope by running each keyword's regex over 90 days of titles and abstracts in
+  Python (`store/quality.py` `_keyword_hits`): about 3.6 s of a ~4 s offer on a production copy, and the editor
+  reads the offer again every 2 s while papers re-sort. Keep the scope's count and estimate, which DESIGN.md shows
+  before anything is ticked, but have the poll read only the `resorting` flag until it clears, and work the scan
+  out once after (A3 P5's V6, 2026-12-07; `main`'s since the offer was built).
+- **A small ceiling stops a re-run early.** A call reserves its route's bound against what is left of the job's
+  ceiling before it is sent (a route with no bound is not sent). On 2026-12-07 a judge attempt on the Opus route
+  reserved about $0.35, varying with the request, so under $0.50 one judging fits at a time and under about $0.35
+  none, and a class re-run stopped at its ceiling having spent $0.15 of $0.50 (A3 P5's V6). Calls a stop cuts off
+  with an unknown charge keep counting at what they reserved. Tighten the bounds (from recent spend per route, say)
+  while keeping the ceiling a hard limit.
 
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").

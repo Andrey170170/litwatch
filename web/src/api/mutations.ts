@@ -1,16 +1,17 @@
 /**
  * The owner's actions. Each shows its result in place: the paper's page is refetched and a changed Save is patched
  * into every list row that shows it. Lists are otherwise left as they are, so the way back finds them unchanged and
- * nothing reorders under the reader; a list reached going forward starts afresh (`freshVisit`). A toast carries only
- * what the API says the page cannot show.
+ * nothing reorders under the reader; a list reached going forward starts afresh (`freshVisit`). The exception is a
+ * taxonomy write, which moves papers: every list is read again (`taxonomyWritten`), the paper in view kept where it
+ * is (`Shelves`). A toast carries only what the API says the page cannot show.
  */
-import { useMutation, useMutationState, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useCallback, useSyncExternalStore } from "react";
+import { useMutation, useMutationState, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { ApiError, api, ok, type Schemas } from "./client";
-import { digestQuery, JOBS_PAGES, jobsQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
-import { type Job, type JobAction, underWay } from "@/lib/jobs";
+import { digestQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, RESORT_POLL, resortingAny, resortingQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
+import { type Job, type JobMove, underWay } from "@/lib/jobs";
 import { rememberCard } from "@/lib/remember";
-import { acknowledged, labelled, noted, type Quality, type Seen, type Session, type SessionRow, sessionRow, settle, type Settled, settleFromPaper, type Waiting } from "@/lib/settings";
+import { acknowledged, importLine, labelled, noted, type Quality, type Seen, type Session, type SessionRow, sessionRow, settle, type Settled, settleFromPaper, type Waiting } from "@/lib/settings";
 import { plural } from "@/lib/format";
 import { toast } from "@/lib/toast";
 
@@ -199,7 +200,8 @@ export function useProcessAgain(paperId: string) {
 /** The jobs pages' reads after a write that changed the jobs: read again, never patched from an answer, which may
  * arrive after a later action's and would undo it. */
 function jobsChanged(qc: QueryClient) {
-  return Promise.all(JOBS_PAGES.map((page) => qc.invalidateQueries({ queryKey: jobsQuery(page).queryKey, exact: true })));
+  // Runs and cost's and the Jobs page's, and a topic editor's (for the re-run it keeps under Not run).
+  return qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "settings" && q.queryKey[2] === "jobs" });
 }
 
 /** A replay started, gone on or ended: Overview's offer and then its recall are reread. A replay may end before the
@@ -235,7 +237,7 @@ export function useJobAction() {
   const qc = useQueryClient();
   const card = settling<{ id: number }>("fulltext", (v) => v);
   return useMutation({
-    mutationFn: async ({ job, action, ceiling }: { job: Job; action: JobAction; ceiling?: number }) => {
+    mutationFn: async ({ job, action, ceiling }: { job: Job; action: JobMove; ceiling?: number }) => {
       const body = ceiling == null ? undefined : { ceiling };
       if (job.pass_id == null) ok(await api.POST("/api/jobs/{job_id}/{action}", { params: { path: { job_id: job.id!, action } }, body }));
       else ok(await api.POST("/api/settings/fulltext/{pass_id}/now", { params: { path: { pass_id: job.pass_id } } }));
@@ -592,23 +594,97 @@ export async function copyText(text: string, done: string) {
 
 // -- Settings (DESIGN.md, "Settings") ---------------------------------------------------------------------------
 
-/** Follow a class, or save its topic's edit. The tree and the topic lists are refetched; the pages show the offer. */
+/** Every read that shows where a paper stands or how rare it is: Papers, a topic page (its head, shelves and
+ * cards), the topic list and the summary's counts, a paper's page, and the Digest's views (their live parts; a
+ * published digest's text is kept as written by the server). A read in flight is cancelled first, since begun
+ * before the change it would land as fresh; the views shown read again at once, the others when next shown. */
+const STANDING = [["papers"], ["topic"], ["topics"], ["paper"], ["summary"], ["digest"]];
+
+async function standingChanged(qc: QueryClient) {
+  await Promise.all(STANDING.map((queryKey) => qc.cancelQueries({ queryKey })));
+  await Promise.all(STANDING.map((queryKey) => qc.invalidateQueries({ queryKey })));
+}
+
+/** After any write to the taxonomy (a class's or a topic's save, a topic's move, an import, the topics' order):
+ * the tree's reads and everything a paper's standing shows are read again at once, and the watch is armed to read
+ * the latter again once the papers the write reaches are re-sorted (`useResortWatch`). */
+function taxonomyWritten(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: ["taxonomy"] }),
+    qc.invalidateQueries(settingsReads("topics")),
+    qc.invalidateQueries(settingsReads("taxonomy")),
+    jobsChanged(qc), // a paused topic may settle a failed Process job
+    standingChanged(qc),
+    armResort(qc),
+  ]);
+}
+
+/** The watch's state: null when unarmed, else how many reads of the status had landed when it was armed. */
+const WATCH = ["resort-watch"];
+
+/** Arms the watch for a write just made: it trusts only a read of the status begun after it, so one in flight is
+ * cancelled and a new one asked for. Arming it again (another write) asks for a newer read still. */
+async function armResort(qc: QueryClient) {
+  const key = resortingQuery.queryKey;
+  await qc.cancelQueries({ queryKey: key });
+  qc.setQueryData<number | null>(WATCH, qc.getQueryState(key)?.dataUpdateCount ?? 0);
+  await qc.invalidateQueries({ queryKey: key });
+}
+
+/** The watch over the papers a taxonomy write re-sorts, mounted once in the shell (`ResortWatch`), so it outlives
+ * the page the write was made on. Armed by the write (`armResort`), or by a read of the status that finds papers
+ * re-sorting (a topic page's chip after a reload), it reads the shared status every `RESORT_POLL` until a read
+ * begun after it was armed finds the queue empty, then reads again everything a paper's standing shows
+ * (`standingChanged`) and disarms: once, even when that first read finds the queue empty already. */
+export function useResortWatch() {
+  const qc = useQueryClient();
+  const since = useQuery({ queryKey: WATCH, queryFn: () => null, enabled: false, initialData: null as number | null, staleTime: Infinity, gcTime: Infinity }).data;
+  const status = useQuery({ ...resortingQuery, enabled: since != null, refetchInterval: RESORT_POLL });
+  const busy = resortingAny(status.data);
+  const count = qc.getQueryState(resortingQuery.queryKey)?.dataUpdateCount ?? 0;
+  const idle = status.fetchStatus === "idle";
+  useEffect(() => {
+    if (since == null) {
+      if (busy) qc.setQueryData<number | null>(WATCH, count);
+    } else if (count > since && idle && !busy) {
+      qc.setQueryData<number | null>(WATCH, null);
+      void standingChanged(qc);
+    }
+  }, [since, count, idle, busy, qc]);
+}
+
+/** A topic's Save, or its move to the class `topic.class` names when that is not `slug`. */
 export function useSaveTopic() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ slug, topic }: { slug: string; topic: Schemas["Topic"] }) =>
       ok(await api.PUT("/api/settings/topics/{slug}", { params: { path: { slug } }, body: topic })),
-    onSuccess: (_, { slug }) =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ["taxonomy"] }),
-        qc.invalidateQueries({ queryKey: ["topics"] }),
-        qc.invalidateQueries({ queryKey: ["summary"] }),
-        digestsStale(qc),
-        qc.invalidateQueries(settingsReads("topics")),
-        qc.invalidateQueries(settingsReads("taxonomy")),
-        jobsChanged(qc), // a paused topic may settle a failed Process job
-      ]),
+    onSuccess: () => taxonomyWritten(qc),
     onError: (e) => toast(said(e, "Could not save it"), "error"),
+  });
+}
+
+/** A class's Save in place on the Taxonomy page: its name, description and threshold. */
+export function useSaveClass() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ slug, edit }: { slug: string; edit: Schemas["ClassIn"] }) =>
+      ok(await api.PUT("/api/settings/classes/{slug}", { params: { path: { slug } }, body: edit })),
+    onSuccess: () => taxonomyWritten(qc),
+    onError: (e) => toast(said(e, "Could not save the class"), "error"),
+  });
+}
+
+/** Import YAML: the file's tree saved at once, what it changed said in the toast; its papers re-sort after. */
+export function useImportTaxonomy() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (text: string) => ok(await api.POST("/api/settings/taxonomy/import", { body: { text } })),
+    onSuccess: (imported) => {
+      toast(importLine(imported));
+      return taxonomyWritten(qc);
+    },
+    onError: (e) => toast(said(e, "Could not import it"), "error"),
   });
 }
 
@@ -637,18 +713,10 @@ export function useReorderTopics() {
     scope: { id: "topics-order" },
     mutationFn: async (slugs: string[]) => ok(await api.PUT("/api/settings/topics-order", { body: { slugs } })),
     onError: (e) => toast(said(e, "Could not save the order"), "error"),
-    // When the last save settles, whichever way, everything showing the order is reread (the page's own back to the
-    // order saved): an earlier save in the queue may have gone through even when the last did not.
-    onSettled: () =>
-      last() &&
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ["taxonomy"] }),
-        qc.invalidateQueries({ queryKey: ["topics"] }),
-        digestsStale(qc),
-        qc.invalidateQueries({ queryKey: ["summary"] }),
-        qc.invalidateQueries(settingsReads("topics")),
-        qc.invalidateQueries(settingsReads("taxonomy")),
-      ]),
+    // When the last save settles, whichever way, everything showing the order or what it moves is reread (the
+    // page's own back to the order saved), as after any taxonomy write: an earlier save in the queue may have gone
+    // through even when the last did not.
+    onSettled: () => last() && taxonomyWritten(qc),
   });
 }
 

@@ -1,12 +1,20 @@
-"""Topic re-runs (pipeline.md, section 10; docs/plans/jobs.md, P2 and D3): after a topic edit,
-the owner may grade a scope of papers for that topic again. A re-run records a new verdict per
-paper under the topic's current version, each settling its paper, then works the Brief and
-Weight re-checks its verdicts queued, all through its own gateway under its ceiling; its Deep
+"""Re-runs (pipeline.md, section 10; docs/plans/jobs.md, P2 and D3): after an edit, the owner
+may judge a scope of papers again.
+
+A topic re-run, after a topic edit, records a new verdict per paper under the topic's current
+version, each settling its paper. A class re-run, after a class edit (docs/plans/a3-lanes.md,
+P5), judges its papers under the taxonomy as it was made (`steps.Pin`) until it owes them
+nothing (`steps.owed`): each classified under the tree's version (again, against the whole
+tree, when its newest classification is not; its memberships derived again, no call, when only
+the rules they come from moved), and graded for every active topic its memberships lead to
+with no verdict under the topic's current version. Either then works the Brief and Weight
+re-checks its verdicts queued, all through its own gateway under its one ceiling; its Deep
 passes go to the Deep worker as background work.
 
 The offer: each scope's papers, counted, and the estimate (calls by role times the mean cost of
-the role's model over its last 200 calls billed at normal prices); the routes a ceiling cannot
-bound, whose calls a re-run does not send."""
+the role's model over its last 200 calls billed at normal prices: a topic re-run's grading, a
+class re-run's classification, the gradings it brings paid under its ceiling but not
+estimated); the routes a ceiling cannot bound, whose calls a re-run does not send."""
 
 from __future__ import annotations
 
@@ -22,6 +30,7 @@ from litwatch import fulltext
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config, RoleConfig
 from litwatch.core import Depth, Status, Taxonomy, Topic
+from litwatch.core.classification import Thresholds
 from litwatch.core.grading import GRADERS
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.jobs import steps
@@ -61,13 +70,43 @@ async def scope_papers(
     """The papers one scope names, not dismissed: those labelled for the topic or reported
     missed there; its members, as its page shows them; those its keywords match over the
     editor's 90 days; those published in the date range (none without one)."""
+    return await _scope(conn, config, tree, topic.slug, [topic.slug], topic, scope, dates)
+
+
+async def class_scope_papers(
+    conn: ReadUnit,
+    config: Config,
+    tree: Taxonomy,
+    slug: str,
+    scope: Scope,
+    dates: Range | None,
+) -> list[str]:
+    """The papers one scope of a class re-run names, not dismissed: those labelled for a topic
+    at or under the class or reported missed there; the class's members, as a topic's page on
+    it would show them; those the keywords of the topic following the class match over the
+    editor's 90 days (none when it is not followed); those published in the date range."""
+    under = [t.slug for t in tree.under(slug)]
+    return await _scope(conn, config, tree, slug, under, tree.topic(slug), scope, dates)
+
+
+async def _scope(
+    conn: ReadUnit,
+    config: Config,
+    tree: Taxonomy,
+    slug: str,
+    labelled: list[str],
+    topic: Topic | None,
+    scope: Scope,
+    dates: Range | None,
+) -> list[str]:
     match scope:
         case "labels":
-            return await jobs_store.labelled(conn, topic.slug)
+            return await jobs_store.labelled(conn, labelled)
         case "members":
-            return await jobs_store.members(conn, tree.subtree(topic.slug))
+            return await jobs_store.members(conn, tree.subtree(slug))
         case "keywords":
-            return await quality.keyword_papers(conn, list(topic.keywords))
+            keywords = list(topic.keywords) if topic else []
+            return await quality.keyword_papers(conn, keywords) if keywords else []
         case "range":
             if dates is None:
                 return []
@@ -93,6 +132,14 @@ async def per_paper(conn: ReadUnit, config: Config, topic: Topic) -> tuple[float
             continue
         total += mean * (share if topic.depth == Depth.AREA and role == "check" else 1.0)
     return (None if missing else total), missing
+
+
+async def class_per_paper(conn: ReadUnit, config: Config) -> tuple[float | None, list[str]]:
+    """What classifying one paper again costs, by the `classify` role's mean cost, and the roles
+    with no calls to estimate by. The gradings a class re-run brings are not estimated."""
+    served = config.models.role("classify")
+    mean = await calls.mean_cost(conn, "classify", served.provider, served.model, served.effort)
+    return (None, ["classify"]) if mean is None else (mean, [])
 
 
 def _per_million(price: float) -> float:
@@ -121,6 +168,22 @@ async def bound(conn: ReadUnit, role: RoleConfig) -> Bound | None:
 def roles(topic: Topic) -> tuple[str, ...]:
     """The roles a re-run of the topic calls: its graders, and `brief` for its passes."""
     return (*GRADERS[topic.depth], "brief")
+
+
+def class_roles(tree: Taxonomy) -> tuple[str, ...]:
+    """The roles a class re-run calls: `classify`, the graders of every active topic (its papers
+    may lead to any), and `brief` for its passes."""
+    graders = [r for t in tree.topics if t.status == Status.ACTIVE for r in GRADERS[t.depth]]
+    return ("classify", *dict.fromkeys(graders), "brief")
+
+
+def job_roles(job: dict[str, Any], tree: Taxonomy) -> tuple[str, ...]:
+    """The roles the re-run `job` calls, whose routes its ceiling bounds."""
+    if "class" in job["scope"]:
+        return class_roles(tree)
+    topic = tree.topic(job["scope"]["topic"])
+    assert topic is not None  # the worker ends a re-run whose topic is gone (`gone`)
+    return roles(topic)
 
 
 async def bounds(conn: ReadUnit, config: Config, names: Iterable[str]) -> dict[str, Bound | None]:
@@ -164,21 +227,63 @@ async def ceiling(
 class Chunk:
     """How one chunk of a re-run ended: `more` to do, `waiting` (its passes for their text, or
     the papers it left to a night for that night's grading), `stopped` by its ceiling
-    (`where`), `done` (`failed` its papers whose grading failed), or `gone` (no longer
+    (`where`), `done` (`failed`: why, when some of its papers failed), or `gone` (no longer
     running)."""
 
     outcome: Literal["more", "waiting", "stopped", "done", "gone"]
     where: str | None = None
-    failed: int = 0
+    failed: str | None = None
 
 
-def edited_since(job: dict[str, Any], topic: Topic) -> bool:
-    """Whether the topic was edited since the re-run was made, its grading not done (papers past
-    its cursor, or kept, `deferred`: left to a night, or their grading made stale by the edit):
-    its verdicts would be under two versions. The editor offers a re-run of the new one."""
-    made = job["scope"].get("version")
-    left = job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
-    return left and made is not None and made != topic.version
+# Why a class re-run can no longer run: what it judges under moved, or its class is gone.
+STALE = "the taxonomy was edited since; re-run it from there"
+RETIRED = "the class is no longer in the tree"
+
+
+def edited_since(job: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
+    """Whether what the re-run judges under was edited since it was made, its judging not done
+    (papers past its cursor, or kept, `deferred`: left to a night, or made stale by the edit):
+    its results would be under two versions. A topic re-run's topic; a class re-run's
+    fingerprint (`stale`). The editor offers a re-run of the new one."""
+    scope = job["scope"]
+    left = _judging(job)
+    if "class" in scope:
+        return left and stale(scope, tree, thresholds)
+    topic = tree.topic(scope["topic"])
+    made = scope.get("version")
+    return left and made is not None and topic is not None and made != topic.version
+
+
+def _judging(job: dict[str, Any]) -> bool:
+    """Whether the re-run's judging remains: papers past its cursor, or kept (`deferred`)."""
+    return job["done"] < len(job["scope"]["papers"]) or bool(job.get("deferred"))
+
+
+def stale(scope: dict[str, Any], tree: Taxonomy, thresholds: Thresholds) -> bool:
+    """Whether a class re-run's pin (`steps.Pin`: the tree, every topic's version and status,
+    the membership rules) is no longer the tree's, whatever it has left: Try again would judge
+    under a snapshot gone, so Jobs offers it afresh."""
+    return steps.Pin.of(scope).fingerprint != steps.fingerprint(tree, thresholds)
+
+
+def gone(job: dict[str, Any], tree: Taxonomy | None, thresholds: Thresholds) -> str | None:
+    """Why the re-run can no longer run, or None: its topic is no longer followed and active,
+    its class no longer in the tree while its judging remains (one judged works the text passes
+    it queued, under its ceiling), or what it judges under was edited (`edited_since`)."""
+    scope = job["scope"]
+    if "class" in scope:
+        if tree is None:
+            return RETIRED
+        if scope["class"] not in {c.slug for c in tree.classes} and _judging(job):
+            return RETIRED
+        if edited_since(job, tree, thresholds):
+            return STALE
+        return None
+    if tree is None or active_topic(tree, scope["topic"]) is None:
+        return "the topic is no longer followed and active"
+    if edited_since(job, tree, thresholds):
+        return "the topic was edited since; re-run it from there"
+    return None
 
 
 def active_topic(tree: Taxonomy | None, slug: str) -> Topic | None:
@@ -195,68 +300,62 @@ async def work(
     archive: ArchiveClient | None,
     size: int,
 ) -> Chunk:
-    """The re-run's next chunk: grade the next `size` papers of its scope that have no verdict
-    under the topic's current version (D3), each recorded verdict settling its paper; once its
-    scope is graded, work the text passes it queued. Calls go through the run's gateway, under
-    the job's ceiling.
+    """The re-run's next chunk: judge the next `size` papers of its scope (`_judge`: a topic
+    re-run grades those with no verdict under the topic's current version, D3; a class re-run
+    does what it owes them, `steps.owed`), each recorded result settling its paper; once its
+    scope is judged, work the text
+    passes it queued. Calls go through the run's gateway, under the job's ceiling.
 
     The papers a started nightly is still to grade or to classify (`steps.grade`: `night`,
     `pending`) are left alone and kept (`deferred`) while the cursor moves on, so the rest of
     the scope goes on beside the night, its failures failing for Try again. Once the night's
     grade step has ended (`store.work.night_grading`), the next chunk takes them again: one the
-    night gave a verdict under the topic's version is done, and the others are graded, a
-    grading that fails failing for Try again. The passes wait for them."""
-    slug = job["scope"]["topic"]
-    topic = active_topic(tree, slug)
-    assert topic is not None  # the worker ends a re-run whose topic is not active
+    night judged as the re-run would is done, and the others are judged, one that fails failing
+    for Try again. The passes wait for them."""
     counts: Counter[str] = Counter()
     papers = job["scope"]["papers"]
     deferred: list[str] = list(job.get("deferred") or [])
     resuming = bool(deferred) and not await _night_grading(db)
     if resuming or job["done"] < len(papers):
         ids = deferred[:size] if resuming else papers[job["done"] : job["done"] + size]
-        # The grade step's Service, for the topic (D3): its verdicts name the job, whose passes
-        # their settles queue, and count on the run as each is recorded.
         before = run.tally()
-        graded_now = await steps.grade(
-            db, config, run, ids=ids, topic=topic, ladder=job["ladder"], job=job["id"]
-        )
-        ladder = graded_now["ladder"]
+        judged = await _judge(db, config, run, job, tree, ids)
+        ladder = judged["ladder"]
         counts.update(run.tally() - before)
         reached = run.gateway.ceiling is not None and run.gateway.ceiling.reached
-        held = [*graded_now["night"], *graded_now["pending"]]
+        held = list(dict.fromkeys([*judged["night"], *judged["pending"]]))
         kept = deferred if reached or not resuming else deferred[size:]
         deferred_after = list(dict.fromkeys([*kept, *held]))
         # The coverage check and the cursor it moves, in one unit under the chunk's papers'
-        # locks: a revision intake commits meanwhile is either seen here (its paper ungraded on
+        # locks: a revision intake commits meanwhile is either seen here (its paper unjudged on
         # its current text) or settles after the cursor moved.
         async with db.write("re-run: graded", taxonomy="shared", papers=ids) as unit:
             stale_left: list[str] = []
-            if not reached:  # a grading the ceiling cut short is done on
-                # What the chunk leaves without a verdict under the version on its current text
-                # (a grading that failed, or one whose text changed meanwhile) fails, for Try
+            if not reached:  # a judging the ceiling cut short is done on
+                # What the chunk leaves unjudged on its current text (a classification or a
+                # grading that failed, or one whose text changed meanwhile) fails, for Try
                 # again; but those it left alone beside the night, kept for after it, and those
-                # whose grading the topic's edit made stale.
-                ungraded = await verdicts_store.ungraded_under(unit, slug, topic.version, ids)
-                stale = set(graded_now["stale"])
+                # whose judging the edit made stale.
+                left = await _unjudged(unit, job, tree, ids)
+                moved = set(judged["stale"])
+                if "class" in job["scope"] and await _moved(unit, config, job):
+                    moved = set(ids)  # judged under two snapshots: the job fails as stale
                 # A stale one stays outstanding (`deferred`): the edit fails the job before its
-                # next chunk (`edited_since`), and the topic edited back, that chunk grades it.
-                stale_left = [p for p in ungraded if p in stale]
-                left = {
-                    "grading_failed": len(
-                        [p for p in ungraded if p not in stale and p not in held]
-                    ),
-                    "stale": len(stale_left),
+                # next chunk (`edited_since`), and edited back, that chunk judges it.
+                stale_left = [p for p in ids if p in moved and _in(left, p)]
+                failed = {
+                    name: len([p for p in found if p not in moved and p not in held])
+                    for name, found in left.items()
                 }
-                for name, n in left.items():
+                for name, n in [*failed.items(), ("stale", len(stale_left))]:
                     if n or name == "grading_failed":  # the others named once they occur
                         counts[name] += n
                         run.add(name, n)
-            # How far it is, from the verdicts themselves: Try again and a run taken back count
-            # what earlier tries graded.
-            graded = await verdicts_store.graded_under(unit, slug, topic.version, papers)
-            moved = not (resuming or reached)
-            done_n = job["done"] + (len(ids) if moved else 0)
+            # How far it is, from the results themselves: Try again and a run taken back count
+            # what earlier tries judged.
+            graded = await _judged(unit, job, tree, papers)
+            onward = not (resuming or reached)
+            done_n = job["done"] + (len(ids) if onward else 0)
             merged = _merged(job, counts, graded)
             outstanding = list(dict.fromkeys([*deferred_after, *stale_left]))
             after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder, outstanding)
@@ -265,11 +364,11 @@ async def work(
         if reached:
             return Chunk("stopped", f"stopped at the ceiling after {graded} of {len(papers)}")
         return Chunk("more")
-    if deferred:  # the scope's other papers graded: those left alone wait for the night's grading
+    if deferred:  # the scope's other papers judged: those left alone wait for the night's grading
         return Chunk("waiting")
     if archive is None:  # nothing reads the full text: the passes stay the job's, for Run now
-        if left := await _open_passes(db, job):
-            return Chunk("stopped", f"stopped with {left} full-text passes left: no archive")
+        if left_n := await _open_passes(db, job):
+            return Chunk("stopped", f"stopped with {left_n} full-text passes left: no archive")
     else:
         # The passes count on the run as each commits; the job takes them from there, from
         # where its chunk began (`chunk_began`), so a chunk tried again after its progress was
@@ -284,12 +383,94 @@ async def work(
         if after is None:
             return Chunk("gone")
         if run.gateway.ceiling is not None and run.gateway.ceiling.reached:
-            left = await _open_passes(db, job)
-            return Chunk("stopped", f"stopped at the ceiling with {left} full-text passes left")
+            left_n = await _open_passes(db, job)
+            return Chunk("stopped", f"stopped at the ceiling with {left_n} full-text passes left")
         if await _open_passes(db, job):
             return Chunk("more" if fulltext.worked(done) else "waiting")
-    failed_n = job["counts"].get("grading_failed", 0) + counts["grading_failed"]
-    return Chunk("done", failed=failed_n)
+    return Chunk("done", failed=_failures(Counter(job["counts"]) + counts))
+
+
+def _in(left: dict[str, list[str]], paper_id: str) -> bool:
+    return any(paper_id in found for found in left.values())
+
+
+def _failures(counts: Counter[str]) -> str | None:
+    """Why a re-run whose judging is done failed, from its counts, or None."""
+    found = [
+        f"{what} failed on {counts[name]}"
+        for name, what in (
+            ("classification_failed", "classification"),
+            ("grading_failed", "grading"),
+        )
+        if counts[name]
+    ]
+    return "; ".join(found) or None
+
+
+async def _judge(
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    job: dict[str, Any],
+    tree: Taxonomy,
+    ids: list[str],
+) -> dict[str, Any]:
+    """Judge the chunk's papers through the step Services (D3), their results naming the job,
+    whose passes their settles queue and whose run counts them as each is recorded: the grade
+    step's, for the topic (a topic re-run); what a class re-run owes them (`steps.owed`), the
+    classifications and derivations first (`steps.reclassify`), then the gradings. Returns the
+    ladder after it and the papers left alone, by why (`steps.grade`)."""
+    scope = job["scope"]
+    if "class" not in scope:
+        topic = active_topic(tree, scope["topic"])
+        assert topic is not None  # the worker ends a re-run whose topic is not active
+        return await steps.grade(
+            db, config, run, ids=ids, topic=topic, ladder=job["ladder"], job=job["id"]
+        )
+    pin = steps.Pin.of(scope)
+    held = await steps.reclassify(db, config, run, ids, pin=pin, job=job["id"])
+    graded = await steps.grade(
+        db, config, run, ids=ids, pin=pin, ladder=job["ladder"], job=job["id"]
+    )
+    return graded | {k: list(dict.fromkeys([*held[k], *graded[k]])) for k in held}
+
+
+async def _unjudged(
+    unit: ReadUnit, job: dict[str, Any], tree: Taxonomy, ids: list[str]
+) -> dict[str, list[str]]:
+    """Those of `ids`, not dismissed, that the re-run has still to judge on their current text,
+    by the count their failure goes to: a topic re-run's with no verdict under the topic's
+    version (`grading_failed`); a class re-run's it still owes a classification or memberships
+    derived again (`classification_failed`), or gradings (`grading_failed`; `steps.owed`)."""
+    scope = job["scope"]
+    if "class" not in scope:
+        topic = active_topic(tree, scope["topic"])
+        assert topic is not None
+        found = await verdicts_store.ungraded_under(unit, topic.slug, topic.version, ids)
+        return {"grading_failed": found}
+    owed = await steps.owed(unit, tree, steps.Pin.of(scope), ids)
+    return {
+        "classification_failed": sorted([*owed.classify, *owed.rederive]),
+        "grading_failed": sorted({p for p, _ in owed.grade}),
+    }
+
+
+async def _moved(unit: ReadUnit, config: Config, job: dict[str, Any]) -> bool:
+    """Whether what a class re-run judges under moved from its pin, read under the taxonomy's
+    lock as its coverage is checked."""
+    live = await steps.live_fingerprint(unit, config.classification.thresholds)
+    return live != steps.Pin.of(job["scope"]).fingerprint
+
+
+async def _judged(unit: ReadUnit, job: dict[str, Any], tree: Taxonomy, papers: list[str]) -> int:
+    """How many of the re-run's papers it has judged: a topic re-run's graded under the topic's
+    version; a class re-run's it owes nothing (`steps.owed`)."""
+    scope = job["scope"]
+    if "class" not in scope:
+        topic = active_topic(tree, scope["topic"])
+        assert topic is not None
+        return await verdicts_store.graded_under(unit, topic.slug, topic.version, papers)
+    return len((await steps.owed(unit, tree, steps.Pin.of(scope), papers)).done)
 
 
 async def _night_grading(db: DatabaseGate) -> bool:

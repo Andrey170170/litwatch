@@ -719,6 +719,95 @@ section 6's leases).
   their chunk. The owner accepted this (2026-12-07) over consuming the queue at every change's start.
 - Gone with the inline settle: `word.settle_ties`, `word.settle_topic` and `store.word.topic_papers` (unused).
 
+**P5, as built** (where it differs from the choices above or adds to them):
+- The API, each a taxonomy edit under P4's flow (the taxonomy lock exclusive, its papers queued, `resorting` the
+  count): `PUT /settings/classes/{slug}` takes a class's name, description and threshold (`ClassIn`) and answers
+  `ClassSaved`; `POST /settings/taxonomy/import` takes the file as JSON (`{text}`), queues and answers `Imported` (what
+  changed, by slug, and whether the classes or the topics are in another order), leaving the settling to the
+  `settle` item, where the CLI's import still drains it; a problem with the file is a 422 with it. Both read the
+  file through `seeds.taxonomy_from_text`, which refuses a key given twice in one mapping, or in a mapping merged
+  into one, naming it (YAML would keep the last: a second `topics` would unfollow the first's); merge keys
+  (`<<: *defaults`) load as before, the keys beside them overriding the merged ones. `PUT /settings/topics/{slug}` with a `class` other than the slug moves the topic
+  (`Taxonomy.moving`): its place in the owner's order kept, the new class described by its subject, the old one
+  keeping its description and left unfollowed; 404 for a class not in the tree, 409 unless the topic is followed and
+  the new class followed by no other.
+- A followed class's description is its topic's subject, one text: a new description revises the topic too, the
+  class and the topic each validated as they are (a description too short for a subject is a 422); a rename or a
+  new threshold leaves the topic and its version as they were (`Taxonomy.editing`). A move builds the destination
+  class through the class's validation, its description the subject with whitespace collapsed, and the topic keeps
+  its subject as written (`Taxonomy.moving`).
+- The class re-run is a `rerun` job whose scope names a `class` in place of a topic, with what it judges under
+  (`jobs.steps.Pin`): the tree's `classes_version` (`taxonomy`), the rules memberships are derived under (`rules`,
+  `core.classification.rules_version`: the Focus topics whatever their status, their keywords, the configured
+  thresholds) and one fingerprint over every input of what it owes (`pin`, `core.taxonomy.judging_version`: those
+  two and every topic's slug, version and status, draft and paused included). It holds no weekly: only a topic
+  re-run keeps its topic's weekly waiting (`store.jobs.rerunning`, digests.md), so the weeklies of the topics under
+  the class are written as planned while it runs. Offered by `GET /jobs/reruns/offer?class=` and made by
+  `POST /jobs/reruns` with `class`; asked for again with the same pin, scopes and range, it is the one still open
+  (`open_rerun`, under the class's re-run lock), as a topic's is with its version. It waits (409) while its subtree
+  re-sorts. Its scopes: the labels and misses of the topics under it, the members of its subtree, the keyword
+  matches of the topic following it (none when none does), a date range.
+- What it still owes a paper is one rule (`steps.owed`, the owner's decision of 2026-12-07, option A of P5's second
+  review), which selects a chunk's work, counts its coverage and its progress (`graded`), and is checked again under
+  the paper's lock before each result is written. A paper, not dismissed, is owed while either holds: its current
+  text's newest classification is not under `taxonomy` (classified again against the whole tree,
+  `steps.reclassify`: one classified under it, then under another tree, then the tree back, is classified again),
+  or is and its memberships were not derived under `rules` (derived again from the stored answer, no call,
+  `classification.rederive`; one by hand, with no answer, has its keyword check alone redone), the rules each
+  classification's memberships came from recorded on it (`classifications.rules`, migration 0062); or a topic its
+  memberships reach (an active topic they lead to, or one a miss names, the class's own or any other; one held from
+  an earlier text only until it has a verdict on the current one, as the nightly's first pass takes it) has no
+  verdict on its current text under the topic's current version (`grading.reached`). Results are recorded once: a
+  classification once per tree (`classification.record(versioned=True)`), a derivation only while still owed, a
+  verdict once per topic version (`grading.record(versioned=True)`); a chunk tried again after its progress was lost
+  writes nothing twice. A failed call records nothing and is the job's (`classification_failed`,
+  `grading_failed`); each grading is a rung of its own, under the one ceiling. The offer's estimate is of the
+  classifications alone, and says the gradings share the ceiling.
+- Like a topic re-run under D3, it judges under one snapshot: while its judging remains, once the live fingerprint
+  moves from `pin` (a class edited, a topic edited, paused, made draft or active, a keyword added, the thresholds
+  configured otherwise), a paper is held back as stale as its results are recorded, the chunk's coverage counts its
+  papers stale, and the job fails before its next chunk (`reruns.STALE`, "the taxonomy was edited since; re-run it
+  from there"), so no two snapshots' results mix; a save after its judging is done lets it finish its text passes.
+  It ends failed, with Try again, when a classification or grading failed, as a topic re-run does. Try again on a
+  failed class re-run whose pin is no longer the tree's is not a move: its row's action is `offer`, which opens the
+  class's offer afresh under the row on Jobs, ticked with its scopes and dates, the owner seeing the new count and
+  ceiling (`POST /jobs/{id}/again` answers 409 for one, as it would fail at once); one whose class is gone offers
+  nothing and says so (`reruns.RETIRED`). A class retired while the judging remains fails the job so; once the
+  judging is done, the job finishes the text passes it queued, under its ceiling. A paper kept for after the
+  night still counts as judging left once the night has judged it, until the job's next chunk takes it: a
+  retirement or edit in between fails the job, and its passes run as ordinary work outside its ceiling. The owner
+  accepted this (2026-12-07): the same Briefs at the same cost, a small leak in the ceiling's bookkeeping. The night's deferral, D3's step Services and resume are as for a topic
+  re-run.
+- The Jobs listing gains `of` ("topic" or "class"), and a re-run's date range (`since`, `until`); a class re-run's
+  `topic` names its class, and the page calls it a Class re-run.
+- A class re-run prices `classify`'s routes too, whose calls are many: the price bound's statement
+  (`store.calls.charged_prices`) reads the evaluation runs once (an InitPlan) rather than once per call, which the
+  planner's guess of one call made a nested loop over `runs` (~2 s on production's data, V6; the class offer 6.5 s
+  to 4.3 s).
+- The web: a Taxonomy row is, beside its caret, one button that opens the class's editor in place under it (Save
+  once something changed and the API would take it, then the class's offer in Save's place, `RerunOffer` with
+  `of`); Import YAML as a file picked in the head, its result in the
+  toast; the topic editor's Class field, a choice of its own class and every class no topic follows, whose Save
+  takes no input while it is saved and then opens the new class's editor on the move's offer, from the topic the
+  API saved (history state `moved`); the first line "Saved. Re-sorting N
+  papers; …" after a move or a class's Save that queued papers; the re-sorting chip on a Taxonomy row whose class a
+  queued row names and on a topic's page when its class, one above it or one under it (whose standing it shows) is
+  named, red while `resort_failing`, the stats read every two seconds while anything re-sorts (the chip on a topic's
+  page from the status the app shares, `resortingQuery`); every taxonomy write (a class's or topic's Save, a move,
+  an import, the topics' order) goes through one helper (`taxonomyWritten`) that reads again at once everything a
+  paper's standing or rarity shows (Papers, topic pages, the topic list, a paper's page, the summary, the Digest's
+  views; reads in flight cancelled first, views shown refetched) and arms one watch mounted in the shell
+  (`useResortWatch`), so it outlives Settings: it reads the shared status every two seconds until a read begun
+  after the write finds the queue empty, then reads that set again, once even when the first read finds it empty
+  (a read that finds papers re-sorting arms it too, a topic page after a reload); where rows move, the paper in
+  view stays where it is (`Shelves`' anchor); a topic page whose topic is gone (moved, unfollowed) says so;
+  "re-run not run ›" in the topic editor's Save row while Jobs' Not run holds an offered re-run of the topic's
+  current version, linking to Jobs.
+- Views the app already loaded are refreshed by `taxonomyWritten` and the shell's watch as a stopgap; their
+  freshness while data changes underneath (a page's own status read, an import while the tree loads, Needs you after
+  a topic is retired, the failing chip on a former parent, the scroll anchor through an emptied shelf) is not A3's,
+  by the owner's decision of 2026-12-07, and goes to the backlog's "Live updates in the web app".
+
 ## Rolling back from P3
 
 The image before P3 runs no parent turns: its nightly is one item under the run lock, its job chunks one admission
@@ -844,3 +933,32 @@ The last must print 0; otherwise run the three again. The table and migration 00
 `serve` submits a `settle` item as it starts if anything is queued. The rehearsal (on a sandbox) queues a
 Field-sized edit under P4, stops `serve` mid-drain, runs the three commands, starts the image before, and upgrades
 again.
+
+## Rolling back from P5
+
+The image before P5 knows only topic re-runs: its jobs Worker reads a re-run's topic, so it would fail a class re-run
+at its first chunk, and its Jobs page could not list one (a re-run row without a topic). Every class re-run not
+discarded, whatever its state, is held out of its sight: discarded, the state it had kept in its scope (`held`), and
+the open item of its chunk ended. Its text passes stay its own, which the image before's full-text worker leaves
+alone, so they wait. With `serve` stopped, in one transaction:
+
+```sh
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P5',
+  ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false
+WHERE kind = 'job' AND state <> 'ended' AND key IN (
+  SELECT id::text FROM jobs WHERE kind = 'rerun' AND scope ? 'class' AND state <> 'discarded');
+UPDATE jobs SET scope = scope || jsonb_build_object('held', state), state = 'discarded', changed_at = now()
+WHERE kind = 'rerun' AND scope ? 'class' AND state <> 'discarded';
+COMMIT;
+SQL
+```
+
+No migration needs undoing: P5's one, `0062_classification_rules`, adds a nullable column (`classifications.rules`)
+that the image before neither writes nor reads; its classifications leave it null, which a class re-run derives
+again once, no call. On an upgrade again, `serve` gives each held class re-run back as it starts,
+before its sweeps (`store.jobs.unhold`): to the state it had, one running to the queue, whose chunk the jobs Worker's
+sweep submits; it goes on from what it recorded. The rehearsal (on a sandbox) makes a class re-run and runs a chunk of
+it, stops `serve`, runs the statement, starts the image before and opens Jobs, then upgrades again and sees the re-run
+go on.

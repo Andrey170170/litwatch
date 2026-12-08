@@ -310,6 +310,18 @@ async def test_the_cli_import_settles_what_it_queued_itself(seeded: Session, tmp
     assert await queued(seeded) == {}
 
 
+async def test_the_cli_import_refuses_a_key_given_twice_naming_it(
+    seeded: Session, tmp_path, monkeypatch
+):
+    """A second `topics` would replace the first, unfollowing its topics: refused, nothing saved."""
+    path = tmp_path / "taxonomy.yaml"
+    path.write_text(dump_taxonomy(AREA) + "topics: []\n")
+    ran = await command(seeded, tmp_path, monkeypatch, "taxonomy", "import", str(path))
+    assert ran.exit_code == 1
+    assert "the key 'topics' is given twice" in ran.output
+    assert await queued(seeded) == {}
+
+
 class _Recorded:
     """A unit that records the statements run in it, answering each with no rows."""
 

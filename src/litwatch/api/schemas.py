@@ -903,7 +903,10 @@ class Changes(BaseModel):
 
 # -- jobs ------------------------------------------------------------------------------------------
 
-JobAction = Literal["run", "tonight", "discard", "again"]
+# What the owner may do to a job on its row: a move (`JobMove`), or `offer`, a stale class
+# re-run's Try again, which opens a fresh offer of its class, scopes and dates in the page.
+JobMove = Literal["run", "tonight", "discard", "again"]
+JobAction = Literal["run", "tonight", "discard", "again", "offer"]
 
 
 class JobPaper(BaseModel):
@@ -915,7 +918,8 @@ RerunScope = Literal["labels", "members", "keywords", "range"]
 
 
 class JobTopic(BaseModel):
-    """A re-run's topic, and the revision of it the re-run was offered for."""
+    """A re-run's topic (a class re-run's class), and the revision of it the re-run was offered
+    for."""
 
     slug: str
     name: str
@@ -935,13 +939,17 @@ class Job(BaseModel):
     for (`pass_id`), read from its pass with the pass's state as a job's (awaiting text or ready
     is queued). `papers` and `done` say how far it got (a re-run's `graded` how many it graded);
     `cost` is what its runs spent so far, None before any and for a card, which runs on the
-    subscription. `at` is when it last changed state. A re-run has its topic, `scopes`, the
-    `estimate` it was offered with and its `ceiling`, a replay its estimate and ceiling;
+    subscription. `at` is when it last changed state. A re-run has its topic (`of` "class": a
+    class re-run, `topic` naming its class, `graded` how many it classified and graded),
+    `scopes` (a date range's first and last day, `since` and `until`), the `estimate` it was
+    offered with and its `ceiling`, a replay its estimate and ceiling;
     stopped by the ceiling, `error` says where. A digest written again has its `digest` and
     topic.
     `actions` are those its state allows: Run now, With tonight's run and Discard while it is
     not run; Try again once it failed, for a card only once it waits for the owner (a card that
-    failed fewer runs is tried again by the next nightly run)."""
+    failed fewer runs is tried again by the next nightly run); a failed class re-run's Try
+    again is `offer` once the taxonomy moved from what it judged under, none once its class is
+    gone, `error` then saying so."""
 
     key: str  # unique across jobs and cards
     kind: Literal["process", "rerun", "replay", "digest", "deep"]
@@ -950,8 +958,11 @@ class Job(BaseModel):
     state: JobState
     paper: JobPaper | None = None
     topic: JobTopic | None = None
+    of: Literal["topic", "class"] | None = None
     digest: JobDigest | None = None
     scopes: list[RerunScope] = []
+    since: date | None = None
+    until: date | None = None
     papers: int
     done: int
     graded: int | None = None
@@ -986,15 +997,18 @@ class RerunScopeRow(BaseModel):
 
 
 class RerunOffer(BaseModel):
-    """The re-run offer after a topic edit (DESIGN.md, the re-run offer): each scope with its
-    paper count and estimate; `papers` and `estimate` for the scopes chosen, a paper in two of
-    them counted once. `missing` are the roles with no calls to estimate by; `unpriced` the
-    models (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling`
-    is the one offered, in USD. `resorting`: papers of the topic's subtree still wait to settle
-    again after a taxonomy edit, so the counts are not final and the re-run is refused until
-    they have."""
+    """The re-run offer after a topic edit, or a class edit (`of` "class", `topic` naming the
+    class) (DESIGN.md, the re-run offer): each scope with its paper count and estimate;
+    `papers` and `estimate` for the scopes chosen, a paper in two of them counted once (a class
+    re-run's estimate is of classifying them again; the gradings that brings are not
+    estimated). `missing` are the roles with no calls to estimate by; `unpriced` the models
+    (`role: model`) with no price bound, whose calls a re-run does not send. `ceiling` is the
+    one offered, in USD. `resorting`: papers of the topic's or class's subtree still wait to
+    settle again after a taxonomy edit, so the counts are not final and the re-run is refused
+    until they have."""
 
     topic: JobTopic
+    of: Literal["topic", "class"] = "topic"
     rows: list[RerunScopeRow]
     papers: int
     estimate: float | None = None
@@ -1005,15 +1019,25 @@ class RerunOffer(BaseModel):
 
 
 class RerunIn(BaseModel):
-    """A re-run to start (`run`) or to keep under Not run: its topic, its scopes (the date
-    range's days in the schedule's zone, both included) and its ceiling in USD."""
+    """A re-run to start (`run`) or to keep under Not run: its topic, or its class (`class`,
+    a class re-run), one of the two; its scopes (the date range's days in the schedule's zone,
+    both included) and its ceiling in USD."""
 
-    topic: str
+    model_config = ConfigDict(populate_by_name=True)
+
+    topic: str | None = None
+    taxonomy_class: str | None = Field(default=None, alias="class")
     scopes: list[RerunScope] = Field(min_length=1)
     since: date | None = None
     until: date | None = None
     ceiling: float = Field(gt=0, allow_inf_nan=False)
     run: bool
+
+    @model_validator(mode="after")
+    def _one(self) -> RerunIn:
+        if (self.topic is None) == (self.taxonomy_class is None):
+            raise ValueError("name a topic or a class, one of the two")
+        return self
 
 
 class ReplayOffer(BaseModel):
