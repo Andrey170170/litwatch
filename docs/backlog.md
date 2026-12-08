@@ -13,8 +13,9 @@ it are merged. A note leaves `docs/notes/` once every item it holds is merged.
 
 The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)): V9 failed on its first
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
-(`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3, below,
-is planned ([`plans/a3-lanes.md`](plans/a3-lanes.md)); the build is next.
+(`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
+built ([`plans/a3-lanes.md`](plans/a3-lanes.md)): its seven stages deploy together, then one weekday night checks
+them (V7). "Live updates in the web app", below, is next.
 
 ## The rework
 
@@ -23,7 +24,8 @@ time. A0, the role checks and the baseline, was merged on 2026-11-10
 ([`plans/a0-rules-baseline.md`](plans/a0-rules-baseline.md)). A1, the Database gate, was built and deployed by
 2026-11-21 ([`plans/a1-database-gate.md`](plans/a1-database-gate.md)). A2, the Work gate, was built by 2026-11-28
 and checked on 2026-12-01 ([`plans/a2-work-gate.md`](plans/a2-work-gate.md)); what it deferred is below, under
-"Model gate hardening", "Work with more than one writer" and A4. Each milestone's shape goes in
+"Model gate hardening", "Work with more than one writer" and A4. A3, lanes and the Orchestrator, was built by
+2026-12-07 ([`plans/a3-lanes.md`](plans/a3-lanes.md)); the edges it accepted are under "Outside the rework". Each milestone's shape goes in
 `specs/architecture/`, its plan in `plans/`.
 
 ### Model gate hardening
@@ -63,31 +65,6 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   [`plans/model-gate-one-owner.md`](plans/model-gate-one-owner.md)), by indexes and behind the bookkeeping bound, so
   a step of ~1,100 calls still costs ~1,100 short units. The query takes an array of keys; merging a whole step's
   lookups into one waits until that volume shows (the slow-unit warning, A4's pool telemetry).
-
-### A3. Lanes and the Orchestrator
-
-Shaped ([`specs/architecture/a3-lanes.md`](specs/architecture/a3-lanes.md)) and planned
-([`plans/a3-lanes.md`](plans/a3-lanes.md)); drive next.
-
-- **Lanes in the pool.** One pool of 10 serves every Worker, the API, the Work gate's lease heartbeats and the
-  Model gate's bookkeeping. Since 2026-11-30 the bookkeeping takes at most a share of it, but nothing keeps
-  connections for heartbeats and requests: a step that holds many units at once can still make a heartbeat or a
-  page wait toward the 30 s pool timeout. Reserve a share for each, as the Work gate's lanes share work; the
-  download worker's process (A6) gets its own pool, within Postgres's connection limit
-  (`notes/v9-pool-exhaustion-2026-11-30.md`).
-- **Background Deep work beside a due nightly.** Since A2's P3, background Deep work (an automatic pass, a re-run's)
-  waits for the nightly once its fire is an item, but not in the moment between the fire falling due and the
-  scheduler submitting it (a retried submission widens it). A Deep pass started then holds the one `deep` admission,
-  up to an hour, beside that nightly and delays its Deep reads. Deep reads are off in production. Lanes give the
-  nightly its own share (found in A2 P3's review, and by Codex on #188).
-- **Weekly recap anchored on the daily's date:** choose a weekly's recap papers by the day of the daily that showed
-  them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no late paper
-  (A3 P3 review, 2026-12-06; accepted edge).
-- **A class re-run's kept papers once the night judged them:** a paper a class re-run kept for after the night
-  counts as judging left until its next chunk takes it, so a retirement or taxonomy edit in between fails the job
-  as stale and its queued passes run as ordinary work, outside its ceiling and its job. The clean fix keeps each
-  kept paper's obligations under the pin, and the move to the text passes, in the database (A3 P5 review,
-  2026-12-07; accepted edge).
 
 ### Live updates in the web app
 
@@ -219,6 +196,21 @@ Built between milestones, on whatever structure exists then.
   none, and a class re-run stopped at its ceiling having spent $0.15 of $0.50 (A3 P5's V6). Calls a stop cuts off
   with an unknown charge keep counting at what they reserved. Tighten the bounds (from recent spend per route, say)
   while keeping the ceiling a hard limit.
+
+- **Edges A3 accepted**, each rare, with its clean fix (the owner, 2026-12-06 and 2026-12-07):
+  - **Weekly recap anchored on the daily's date.** A paper first shown two or more weeks late, in a week whose
+    weekly was skipped or failed, can miss every weekly. Choose a weekly's recap papers by the day of the daily that
+    showed them (within 21 days of its Sunday) rather than by announcement, so a skipped or failed weekly loses no
+    late paper (P3's review).
+  - **A queued paper's other change takes the edit's attribution.** A change to a paper a taxonomy edit left in the
+    settle queue (the owner's word, a re-run's verdict, intake, Process) settles the edit's transition with its own,
+    under its own cause and job, so a Focus Brief the edit wanted can be a re-run's background pass. The papers end
+    settled as they would have. Settle a paper's queued row first, under the taxonomy's cause, at the start of every
+    change that reaches it (P4's review).
+  - **A class re-run's kept papers once the night judged them.** A paper a class re-run kept for after the night
+    counts as judging left until its next chunk takes it, so a retirement or taxonomy edit in between fails the job
+    as stale and its queued passes run as ordinary work, outside its ceiling and its job. Keep each kept paper's
+    obligations under the pin, and the move to the text passes, in the database (P5's review).
 
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").

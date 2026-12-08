@@ -2090,9 +2090,9 @@ async def failed_day(db: Session, w: Writer) -> int:
     return row["id"]
 
 
-async def test_a_failed_digest_written_again_queues_behind_the_digests_admission(db: Session, gate):
+async def test_a_failed_digest_written_again_queues_behind_the_digests_hold(db: Session, gate):
     """Write again queues a job instead of answering 409 while another writes digests (`litwatch
-    digests write`, the nightly's digests step: the `digests` admission); the worker writes the
+    digests write`, a nightly: the `digests` hold); the worker writes the
     digest once that one ends, and its Needs you item and its job settle together."""
     w = Writer()
     digest_id = await failed_day(db, w)
@@ -2100,9 +2100,11 @@ async def test_a_failed_digest_written_again_queues_behind_the_digests_admission
         quality = (await http.get("/api/settings/quality")).json()
         assert [d["id"] for d in quality["night"]["digests"]] == [digest_id]
         await db.execute(
-            "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until) "
-            "VALUES ('command:digests', 'held', 'digests', 'running', gen_random_uuid(), "
-            "now() + interval '1 hour')"
+            "WITH i AS (INSERT INTO work_items (kind, key, state, lease_token, lease_until) "
+            "VALUES ('command:digests', 'held', 'running', gen_random_uuid(), "
+            "now() + interval '1 hour') RETURNING id) "
+            "INSERT INTO work_holds (item_id, resource, exclusive) SELECT id, 'digests', true "
+            "FROM i"
         )
         asked = await http.post(f"/api/digests/{digest_id}/write")
         assert asked.status_code == 202
@@ -2111,7 +2113,7 @@ async def test_a_failed_digest_written_again_queues_behind_the_digests_admission
         # Asked again (a lost reply, a second click), the same job answers.
         again = (await http.post(f"/api/digests/{digest_id}/write")).json()
         assert again["job"]["id"] == body["job"]["id"]
-        # The admission is held: no chunk starts, and the job waits in the queue.
+        # `digests` is held: no chunk starts, and the job waits in the queue.
         assert await working.take(working.WorkGate(gate), [working.jobs_store.WORK]) is None
         jobs = (await http.get("/api/jobs")).json()
         [row] = jobs["running"]

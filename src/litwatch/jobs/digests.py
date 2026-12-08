@@ -54,7 +54,7 @@ async def again(
     db: DatabaseGate, run: ModelRun, digest_id: int, *, rules: word.Rules
 ) -> tuple[str, str | None]:
     """Write a failed digest of an active topic again now, over the papers due for it now, on
-    the job's run, under the `digests` admission its chunk holds: how its job ends, `done` once the
+    the job's run, under the `digests` hold its chunk takes: how its job ends, `done` once the
     digest is published (written now, or meanwhile by another run), else `failed` with why (the
     writer failed again, its topic is no longer active)."""
     async with db.read("digest again") as unit:

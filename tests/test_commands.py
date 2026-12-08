@@ -59,7 +59,7 @@ async def items(conn: Session, name: str) -> list[dict]:
 
 # A ping item `serve` stopped under, which a resumed submission goes on after.
 STOPPED_PING = WorkItem(
-    1, "command:ping", "k", "k", ItemState.ENDED, datetime.now(UTC), 1, error=queue.STOPPED
+    1, "command:ping", "k", ItemState.ENDED, datetime.now(UTC), 1, error=queue.STOPPED
 )
 
 
@@ -550,7 +550,7 @@ async def test_a_deep_limit_counts_the_jobs_ended_not_the_passes_awaiting_text(m
     monkeypatch.setattr(commands.deep_passes, "work", work)
     monkeypatch.setattr(commands.fulltext, "TICK_SECONDS", 0)
     s = commands.Serving(cast(Any, None), Config(), cast(Any, None), cast(Any, 1), cast(Any, 1))
-    item = WorkItem(1, "command:deep", "k", "deep", ItemState.RUNNING, datetime.now(UTC), 1,
+    item = WorkItem(1, "command:deep", "k", ItemState.RUNNING, datetime.now(UTC), 1,
                     {"limit": 1, "wait": 1})  # fmt: skip
     out = Out()
     await commands._deep(s, item, cast(Any, out))
@@ -614,7 +614,7 @@ def test_a_result_is_written_once_by_its_name_whatever_its_text(tmp_path):
 
     path, line = tmp_path / "brief.jsonl", '{"paper_id": "1", "cost": 0.2}'
     at = datetime.now(UTC)
-    one, other = (WorkItem(1, "command:briefs", k, k, ItemState.ENDED, at, 1) for k in "ab")
+    one, other = (WorkItem(1, "command:briefs", k, ItemState.ENDED, at, 1) for k in "ab")
     shown = cli._Shown()
     for item, result_id in ((one, 1), (one, 2), (one, 2), (other, 1)):  # `other`: rebuilt
         shown.show({"to": str(path), "line": line}, cli._result_name(item, result_id))

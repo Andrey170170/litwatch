@@ -779,7 +779,7 @@ async def test_a_step_wider_than_the_pool_queues_its_bookkeeping_and_leaves_the_
         asked = [asyncio.create_task(gw.ask("brief", ask(i))) for i in range(n)]
         try:
             await until(lambda: journal.slept >= 20)
-            worker = WorkItem(0, "test", "test", "test", ItemState.RUNNING, datetime.now(UTC), 1)
+            worker = WorkItem(0, "test", "test", ItemState.RUNNING, datetime.now(UTC), 1)
             with working(Work(worker)):
                 async with small.read("a worker's unit") as unit:
                     await unit.execute("SELECT 1")
@@ -2106,7 +2106,6 @@ def a_work_item(item_id: int) -> Work:
         id=item_id,
         kind="nightly",
         key=f"run {item_id}",
-        admission="x",
         state=ItemState.RUNNING,
         not_before=START,
         attempts=1,

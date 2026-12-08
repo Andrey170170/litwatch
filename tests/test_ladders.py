@@ -549,7 +549,7 @@ async def handled(conn: Session, db, tmp_path, todo_of):
         "spent": 0.0,
         "concurrency": 1,
     }
-    item = WorkItem(7, "command:ladders", "k", "k", ItemState.RUNNING, datetime.now(UTC), 2, scope)
+    item = WorkItem(7, "command:ladders", "k", ItemState.RUNNING, datetime.now(UTC), 2, scope)
     serving = commands.Serving(db, Config(), ModelGate(Models(), providers))
     try:
         result = await commands._ladders(serving, item, cast(Any, Written()))

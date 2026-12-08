@@ -64,6 +64,7 @@ from tests.working import (
     ended,
     nightly_run,
     nightly_workers,
+    rollback_from,
     served,
     serving,
     step,
@@ -127,17 +128,17 @@ async def test_serve_makes_an_earlier_images_open_nightlies_parents_before_any_i
     holding `nightly` and `digests`, as its class declares, the one never taken with no attempt
     counted."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, lasting, not_before) VALUES "
-        "('nightly', '2026-12-05T08:00:00+00:00', 'nightly', 'nightly', true, "
+        "INSERT INTO work_items (kind, key, lane, lasting, not_before) VALUES "
+        "('nightly', '2026-12-05T08:00:00+00:00', 'nightly', true, "
         "now() + interval '1 hour')"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, attempts, not_before) VALUES "
-        "('command:nightly', 'k', 'command:nightly', 'owner', 1, now() + interval '1 hour')"
+        "INSERT INTO work_items (kind, key, lane, attempts, not_before) VALUES "
+        "('command:nightly', 'k', 'owner', 1, now() + interval '1 hour')"
     )
     async with served(db, Config(), models=Scripted().gate(CONFIG)):
         found = await rows(
-            conn, "SELECT kind, turns, admission, lane, attempts FROM work_items "
+            conn, "SELECT kind, turns, lane, attempts FROM work_items "
             "WHERE kind IN ('nightly', 'command:nightly') ORDER BY id",
         )  # fmt: skip
         held = await rows(
@@ -147,8 +148,8 @@ async def test_serve_makes_an_earlier_images_open_nightlies_parents_before_any_i
             "GROUP BY w.id, w.kind ORDER BY w.id",
         )  # fmt: skip
     assert [tuple(r.values()) for r in found] == [
-        ("nightly", True, "nightly", "nightly", 0),
-        ("command:nightly", True, "nightly", "nightly", 0),
+        ("nightly", True, "nightly", 0),
+        ("command:nightly", True, "nightly", 0),
     ]
     assert [tuple(r.values()) for r in held] == [
         ("nightly", ["digests", "nightly"]), ("command:nightly", ["digests", "nightly"])
@@ -156,23 +157,29 @@ async def test_serve_makes_an_earlier_images_open_nightlies_parents_before_any_i
 
 
 async def test_serve_starts_afresh_two_nightlies_a_hard_stop_left_claimed(conn: Session, db):
-    """A fire and a CLI nightly, each claimed under its own admission by the image before P3
+    """A fire and a CLI nightly, each claimed under a hold of its own by the image before P3
     when `serve` was hard-stopped: made parents, both would hold `nightly` at once. Each goes
     back to pending, unclaimed, with no turn run nor run of its own, before it takes the shared
-    admission (review round 1, item 3)."""
+    hold (review round 1, item 3)."""
     for kind in ("nightly", "command:nightly"):
         await conn.execute(
-            "INSERT INTO work_items (kind, key, admission, lane, state, attempts, lease_token, "
-            "lease_until, not_before) VALUES (%s, 'k', %s, 'owner', 'running', 1, "
-            "gen_random_uuid(), now() - interval '1 minute', now() - interval '1 hour')",
+            "WITH i AS (INSERT INTO work_items (kind, key, lane, state, attempts, lease_token, "
+            "lease_until, not_before) VALUES (%s, 'k', 'owner', 'running', 1, "
+            "gen_random_uuid(), now() - interval '1 minute', now() - interval '1 hour') "
+            "RETURNING id) INSERT INTO work_holds (item_id, resource, exclusive) "
+            "SELECT id, %s, true FROM i",
             (kind, kind),
         )
     async with db.write("test: serve starts") as unit:
         assert await queue.earlier_nightlies(unit) == 2
     found = await rows(
-        conn, "SELECT state, attempts, admission, lease_token, run_id FROM work_items ORDER BY id"
-    )
-    assert [tuple(r.values()) for r in found] == [("pending", 0, "nightly", None, None)] * 2
+        conn, "SELECT w.state, w.attempts, w.lease_token, w.run_id, "
+        "array_agg(h.resource ORDER BY h.resource) AS held FROM work_items w "
+        "JOIN work_holds h ON h.item_id = w.id GROUP BY w.id ORDER BY w.id",
+    )  # fmt: skip
+    assert [tuple(r.values()) for r in found] == [
+        ("pending", 0, None, None, ["digests", "nightly"])
+    ] * 2
 
 
 async def test_serve_gives_open_rows_the_level_of_their_kind_and_priority(conn: Session, db):
@@ -181,10 +188,10 @@ async def test_serve_gives_open_rows_the_level_of_their_kind_and_priority(conn: 
     each stands at the level of its kind and priority (`core.work.level_of`), the re-run's
     chunk in the background's, the owner's Deep pass in the owner's, a fire in the nightly's."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, priority, work_class, level) VALUES "
-        "('job', '1', 'job', 'owner', 1, NULL, 0), "
-        "('deep', '2', 'deep', 'passes', 0, 'deep/automatic', 1), "
-        "('nightly', 'a fire', 'nightly', 'nightly', 0, NULL, 0)"
+        "INSERT INTO work_items (kind, key, lane, priority, work_class, level) VALUES "
+        "('job', '1', 'owner', 1, NULL, 0), "
+        "('deep', '2', 'passes', 0, 'deep/automatic', 1), "
+        "('nightly', 'a fire', 'nightly', 0, NULL, 0)"
     )
     async with db.write("test: as serve starts") as unit:
         await queue.relevel(unit)
@@ -387,8 +394,8 @@ def batching(writer: briefs.Writer) -> ModelGate:
 async def lane_full(conn: Session) -> None:
     """The passes lane's four slots taken by tries running normal calls."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until) "
-        "SELECT 'busy', n::text, 'busy:' || n, 'passes', 'running', gen_random_uuid(), "
+        "INSERT INTO work_items (kind, key, lane, state, lease_token, lease_until) "
+        "SELECT 'busy', n::text, 'passes', 'running', gen_random_uuid(), "
         "now() + interval '1 hour' FROM generate_series(1, 4) n"
     )
 
@@ -1266,7 +1273,7 @@ async def test_a_process_job_and_the_nightly_on_one_paper_record_one_result_and_
 
 async def test_job_chunks_go_to_their_kinds_lanes_and_none_takes_anothers_share(conn: Session, db):
     """A Process job's chunk and a digest's in the owner's lane, a re-run's and a replay's in
-    the background, each under its kind's admission; the background full, a re-run older than
+    the background, each under a hold of its kind's; the background full, a re-run older than
     a Process job waits and the Process job goes."""
     kinds = {"rerun": {"topic": "agents", "papers": []}, "process": {"papers": [A.id]},
              "digest": {"digest": 1}, "replay": {}}  # fmt: skip
@@ -1274,17 +1281,17 @@ async def test_job_chunks_go_to_their_kinds_lanes_and_none_takes_anothers_share(
         await in_write(conn, jobs_store.create, kind, scope, 1, "queued", ceiling=1.0)
     found = await rows(
         conn,
-        "SELECT j.kind, w.lane, w.admission FROM work_items w JOIN jobs j ON w.key = j.id::text "
-        "WHERE w.kind = %s",
+        "SELECT j.kind, w.lane, h.resource FROM work_items w JOIN jobs j ON w.key = j.id::text "
+        "JOIN work_holds h ON h.item_id = w.id AND h.exclusive WHERE w.kind = %s",
         jobs_store.WORK,
     )
-    assert {r["kind"]: (r["lane"], r["admission"]) for r in found} == {
+    assert {r["kind"]: (r["lane"], r["resource"]) for r in found} == {
         "process": ("owner", "job:process"), "digest": ("owner", "digests"),
         "rerun": ("background", "job:rerun"), "replay": ("background", "job:replay"),
     }  # fmt: skip
     await conn.execute(  # the background lane full
-        "INSERT INTO work_items (kind, key, admission, lane, state, lease_token, lease_until) "
-        "SELECT 'busy', n::text, 'busy:' || n, 'background', 'running', gen_random_uuid(), "
+        "INSERT INTO work_items (kind, key, lane, state, lease_token, lease_until) "
+        "SELECT 'busy', n::text, 'background', 'running', gen_random_uuid(), "
         "now() + interval '1 hour' FROM generate_series(1, 2) n"
     )
     taken = await take(WorkGate(db), [jobs_store.WORK])
@@ -1486,6 +1493,7 @@ async def test_migration_0060_run_again_routes_what_the_image_before_left_open(c
     running, successor = [
         await in_write(conn, jobs_store.create, "rerun", scope, 1, "queued") for _ in range(2)
     ]
+    await conn.execute(rollback_from("P6"))  # `admission` back, as the chain runs before this
     await conn.execute("UPDATE work_items SET lane = 'owner', admission = 'job' WHERE kind = 'job'")
     await conn.execute(
         "UPDATE work_items SET state = 'running', lease_token = gen_random_uuid(), "
@@ -1761,13 +1769,13 @@ async def test_a_takes_lookups_plan_with_indexes_while_a_night_batches(
     `fulltext_passes` with an index when sequential scans are off, among months of ended
     nightlies and steps."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at, turns, "
-        "lasting) SELECT 'nightly', 'fire ' || n, 'nightly', 'nightly', 'ended', 'done', now(), "
+        "INSERT INTO work_items (kind, key, lane, state, outcome, ended_at, turns, "
+        "lasting) SELECT 'nightly', 'fire ' || n, 'nightly', 'ended', 'done', now(), "
         "true, true FROM generate_series(1, 1500) n"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, state, outcome, ended_at, lasting, "
-        "parent_id) SELECT 'nightly:' || s, p.id || ':' || s, 'nightly:' || s, 'nightly', "
+        "INSERT INTO work_items (kind, key, lane, state, outcome, ended_at, lasting, "
+        "parent_id) SELECT 'nightly:' || s, p.id || ':' || s, 'nightly', "
         "'ended', 'done', now(), true, p.id FROM work_items p, "
         "unnest(ARRAY['intake', 'classify', 'grade']) s WHERE p.kind = 'nightly'"
     )
@@ -1820,13 +1828,10 @@ async def test_a_cancel_after_the_take_ends_the_nightly_with_no_step(conn: Sessi
 
 
 async def rolled_back(conn: Session) -> None:
-    """The plan's rollback step, its transaction the test's statement."""
-    from pathlib import Path  # noqa: PLC0415
-
-    plan = (Path(__file__).parents[1] / "docs/plans/a3-lanes.md").read_text()
-    rollback = plan.split("<<'SQL'\n", 1)[1].split("\nSQL\n", 1)[0]
-    statements = rollback.replace("BEGIN;\n", "").replace("COMMIT;", "")
-    await conn.execute(cast(LiteralString, statements))
+    """The plan's rollback past P3, as the chain back to the image before A3 runs it: P6's
+    statement, which gives items their `admission` again, then P3's."""
+    await conn.execute(rollback_from("P6"))
+    await conn.execute(rollback_from("P3"))
 
 
 async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, db):
@@ -1867,7 +1872,7 @@ async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, 
         conn, "SELECT * FROM work_items WHERE kind = 'nightly' AND state <> 'ended'"
     )
     assert (again["key"], again["state"], again["turns"], again["scope"]) == (
-        "a fire", "pending", False, {}
+        "a fire", "pending", False, {queue.EARLIER_ATTEMPT: True}
     )  # fmt: skip
     assert again["not_before"] <= datetime.now(UTC) and again["run_id"] is None
 
@@ -1940,8 +1945,8 @@ async def test_an_upgraded_fire_the_image_before_attempted_is_not_dropped_as_too
     fired = (datetime.now(UTC) - timedelta(hours=7)).replace(second=0, microsecond=0)
     for at, attempts in ((fired, 1), (fired - timedelta(days=1), 0)):
         await conn.execute(
-            "INSERT INTO work_items (kind, key, admission, lane, lasting, attempts, not_before) "
-            "VALUES ('nightly', %s, 'nightly', 'nightly', true, %s, %s)",
+            "INSERT INTO work_items (kind, key, lane, lasting, attempts, not_before) "
+            "VALUES ('nightly', %s, 'nightly', true, %s, %s)",
             (at.isoformat(), attempts, at),
         )
     async with db.write("test: serve starts") as unit:
@@ -1966,8 +1971,8 @@ async def test_with_the_schedule_off_an_upgraded_fire_the_image_before_started_g
     claim's check, as for a fire this image started (review round 2 of P3e, item 12)."""
     fired = (datetime.now(UTC) - timedelta(hours=1)).replace(second=0, microsecond=0)
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, lane, lasting, attempts, not_before) "
-        "VALUES ('nightly', %s, 'nightly', 'nightly', true, 1, %s)",
+        "INSERT INTO work_items (kind, key, lane, lasting, attempts, not_before) "
+        "VALUES ('nightly', %s, 'nightly', true, 1, %s)",
         (fired.isoformat(), fired),
     )
     async with db.write("test: serve starts") as unit:

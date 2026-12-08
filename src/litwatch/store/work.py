@@ -99,7 +99,7 @@ def tried_once(item: WorkItem) -> bool:
 
 
 _COLUMNS = (
-    "id, kind, key, admission, state, not_before, attempts, scope, lease_token, lease_until, "
+    "id, kind, key, state, not_before, attempts, scope, lease_token, lease_until, "
     "outcome, error, priority, result, cancel_asked, level, parent_id, turns, run_id, batch_until"
 )
 # An item whose key is taken: open, or lasting. As the unique index `work_items_key` says.
@@ -125,7 +125,7 @@ _KEPT: LiteralString = "resubmitted = turns AND resubmitted"
 # the rest.
 # The started nightly `{n}` (an alias of `work_items`): a parent run in turns, claimed once and not
 # ended; at most one, as each holds `nightly` from its first claim to its end. Found by the
-# started parents' index (`work_items_turns`).
+# started parents' index (`work_items_started`).
 _NIGHTLY_KINDS: LiteralString = "'nightly', 'command:nightly'"
 assert sorted(NIGHTLIES) == sorted(k.strip("' ") for k in _NIGHTLY_KINDS.split(","))
 
@@ -142,13 +142,8 @@ NEEDS: dict[LiteralString, LiteralString] = {}
 
 def _holds_of(item: LiteralString) -> LiteralString:
     """What the item of id `item` (an SQL expression) holds while it runs, as rows (resource,
-    exclusive): its `work_holds` rows, or, with none, its admission, exclusive (an item written
-    before declared work, or by the image before it after a rollback)."""
-    return (
-        f"SELECT h.resource, h.exclusive FROM work_holds h WHERE h.item_id = {item} "
-        f"UNION ALL SELECT i.admission, true FROM work_items i WHERE i.id = {item} "
-        f"AND NOT EXISTS (SELECT 1 FROM work_holds h WHERE h.item_id = {item})"
-    )
+    exclusive): its `work_holds` rows."""
+    return f"SELECT h.resource, h.exclusive FROM work_holds h WHERE h.item_id = {item}"
 
 
 # The holds in force, as rows `active` (id, resource, exclusive), for a query that admits (`WITH
@@ -156,10 +151,12 @@ def _holds_of(item: LiteralString) -> LiteralString:
 # claim to its end, between its turns too. The items are found by partial indexes over running
 # items and started parents, their holds by item, once per query, and a candidate's holds are
 # looked up in them by resource (`_admitted`): a claim costs what is held now, never the history
-# of what was, nor a comparison of each pending item with each running one.
+# of what was, nor a comparison of each pending item with each running one. `OFFSET 0` keeps the
+# holds looked up item by item: flattened into a join, the planner may read every hold ever
+# written instead (P26).
 _ACTIVE: LiteralString = (
     "active AS MATERIALIZED (SELECT r.id, o.resource, o.exclusive FROM work_items r, "
-    f"LATERAL ({_holds_of('r.id')}) o "
+    f"LATERAL ({_holds_of('r.id')} OFFSET 0) o "
     "WHERE r.state = 'running' OR (r.turns AND r.state <> 'ended' AND r.attempts > 0))"
 )
 # What a query that admits reads (`WITH {_WITH} ...`): the holds in force, and the started
@@ -252,7 +249,6 @@ def _item(row: dict[str, Any]) -> WorkItem:
         id=row["id"],
         kind=row["kind"],
         key=row["key"],
-        admission=row["admission"],
         state=ItemState(row["state"]),
         not_before=row["not_before"],
         attempts=row["attempts"],
@@ -294,14 +290,13 @@ async def _hold(
         )
 
 
-def _declaration(work: WorkClass, key: str) -> tuple[Declaration, dict[str, Any]]:
-    """The declaration of `work`, and the columns an item of `key` of it is written with."""
+def _declaration(work: WorkClass) -> tuple[Declaration, dict[str, Any]]:
+    """The declaration of `work`, and the columns an item of it is written with."""
     declaration = declared(work)
     if unknown := sorted(set(declaration.needs) - set(NEEDS)):
         raise UndeclaredWorkError(f"{work} needs {', '.join(unknown)}, which no condition names")
     return declaration, {
         "class": str(work),
-        "admission": declaration.admission(work.kind, key),
         "lane": declaration.lane,
         "level": declaration.level,
         "priority": declaration.priority,
@@ -310,15 +305,15 @@ def _declaration(work: WorkClass, key: str) -> tuple[Declaration, dict[str, Any]
 
 
 async def _declare(unit: WriteUnit, item_id: int, work: WorkClass, key: str) -> WorkItem:
-    """Make the pending item of `key` one of class `work`: its lane, level, priority, needs,
-    admission and holds as `work` declares them. A resubmission that changes its class (the
-    owner's request of an automatic pass): a batch deadline its earlier take gave it, kept as it
-    was taken back (`batch_until`), goes, so its next take decides afresh as its class."""
-    declaration, columns = _declaration(work, key)
+    """Make the pending item of `key` one of class `work`: its lane, level, priority, needs and
+    holds as `work` declares them. A resubmission that changes its class (the owner's request
+    of an automatic pass): a batch deadline its earlier take gave it, kept as it was taken back
+    (`batch_until`), goes, so its next take decides afresh as its class."""
+    declaration, columns = _declaration(work)
     row = await (
         await unit.execute(
             "UPDATE work_items SET work_class = %(class)s, wanted_class = NULL, "
-            "batch_until = NULL, admission = %(admission)s, lane = %(lane)s, level = %(level)s, "
+            "batch_until = NULL, lane = %(lane)s, level = %(level)s, "
             f"priority = %(priority)s, needs = %(needs)s WHERE id = %(id)s RETURNING {_COLUMNS}",
             columns | {"id": item_id},
         )
@@ -345,15 +340,9 @@ async def _wanted(
         return None
 
 
-def _effective(declaration: Declaration, work: WorkClass, key: str) -> dict[str, Mode]:
-    """What an item of `key` of `work` holds as admission reads it (`_holds_of`): what its class
-    declares, or, declaring nothing, its admission, exclusive."""
-    return declaration.held(key) or {declaration.admission(work.kind, key): Mode.EXCLUSIVE}
-
-
 async def _conflict(unit: WriteUnit, item: int, held: Mapping[str, Mode]) -> str | None:
-    """A resource the item `item` holds, as admission reads it (`_holds_of`), in a mode that
-    conflicts with `held`: exclusive on either side. None when there is none."""
+    """A resource the item `item` holds (`_holds_of`) in a mode that conflicts with `held`:
+    exclusive on either side. None when there is none."""
     row = await (
         await unit.execute(
             f"SELECT c.resource FROM ({_holds_of('%(item)s')}) c "
@@ -369,22 +358,18 @@ async def _conflict(unit: WriteUnit, item: int, held: Mapping[str, Mode]) -> str
     return None if row is None else row["resource"]
 
 
-async def _check_parent(
-    unit: WriteUnit, parent: int, declaration: Declaration, work: WorkClass, key: str
-) -> None:
-    """A child of `key` holds nothing its parent holds in a conflicting mode, both as admission
-    reads them (`_holds_of`): the parent holds it from its first claim to its end, so the child
-    would wait for it forever (`ValueError`)."""
-    if found := await _conflict(unit, parent, _effective(declaration, work, key)):
+async def _check_parent(unit: WriteUnit, parent: int, held: Mapping[str, Mode]) -> None:
+    """A child holding `held` holds nothing its parent holds in a conflicting mode: the parent
+    holds it from its first claim to its end, so the child would wait for it forever
+    (`ValueError`)."""
+    if found := await _conflict(unit, parent, held):
         raise ValueError(f"a child of item {parent} would hold {found}, which it holds")
 
 
-async def _check_children(
-    unit: WriteUnit, parent: int, declaration: Declaration, work: WorkClass, key: str
-) -> None:
-    """A parent not yet started that takes a new class holds nothing its open children hold in
-    a conflicting mode, as `_check_parent` keeps a new child from it (`ValueError`)."""
-    held = _effective(declaration, work, key)
+async def _check_children(unit: WriteUnit, parent: int, held: Mapping[str, Mode]) -> None:
+    """A parent not yet started that takes a new class, holding `held`, holds nothing its open
+    children hold in a conflicting mode, as `_check_parent` keeps a new child from it
+    (`ValueError`)."""
     rows = await (
         await unit.execute(
             "SELECT id FROM work_items WHERE parent_id = %s AND state <> 'ended' ORDER BY id",
@@ -437,7 +422,7 @@ async def submit(
     does not wait for a unit fenced on the item, which holds it `FOR KEY SHARE`: the item's own
     unit may submit its key, as a delivery arranging its next turn does, and a submitter holding
     a paper lock that unit waits for does not deadlock with it."""
-    declaration, columns = _declaration(work, key)
+    declaration, columns = _declaration(work)
     params = columns | {
         "kind": work.kind,
         "key": key,
@@ -460,13 +445,13 @@ async def submit(
         ).fetchone()
         if row is None:
             if parent is not None:
-                await _check_parent(unit, parent, declaration, work, key)
+                await _check_parent(unit, parent, declaration.held(key))
             inserted = await (
                 await unit.execute(
-                    "INSERT INTO work_items (kind, key, scope, not_before, admission, lane, "
+                    "INSERT INTO work_items (kind, key, scope, not_before, lane, "
                     "lasting, priority, level, needs, work_class, parent_id, turns) "
                     "VALUES (%(kind)s, %(key)s, %(scope)s, "
-                    "COALESCE(%(at)s::timestamptz, now()), %(admission)s, %(lane)s, "
+                    "COALESCE(%(at)s::timestamptz, now()), %(lane)s, "
                     "%(lasting)s, %(priority)s, %(level)s, %(needs)s, %(class)s, %(parent)s, "
                     f"%(turns)s) ON CONFLICT (kind, key) WHERE {_TAKEN} DO NOTHING "
                     f"RETURNING {_COLUMNS}",
@@ -483,9 +468,9 @@ async def submit(
         urgent = declaration.order < (row["level"], row["priority"])
         started = row["turns"] and row["attempts"] > 0
         if urgent and row["parent_id"] is not None:
-            await _check_parent(unit, row["parent_id"], declaration, work, key)
+            await _check_parent(unit, row["parent_id"], declaration.held(key))
         if urgent and row["turns"] and not started:
-            await _check_children(unit, row["id"], declaration, work, key)
+            await _check_children(unit, row["id"], declaration.held(key))
         if row["state"] == "pending" and not started:
             found = _item(row)
             if urgent:
@@ -618,11 +603,11 @@ EARLIER_ATTEMPT = "earlier_attempt"
 async def earlier_nightlies(unit: WriteUnit) -> int:
     """Make the open nightly items an image before A3's P3 submitted (`turns` false: a fire, the
     CLI's) parents run in turns, of the class this image declares for them (its lane, level,
-    admission and holds), before any is served: on upgrade, and after a rollback and an upgrade
-    again. Each starts afresh, pending with no turn run, no claim and no run of its own, due
-    now if a stop left it running: it holds what it holds from its first claim, so two the image
-    before left claimed under their own admissions never hold the shared one at once
-    (`work_items_admitted`). One the image before had taken keeps that in its scope
+    and holds), before any is served: on upgrade, and after a rollback and an upgrade again.
+    Each starts afresh, pending with no turn run, no claim and no run of its own, due now if a
+    stop left it running: it holds what it holds from its first claim, so two the image before
+    left claimed under holds of their own (a fire's `nightly`, a CLI nightly's own) never hold
+    `nightly` at once. One the image before had taken keeps that in its scope
     (`EARLIER_ATTEMPT`), so a fire it started is not dropped as too late for its catch-up, nor
     for the schedule turned off since (`jobs.scheduler.unserved`, `end_unstarted`). Returns how
     many it changed."""
@@ -646,7 +631,7 @@ async def earlier_nightlies(unit: WriteUnit) -> int:
 async def night_grading(unit: ReadUnit) -> bool:
     """Whether a nightly has started and not yet ended its grade step: what it is still due to
     grade, it grades (`jobs.steps.grade`, which leaves those papers alone in a re-run). Read by
-    the started parents' index (`work_items_turns`)."""
+    the started parents' index (`work_items_started`)."""
     row = await (
         await unit.execute(
             "SELECT EXISTS (SELECT 1 FROM work_items n WHERE n.kind = ANY(%(nightlies)s) "
@@ -958,8 +943,8 @@ async def end(
     if held["resubmitted"]:
         successor = await (
             await unit.execute(
-                "INSERT INTO work_items (kind, key, scope, admission, lane, not_before, priority, "
-                "level, needs, work_class, parent_id, turns) SELECT kind, key, scope, admission, "
+                "INSERT INTO work_items (kind, key, scope, lane, not_before, priority, "
+                "level, needs, work_class, parent_id, turns) SELECT kind, key, scope, "
                 "lane, CASE WHEN turns THEN COALESCE(wanted_at, now()) ELSE not_before END, "
                 "priority, level, needs, work_class, parent_id, turns "
                 "FROM work_items WHERE id = %s RETURNING id",

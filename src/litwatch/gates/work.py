@@ -294,20 +294,15 @@ class WorkGate:
         """Lease the next item of `kinds` that is due and admitted, if any, with a time on the
         event loop's clock no later than its lease's start: the lease runs from it. Its Worker,
         if `Admitting`, keeps what it decides in the same unit, so it commits with the claim."""
-        try:
-            async with self._write("take") as unit:
-                claimed = await queue.take(unit, kinds, self.lease, self._keys)
-                if claimed is None:
-                    return None
-                since = asyncio.get_running_loop().time()
-                item = await queue.stamp(unit, claimed, self.lease)
-                if isinstance(worker := workers.get(item.kind), Admitting):
-                    item = await worker.admitted(unit, item)
-                return item, since
-        except psycopg.errors.UniqueViolation:
-            # One of the same admission was claimed past the claim lock (an image before
-            # declared work); its settling wakes us.
-            return None
+        async with self._write("take") as unit:
+            claimed = await queue.take(unit, kinds, self.lease, self._keys)
+            if claimed is None:
+                return None
+            since = asyncio.get_running_loop().time()
+            item = await queue.stamp(unit, claimed, self.lease)
+            if isinstance(worker := workers.get(item.kind), Admitting):
+                item = await worker.admitted(unit, item)
+            return item, since
 
     async def _unwound(self) -> None:
         """Wait for the renewals cut off at their lease's end (`_heartbeat`) to unwind."""

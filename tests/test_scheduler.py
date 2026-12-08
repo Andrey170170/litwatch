@@ -120,7 +120,7 @@ def schedule(nightly: str, publications: str = QUIET.publications):
 
 
 ITEM = WorkItem(  # the scheduler's own item, which it does not read
-    id=0, kind=scheduler.SCHEDULE, key=scheduler.SCHEDULE, admission=scheduler.SCHEDULE,
+    id=0, kind=scheduler.SCHEDULE, key=scheduler.SCHEDULE,
     state=ItemState.RUNNING, not_before=DAY, attempts=1,
 )  # fmt: skip
 
@@ -189,7 +189,7 @@ async def test_the_next_fire_is_submitted_ahead_due_at_its_time(conn: Session, d
     await scheduler.ScheduleWorker(db, config)(ITEM)
     ahead = scheduler.next_fire(config.schedule.nightly, datetime.now(ZONE))
     (item,) = await items_of(conn, "nightly", scheduler.fire_key(ahead))
-    assert (item["state"], item["turns"], item["admission"]) == ("pending", True, "nightly")
+    assert (item["state"], item["turns"]) == ("pending", True)
     assert item["not_before"] == ahead
 
 
@@ -280,7 +280,7 @@ async def test_the_scheduler_that_fails_looks_again_rather_than_ends_its_item(db
 @pytest.mark.parametrize("why", ["off", "late", "changed"])
 async def test_a_fire_no_longer_due_ends_unrun(conn: Session, db, why):
     """A fire's item that its first turn finds the schedule off for (a killed `serve` left it,
-    and any `serve` takes it: it does not hold its admission), past `CATCH_UP`, or no longer a
+    and any `serve` takes it: it holds nothing yet), past `CATCH_UP`, or no longer a
     fire of the schedule's expression, ends opening no run."""
     config = schedule(daily(timedelta(minutes=2)))
     fired = scheduler.last_fire(config.schedule.nightly, datetime.now(ZONE))
@@ -463,7 +463,7 @@ async def test_serve_stopping_mid_nightly_leaves_it_to_go_on_at_the_next_serve(
     given back, and the nightly waits between its turns, its run open (the parent's, across
     restarts). The next `serve`, the schedule turned off meanwhile too, goes on from the
     classify step, without redoing the steps that ended: one run, closed once without an
-    error, and the `nightly` admission not left held."""
+    error, and `nightly` not left held."""
     await settling.save_tree(conn, TREE)
     a = paper("2610.00001", title="Probes for hidden steps", abstract="Linear probes.")
     await in_write(conn, papers_store.upsert, [a])

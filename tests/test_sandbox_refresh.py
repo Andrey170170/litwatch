@@ -21,16 +21,16 @@ async def test_a_production_copy_keeps_no_live_command_state(conn: Session):
     are."""
     await conn.execute("INSERT INTO workers (name, kinds) VALUES ('prod:1', '{command:ping}')")
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state) VALUES "
-        "('command:digests', 'a', 'a', 'pending'), ('fulltext', '1', 'fulltext:1', 'pending')"
+        "INSERT INTO work_items (kind, key, state) VALUES "
+        "('command:digests', 'a', 'pending'), ('fulltext', '1', 'pending')"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until) "
-        "VALUES ('command:ping', 'b', 'b', 'running', gen_random_uuid(), now() + interval '1h')"
+        "INSERT INTO work_items (kind, key, state, lease_token, lease_until) "
+        "VALUES ('command:ping', 'b', 'running', gen_random_uuid(), now() + interval '1h')"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, outcome) "
-        "VALUES ('command:ping', 'd', 'd', 'ended', 'done')"
+        "INSERT INTO work_items (kind, key, state, outcome) "
+        "VALUES ('command:ping', 'd', 'ended', 'done')"
     )
     for statement in cleanup():
         await conn.execute(statement)

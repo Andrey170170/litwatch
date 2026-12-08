@@ -186,8 +186,8 @@ async def started(conn: Session, kind: str, *args: Any, alive: bool = False, **k
     run_id = await in_write(conn, runs.start, kind, *args, **kwargs)
     if alive:
         await conn.execute(
-            "WITH i AS (INSERT INTO work_items (kind, key, admission, state, lease_token, "
-            "lease_until) VALUES ('test', %(key)s, %(key)s, 'running', gen_random_uuid(), "
+            "WITH i AS (INSERT INTO work_items (kind, key, state, lease_token, "
+            "lease_until) VALUES ('test', %(key)s, 'running', gen_random_uuid(), "
             "now() + interval '1 hour') RETURNING id, lease_token) "
             "UPDATE runs SET (work_id, lease_token) = (SELECT id, lease_token FROM i) "
             "WHERE id = %(run)s",

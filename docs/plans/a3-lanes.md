@@ -206,7 +206,7 @@ Found in a survey of the code at 3a68a63e:
     them and grades them once the night's grade step has ended, unless the night gave them a verdict under the
     topic's version. It may grade a paper the night's digests take; their newer verdict is the owner's to see.
   - **`admission` stays, still written, until P6:** the item's first exclusive hold, so the image before P7 runs on a
-    rollback as it does now. P6 drops it with the other columns kept for rollback.
+    rollback as it does now. P6 drops it with the other columns kept for rollback (migration 0063; "P6, as built").
   - **Owner Deep requests need nothing at the Model gate:** their model calls are made by the deep service, and they
     already run in the owner lane.
   - **No job run is evicted while one of its chunks is active** (`OPEN_MOST`), so a failing chunk's run stays open
@@ -371,7 +371,9 @@ Today's holds are all exclusive, as admissions are; shared holds are there for t
     - P7: nothing to hand over; `admission` is still written, so the previous image admits as before, and an item
       it writes with no hold rows holds its `admission` on re-upgrade;
     - P4: the settle queue is drained before switching;
-    - P5: pending class re-runs are kept from the old topic-only Worker.
+    - P5: pending class re-runs are kept from the old topic-only Worker;
+    - P6: `admission` and its indexes are added back and migration 0063 forgotten, so the upgrade again drops them;
+      the whole chain back to the image before A3 is "Rolling back A3 to the image before".
 - **R4. Owner work beside the night slows the night.** Owner calls are normal calls that share provider limits with
   the night's normal calls; only its batches don't compete. V4 times a Process job during the sandbox nightly. If the
   night's normal calls stall, the fix is a per-lane share of provider concurrency, recorded in the backlog and not
@@ -808,6 +810,25 @@ section 6's leases).
   a topic is retired, the failing chip on a former parent, the scroll anchor through an emptied shelf) is not A3's,
   by the owner's decision of 2026-12-07, and goes to the backlog's "Live updates in the web app".
 
+**P6, as built:**
+- Holds alone admit work. Migration 0063 drops `work_items.admission`, and with it `work_items_admitted` (one running
+  item per admission) and `work_items_turns`; the started parents, whose holds every claim reads, are found by a
+  plain partial index, `work_items_started`. Before the drop, 0063 gives each open item with no hold rows its
+  admission as its hold, exclusive, which is what admission read for such an item until then (`_holds_of`'s
+  fallback). An item now holds its `work_holds` rows and nothing else: a class declaring no hold (a CLI command's,
+  the digests step) holds nothing, where it held its `kind:key`, which no other item could hold. Gone with it:
+  `Declaration.admission`, `WorkItem.admission`, the fallback in `store.work._holds_of` and in the check of a child
+  against its parent, and the Work gate's catch of a unique violation on a claim (`gates.work`). The holds of each
+  holder are read item by item (`_ACTIVE`, an `OFFSET 0` fence): without the fallback's `UNION ALL` the planner
+  flattened the lookup into a hash join over every hold ever written (P26; `test_a_claim_walks_…`).
+- Kept, as the first upgrade from the image before A3 and every upgrade again after a rollback read them:
+  `store.work.earlier_nightlies` and `EARLIER_ATTEMPT`, `relevel` and `core.work.level_of`'s classless rows,
+  `store.fulltext.take_back` of an image before's batching claims, `attempt_at`'s claims without one,
+  `store.jobs.unhold`, `lane` defaulting to `owner` and `level` to 0, migration 0060 run again. None can go while
+  the rollback to the image before A3 is kept, and 0063's conversion leans on the column the rollback adds back.
+- The rollback: "Rolling back from P6" and "Rolling back A3 to the image before", below, which also carries P1's
+  statements, kept until now with the drive's notes.
+
 ## Rolling back from P3
 
 The image before P3 runs no parent turns: its nightly is one item under the run lock, its job chunks one admission
@@ -858,7 +879,9 @@ WHERE state <> 'ended' AND (kind LIKE 'nightly:%' OR kind LIKE 'command:%');
 -- id, so a second rollback frees it too). One submitted ahead the image before's scheduler submits again at its
 -- time. One started is submitted again here, under its own key, due now, as the image before's plain item (its
 -- class, lane and admission `nightly`, its hold that admission): its run closed unserved above, the image
--- before's fire runs it, whose scheduler would not, its catch-up (six hours) over.
+-- before's fire runs it, whose scheduler would not, its catch-up (six hours) over. Its scope says it was attempted
+-- (`earlier_attempt`, which the image before ignores), so an upgrade again before the image before takes it still
+-- runs it past the catch-up.
 WITH ended AS (
   UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P3',
     ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false,
@@ -868,7 +891,8 @@ WITH ended AS (
 again AS (
   INSERT INTO work_items (kind, key, scope, work_class, admission, lane, not_before, priority, level, lasting,
                           turns)
-  SELECT kind, left(key, length(key) - length(' (P3 ' || id || ')')), '{}', work_class, 'nightly', lane, now(),
+  SELECT kind, left(key, length(key) - length(' (P3 ' || id || ')')), '{"earlier_attempt": true}', work_class,
+    'nightly', lane, now(),
     priority, level, lasting, false
   FROM ended WHERE attempts > 0
   RETURNING id)
@@ -890,8 +914,10 @@ INSERT INTO work_holds (item_id, resource, exclusive)
 SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
 -- A re-run with papers P3 left to a night or found stale (`jobs.deferred`), which the image before does not read: its cursor goes
 -- back to the start of its scope and the list and its failure total are cleared, so its re-run grades again what has
--- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh.
-UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed' WHERE deferred <> '[]';
+-- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh. A topic re-run
+-- only: a class re-run is held from the image before ("Rolling back from P5") and keeps its place for the upgrade again.
+UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed'
+WHERE deferred <> '[]' AND NOT scope ? 'class';
 COMMIT;
 SQL
 ```
@@ -962,3 +988,81 @@ before its sweeps (`store.jobs.unhold`): to the state it had, one running to the
 sweep submits; it goes on from what it recorded. The rehearsal (on a sandbox) makes a class re-run and runs a chunk of
 it, stops `serve`, runs the statement, starts the image before and opens Jobs, then upgrades again and sees the re-run
 go on.
+
+## Rolling back from P6
+
+The image before P6 writes and reads `work_items.admission` (an item's first exclusive hold, or its kind and key
+when it holds none), and its two unique indexes, which migration 0063 dropped. With `serve` stopped, and no
+`litwatch` command run with P6's image afterward (each applies the migrations, which would drop the column again),
+in one transaction: the column back, filled as that image fills it, its indexes, and 0063 forgotten, so the upgrade
+again applies it:
+
+```sh
+dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+ALTER TABLE work_items ADD COLUMN admission text;
+-- Each item's first exclusive hold, as declared (a nightly's `nightly` before its `digests`), or its kind and key.
+UPDATE work_items w SET admission = coalesce(
+  (SELECT h.resource FROM work_holds h WHERE h.item_id = w.id AND h.exclusive
+   ORDER BY h.resource = 'digests', h.resource LIMIT 1),
+  w.kind || ':' || w.key);
+ALTER TABLE work_items ALTER COLUMN admission SET NOT NULL;
+CREATE UNIQUE INDEX work_items_admitted ON work_items (admission) WHERE state = 'running';
+CREATE UNIQUE INDEX work_items_turns ON work_items (admission) WHERE turns AND state <> 'ended' AND attempts > 0;
+DELETE FROM schema_migrations WHERE version = 63;
+COMMIT;
+SQL
+```
+
+`work_items_started` stays; older images do not read it, and 0063 makes it only if it is missing. On the upgrade
+again, 0063 gives every open item that has no hold rows (the image before P7 writes none) its admission as its
+hold, exclusive, as the image before P6 read such an item, then drops the column.
+
+## Rolling back A3 to the image before
+
+A3's stages deploy together onto the image before A3 (1ee61c2c), so rolling back A3 returns to that image. With
+`serve` stopped and no CLI command running, in this order:
+
+1. **P4's three commands** ("Rolling back from P4"), the drain with the stack's current image: before P6's
+   statement, since `taxonomy settle` applies the migrations.
+2. **P6's statement**: `admission` and its indexes back, 0063 forgotten.
+3. **P5's statement**: the class re-runs held.
+4. **P3's statement**, which writes `admission` and so comes after P6's: the night's items handed over, job chunks
+   and Deep passes in the owner lane.
+5. **P1's statement**: the text passes' items back on the image before's four slots, the running ones given back
+   first, as two running in one slot would break its one running item per admission:
+
+   ```sh
+   dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 -1 <<'SQL'
+   UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL,
+     not_before = LEAST(not_before, now()), resubmitted = false
+   WHERE kind = 'fulltext' AND state = 'running';
+   UPDATE work_items SET admission = 'fulltext:' || (key::bigint % 4) WHERE kind = 'fulltext' AND state <> 'ended';
+   SQL
+   ```
+
+P2 and P7 need nothing: P2's parents are P3's nightlies, which P3's statement ends; the image before ignores P7's
+holds, levels and needs, and P6's statement gave every item its admission back. Then start the image before.
+
+Upgrading again, with its `serve` stopped:
+
+1. P1's statement for the upgrade: open items back in their lanes, and each text pass's item admitted by its pass:
+
+   ```sh
+   dc exec -T litwatch-db psql -U litwatch -d litwatch -v ON_ERROR_STOP=1 -1 <<'SQL'
+   UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL,
+     not_before = LEAST(not_before, now()), resubmitted = false
+   WHERE kind = 'fulltext' AND state = 'running';
+   UPDATE work_items SET lane = CASE WHEN kind = 'nightly' THEN 'nightly' WHEN kind = 'fulltext' THEN 'passes'
+     WHEN kind = 'deliver' THEN 'deliveries' ELSE lane END WHERE state <> 'ended';
+   UPDATE work_items SET admission = 'fulltext:' || key WHERE kind = 'fulltext' AND state <> 'ended';
+   SQL
+   ```
+
+2. Migration 0060 run again ("Rolling back from P3").
+3. Start P6's image. It applies 0063 again (the image before's items hold their admission, and the column goes),
+   and as it starts makes the image before's nightlies parents, re-levels every open item, gives the held class
+   re-runs back, and settles anything queued.
+
+The rehearsal (on a migrated production copy) leaves a settle chunk queued and a class re-run unfinished under P6,
+runs this chain, starts the image before and opens its Jobs, Settings and today's run, then upgrades again.

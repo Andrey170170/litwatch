@@ -2,7 +2,7 @@
 Its children are submitted once; fan-in wakes it in the unit that ends the last child of its
 current wait, two at once included; each release is recorded and replayed; a failed child lets
 it go on; a kill at any turn boundary loses or repeats nothing; its run reads alive between
-turns; and it holds its admission across turns while its children run. On real Postgres; where
+turns; and it holds what it holds across turns while its children run. On real Postgres; where
 two sessions meet, a test waits on what Postgres shows, never on time alone."""
 
 import asyncio
@@ -185,14 +185,14 @@ async def submit_parent(
     db: DatabaseGate,
     key: str = "1",
     *,
-    admission: str | None = None,
+    holds: str | None = None,
     priority: int = 0,
     lane: Lane | None = None,
     **kwargs: Any,
 ) -> WorkItem:
-    """Submit a parent of a test class that holds `admission` (by default its kind) exclusive,
+    """Submit a parent of a test class that holds `holds` (by default its kind) exclusive,
     at `priority`, in `lane` (by default the owner's)."""
-    work = declared(PARENT, holds=admission, priority=priority, lane=lane)
+    work = declared(PARENT, holds=holds, priority=priority, lane=lane)
     async with db.write("submit a parent") as unit:
         return await queue.submit(unit, work, key, turns=True, **kwargs)
 
@@ -518,11 +518,11 @@ async def test_a_parents_run_reads_alive_between_turns(conn: Session, db):
     assert not await alive(conn)
 
 
-async def test_a_parent_holding_its_admission_across_turns_blocks_a_second_while_its_children_run(
+async def test_a_parent_keeping_its_holds_across_turns_blocks_a_second_while_its_children_run(
     conn: Session, db, monkeypatch
 ):
-    """Two parents of one admission in the nightly lane (capacity one), the second more urgent:
-    the first, once started, holds the admission between its turns and through a restart, so
+    """Two parents of one hold in the nightly lane (capacity one), the second more urgent:
+    the first, once started, holds it between its turns and through a restart, so
     its child runs in the lane and the second waits until the first has ended. A parent
     between turns takes no room in its lane."""
     nightly_child = declared(A, lane=Lane.NIGHTLY)
@@ -532,9 +532,9 @@ async def test_a_parent_holding_its_admission_across_turns_blocks_a_second_while
 
     gate = WorkGate(db, lease=SHORT)
     kinds = [PARENT, A]
-    first = await submit_parent(db, "first", admission="nightly", lane=Lane.NIGHTLY)
+    first = await submit_parent(db, "first", holds="nightly", lane=Lane.NIGHTLY)
     await turn(gate, one_step)
-    second = await submit_parent(db, "second", admission="nightly", priority=-1, lane=Lane.NIGHTLY)
+    second = await submit_parent(db, "second", holds="nightly", priority=-1, lane=Lane.NIGHTLY)
     child = await take(gate, kinds)
     assert child is not None and child.kind == A
     assert await take(gate, kinds) is None  # the lane is full; the second is held back anyway
@@ -574,13 +574,13 @@ async def test_turns_read_by_their_indexes(conn: Session, db, monkeypatch):
     reads by an index (P26), planned with sequential scans off on a table of mostly ended
     items, some of them children."""
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, outcome, ended_at) "
-        "SELECT 'fulltext', n::text, 'fulltext:' || n, 'ended', 'done', now() "
+        "INSERT INTO work_items (kind, key, state, outcome, ended_at) "
+        "SELECT 'fulltext', n::text, 'ended', 'done', now() "
         "FROM generate_series(1, 3000) n"
     )
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, outcome, ended_at, parent_id) "
-        "SELECT 'test:old', n::text, 'test:old', 'ended', 'done', now(), 1 "
+        "INSERT INTO work_items (kind, key, state, outcome, ended_at, parent_id) "
+        "SELECT 'test:old', n::text, 'ended', 'done', now(), 1 "
         "FROM generate_series(1, 300) n"
     )
     await conn.execute("ANALYZE work_items")
@@ -773,7 +773,7 @@ async def test_a_parent_resubmitted_while_its_turn_runs_keeps_turns_in_its_succe
     conn: Session, db
 ):
     """A parent asked for again while a turn runs ends as itself, and its successor runs in
-    turns too: it holds its admission between turns as the parent did."""
+    turns too: it holds what it holds between turns as the parent did."""
     gate = WorkGate(db)
     parent = await submit_parent(db)
     taken = await take(gate, [PARENT])
@@ -1005,15 +1005,15 @@ async def test_a_turn_failing_retryably_is_given_back_without_its_finish(conn: S
     assert await (await conn.execute("SELECT id FROM runs")).fetchall() == []
 
 
-async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_its_admission(
+async def test_a_claim_racing_a_parents_first_turn_fails_once_that_parent_holds_its_resource(
     conn: Session, db
 ):
     """Another process claims parent `first` and, in the same transaction, sends it back to
     pending, as its first turn does; this claim waits for the claim lock, then finds what
     `first` holds held, between its turns, and claims nothing."""
     gate = WorkGate(db)
-    first = await submit_parent(db, "first", admission="once")
-    second = await submit_parent(db, "second", admission="once")
+    first = await submit_parent(db, "first", holds="once")
+    second = await submit_parent(db, "second", holds="once")
     async with await sibling(conn) as other:
         async with other.transaction():
             peers = await queue.take(staged(other), [PARENT], SHORT)
@@ -1034,7 +1034,7 @@ async def test_a_pending_parent_made_more_urgent_takes_no_hold_its_children_hold
     """A parent not yet started has a child attached holding `r`; resubmitted under a class
     that would hold `r` too, it is refused, as a new child holding what its parent holds is: one
     of the two would wait for the other forever."""
-    parent = await submit_parent(db, admission="p")
+    parent = await submit_parent(db, holds="p")
     async with db.write("a child") as unit:
         await queue.submit(unit, declared(A, holds="r"), "c", parent=parent.id)
     with pytest.raises(ValueError, match="its child"):
@@ -1065,13 +1065,3 @@ async def test_a_started_parents_resubmission_keeps_its_own_time_for_its_success
         )
     ).fetchone()
     assert row is not None and row["not_before"] == later
-
-
-async def test_a_child_declaring_no_hold_is_checked_by_the_admission_it_holds(conn: Session, db):
-    """A child whose class declares no hold holds its `kind:key` admission as it is claimed
-    (`store.work._holds_of`): one whose parent holds that resource is refused at submission,
-    compared by what it holds, not by what it declares."""
-    parent = await submit_parent(db, admission=f"{A}:c")
-    with pytest.raises(ValueError, match="which it holds"):
-        async with db.write("a child") as unit:
-            await queue.submit(unit, declared(A, holds=()), "c", parent=parent.id)

@@ -278,7 +278,14 @@ async def test_each_event_wakes_its_integrations_delivery_as_it_commits(conn: Se
         await until(delivered, "the events are delivered, and the turn ends")
     assert rec.seen == ids
     found = await turns(conn, rec.name)
-    assert all(t["admission"] == f"deliver:{rec.name}" for t in found)
+    held = await (
+        await conn.execute(
+            "SELECT DISTINCT h.resource, h.exclusive FROM work_holds h JOIN work_items w "
+            "ON w.id = h.item_id WHERE w.kind = %s AND w.key = %s",
+            (outbox.DELIVERY, rec.name),
+        )
+    ).fetchall()
+    assert [tuple(h.values()) for h in held] == [(f"deliver:{rec.name}", True)]
     assert {t["state"] for t in found} == {"ended"}  # nothing left: no turn waits
 
 
@@ -697,9 +704,9 @@ async def test_serve_delivers_its_own_turns_and_ends_and_wakes_none_of_the_other
         ("leased", "+ interval '1 hour'"),
     ):
         await conn.execute(
-            "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until, "
-            f"attempts) VALUES (%s, %s, %s, 'running', gen_random_uuid(), now() {lease}, 1)",
-            (outbox.DELIVERY, name, f"deliver:{name}"),
+            "INSERT INTO work_items (kind, key, state, lease_token, lease_until, "
+            f"attempts) VALUES (%s, %s, 'running', gen_random_uuid(), now() {lease}, 1)",
+            (outbox.DELIVERY, name),
         )
     await in_write(conn, queue.submit, DELIVERY, deep.name)
     ids = await emit(conn, events.PAPER_SAVED)
@@ -738,10 +745,10 @@ async def test_a_turn_no_one_serves_ends_once_its_lease_lapses(conn: Session):
     """The take-back of a process that serves deliveries for some integrations alone leaves the
     running turn of another while its lease holds, and ends it failed once it lapses. Another
     kind served for some keys alone keeps the items of the others."""
-    await conn.execute("INSERT INTO work_items (kind, key, admission) VALUES ('other', 'x', 'x')")
+    await conn.execute("INSERT INTO work_items (kind, key) VALUES ('other', 'x')")
     await conn.execute(
-        "INSERT INTO work_items (kind, key, admission, state, lease_token, lease_until, "
-        "attempts) VALUES (%s, 'gone', 'deliver:gone', 'running', gen_random_uuid(), "
+        "INSERT INTO work_items (kind, key, state, lease_token, lease_until, "
+        "attempts) VALUES (%s, 'gone', 'running', gen_random_uuid(), "
         "now() + interval '1 hour', 1)",
         (outbox.DELIVERY,),
     )
