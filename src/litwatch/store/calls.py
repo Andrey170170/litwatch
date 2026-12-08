@@ -45,10 +45,11 @@ EVAL = "eval"  # an evaluation run's kind: its calls say nothing to the status d
 # estimates read only these (docs/plans/a2-work-gate.md); an evaluation's journal reads all.
 _NOT_EVAL = f"NOT EXISTS (SELECT 1 FROM runs e WHERE e.id = run_id AND e.kind = '{EVAL}')"
 _READ = f"(%(any)s OR {_NOT_EVAL})"
-# The same, with the evaluation runs read once (an InitPlan) instead of once per call: for a scan
-# over a model's every call, whose count the planner cannot estimate from `usage` (it guesses
-# one, and walks `runs` for each of 39k calls, ~2 s on production's data, A3 P5's V6). A lookup
-# that stops at its first rows keeps `_NOT_EVAL`, which is cheaper there.
+# The same (every call has a run: `inference_calls.run_id` is NOT NULL), with the evaluation
+# runs read once (an InitPlan) instead of once per call: for a scan over a model's every call,
+# whose count the planner cannot estimate from `usage` (it guesses one, and walks `runs` for
+# each of 39k calls, ~2 s on production's data, A3 P5's V6). A lookup that stops at its first
+# rows keeps `_NOT_EVAL`, which is cheaper there.
 _NOT_EVAL_ALL = f"run_id <> ALL (ARRAY(SELECT id FROM runs WHERE kind = '{EVAL}'))"
 GATE = "model gate"  # the system attribution the journal's units run under
 
