@@ -1,6 +1,6 @@
 # A3. Lanes and the Orchestrator
 
-Status (2026-12-07): **built** ([`plans/a3-lanes.md`](../../plans/a3-lanes.md)), its seven stages merged; deployed together, then checked over one weekday night (V7). This is milestone A3 of [the architecture](../architecture.md):
+Status (2026-12-07): **built** ([`plans/a3-lanes.md`](../../plans/a3-lanes.md)), its seven stages merged; not yet deployed. They deploy together, then one weekday night checks them (V7). This is milestone A3 of [the architecture](../architecture.md):
 the run lock goes, the Work gate admits work by lane, the nightly becomes an Orchestrator of steps, and a taxonomy
 edit commits at once and settles its papers again as work. Decisions from the shaping talk of 2026-11-28 to
 2026-12-04 (Q1–Q14).

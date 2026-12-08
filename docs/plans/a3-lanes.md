@@ -879,7 +879,9 @@ WHERE state <> 'ended' AND (kind LIKE 'nightly:%' OR kind LIKE 'command:%');
 -- id, so a second rollback frees it too). One submitted ahead the image before's scheduler submits again at its
 -- time. One started is submitted again here, under its own key, due now, as the image before's plain item (its
 -- class, lane and admission `nightly`, its hold that admission): its run closed unserved above, the image
--- before's fire runs it, whose scheduler would not, its catch-up (six hours) over.
+-- before's fire runs it, whose scheduler would not, its catch-up (six hours) over. Its scope says it was attempted
+-- (`earlier_attempt`, which the image before ignores), so an upgrade again before the image before takes it still
+-- runs it past the catch-up.
 WITH ended AS (
   UPDATE work_items SET state = 'ended', outcome = 'failed', error = 'rolled back to the image before P3',
     ended_at = now(), lease_token = NULL, lease_until = NULL, resubmitted = false,
@@ -889,7 +891,8 @@ WITH ended AS (
 again AS (
   INSERT INTO work_items (kind, key, scope, work_class, admission, lane, not_before, priority, level, lasting,
                           turns)
-  SELECT kind, left(key, length(key) - length(' (P3 ' || id || ')')), '{}', work_class, 'nightly', lane, now(),
+  SELECT kind, left(key, length(key) - length(' (P3 ' || id || ')')), '{"earlier_attempt": true}', work_class,
+    'nightly', lane, now(),
     priority, level, lasting, false
   FROM ended WHERE attempts > 0
   RETURNING id)
@@ -911,8 +914,10 @@ INSERT INTO work_holds (item_id, resource, exclusive)
 SELECT id, 'job', true FROM work_items WHERE kind = 'job' AND state <> 'ended';
 -- A re-run with papers P3 left to a night or found stale (`jobs.deferred`), which the image before does not read: its cursor goes
 -- back to the start of its scope and the list and its failure total are cleared, so its re-run grades again what has
--- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh.
-UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed' WHERE deferred <> '[]';
+-- no verdict under the topic's version (one graded since skipped), a failure among them counted afresh. A topic re-run
+-- only: a class re-run is held from the image before ("Rolling back from P5") and keeps its place for the upgrade again.
+UPDATE jobs SET done = 0, deferred = '[]', counts = counts - 'grading_failed'
+WHERE deferred <> '[]' AND NOT scope ? 'class';
 COMMIT;
 SQL
 ```
