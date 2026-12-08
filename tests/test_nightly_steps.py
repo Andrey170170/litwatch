@@ -1872,7 +1872,7 @@ async def test_the_rollback_folds_the_nights_counts_into_its_run(conn: Session, 
         conn, "SELECT * FROM work_items WHERE kind = 'nightly' AND state <> 'ended'"
     )
     assert (again["key"], again["state"], again["turns"], again["scope"]) == (
-        "a fire", "pending", False, {}
+        "a fire", "pending", False, {queue.EARLIER_ATTEMPT: True}
     )  # fmt: skip
     assert again["not_before"] <= datetime.now(UTC) and again["run_id"] is None
 
