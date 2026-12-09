@@ -152,11 +152,11 @@ Its own project on top of A6: the labelled query set and goals first, then work 
 
 ### Live updates in the web app
 
-Next once the rework is done, after A7 (the owner, 2026-12-09; first set for right after A3 on 2026-12-07);
-needs shaping first. The web app shows what it last read: data that changes under it (the nightly, re-runs,
-Process jobs, Deep reads, a taxonomy edit's settling) shows only once a page is read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll for
-particular changes (the Digest while the nightly runs); there is no general way for the app to learn what changed.
-Make the app update itself as data changes:
+Next once the rework is done, after A7 (the owner, 2026-12-09; first set for right after A3 on 2026-12-07); needs
+shaping first. The web app shows what it last read: data that changes under it (the nightly, re-runs, Process jobs,
+Deep reads, a taxonomy edit's settling) shows only once a page is read again, often after a reload. Each save keeps
+its own list of reads to refresh, and a few pages poll for particular changes (the Digest while the nightly runs);
+there is no general way for the app to learn what changed. Make the app update itself as data changes:
 
 - **The backend says what changed.** Pipeline steps already write their events to the outbox in the same
   transaction as their data. Serve them to the web app as a stream (server-sent events). Shaping lists the writes
