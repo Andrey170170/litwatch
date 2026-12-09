@@ -1076,9 +1076,10 @@ copy, twice). What follows is the deploy and the night.
 - **Deploy.** 2026-12-07 21:31 MT, every stage at once at b372c8a1, after a `pg_dump`, inside a maintenance window.
   Migrations 0057–0063 applied with no warning or error; status healthy; the 02:00 fire pending with the nightly's
   and the digests' holds.
-- **V7: passed.** Tuesday 2026-12-08, checked read-only. The live writes V7 names (a Process job, a Write again sent
-  during the night, the edit to the largest Field) were left out by the owner's decision of 2026-12-07: V3 to V5
-  showed each on production copies, and a live write risks the night it checks.
+- **V7: passed on its night checks; its live writes waived.** Tuesday 2026-12-08, checked read-only. The live
+  writes V7 names (a Process job, a Write again sent during the night, the edit to the largest Field) were waived by
+  the owner's decision of 2026-12-07, not run: V3 to V5 showed each on production copies, and a live write risks the
+  night it checks.
   - Run 445, 02:00 to 02:30 MT: 30 minutes, against 34 to 56 for the week's other nights. 1,497 papers in, 1,593
     analysed, 1,634 graded; $2.87, and the night's text passes $6.23 in 115 full-text runs, 113 of 114 batched at
     last week's cost per call.
@@ -1089,4 +1090,4 @@ copy, twice). What follows is the deploy and the night.
   - No stuck items: no expired lease, no parent without its children, the settle queue empty, no open job, and the
     next 02:00 fire queued.
 
-A3 is done: built by 2026-12-07, deployed that evening, and checked on production's night of 2026-12-08 (V7).
+A3 is done: built by 2026-12-07, deployed that evening, and checked on production's night of 2026-12-08 (V7, its live writes waived).
