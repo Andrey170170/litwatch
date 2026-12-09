@@ -49,6 +49,7 @@ dev = [
     "ty==0.0.107",
 ]
 pdf = [
+    "pymupdf>=1.28.2",
     "pymupdf4llm>=1.28.2",
 ]
 
@@ -96,8 +97,6 @@ optional_dependencies_dev_groups = ["dev"]
 [tool.deptry.per_rule_ignores]
 # psycopg_pool comes with the declared psycopg[pool] extra, which deptry does not read.
 DEP003 = ["psycopg_pool"]
-# pymupdf comes with pymupdf4llm in the pdf extra, imported only on the optional PDF fallback path.
-DEP001 = ["pymupdf"]
 
 [tool.importlinter]
 root_package = "litwatch"
