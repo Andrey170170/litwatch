@@ -1066,3 +1066,28 @@ Upgrading again, with its `serve` stopped:
 
 The rehearsal (on a migrated production copy) leaves a settle chunk queued and a class re-run unfinished under P6,
 runs this chain, starts the image before and opens its Jobs, Settings and today's run, then upgrades again.
+
+## Evidence
+
+Each stage's PR holds its evidence in full: P1 #204 (V1, V8), P2 #205 (V2), P7 #207 (V9), P3 #210 (V3, V4), P4 #211
+(V5), P5 #212 (V6), P6 #213 (the rollback chain to the image before A3, 1ee61c2c, rehearsed on a migrated production
+copy, twice). What follows is the deploy and the night.
+
+- **Deploy.** 2026-12-07 21:31 MT, every stage at once at b372c8a1, after a `pg_dump`, inside a maintenance window.
+  Migrations 0057–0063 applied with no warning or error; status healthy; the 02:00 fire pending with the nightly's
+  and the digests' holds.
+- **V7: passed on its night checks; its live writes waived.** Tuesday 2026-12-08, checked read-only. The live
+  writes V7 names (a Process job, a Write again sent during the night, the edit to the largest Field) were waived by
+  the owner's decision of 2026-12-07, not run: V3 to V5 showed each on production copies, and a live write risks the
+  night it checks.
+  - Run 445, 02:00 to 02:30 MT: 30 minutes, against 34 to 56 for the week's other nights. 1,497 papers in, 1,593
+    analysed, 1,634 graded; $2.87, and the night's text passes $6.23 in 115 full-text runs, 113 of 114 batched at
+    last week's cost per call.
+  - Steps: intake 3.5 min, classify 1.5, analyse 9.5, grade 5.5; the passes dispatched in a second; the digests'
+    wait ended at 02:28, and the 5 dailies were written at 02:30. All 4 picks have Briefs (02:22–02:24).
+  - Logs, 11 hours from the deploy: no pool, fence, lease, claim or gate error. Four release-link finds failed (the
+    finder's model provider returned 503; the usual rate is 2 to 4 a day) and three calls were refused.
+  - No stuck items: no expired lease, no parent without its children, the settle queue empty, no open job, and the
+    next 02:00 fire queued.
+
+A3 is done: built by 2026-12-07, deployed that evening, and checked on production's night of 2026-12-08 (V7, its live writes waived).
