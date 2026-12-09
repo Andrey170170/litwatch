@@ -63,8 +63,10 @@ CARD = {
 
 @pytest.fixture
 async def world(conn: Session):
+    """P, saved by the owner: only their hand puts a paper in the library."""
     await settling.save_tree(conn, TREE)
     await in_write(conn, papers_store.upsert, [P])
+    await settling.toggle(conn, P.id, Hand.SAVE)
     return conn
 
 
@@ -398,11 +400,12 @@ async def test_an_item_is_found_past_the_first_page_of_matches(world: Session, d
     assert await in_read(conn, state.zotero_item, P.id) == "THEITEM1"
 
 
-async def test_a_paper_never_in_the_library_gets_no_item(world: Session, db):
+async def test_a_paper_not_in_the_library_gets_no_item_whatever_its_grade(world: Session, db):
     conn, fake = world, FakeZotero()
+    await settling.toggle(conn, P.id, Hand.UNSAVE)
     z = zotero(fake)
     await start(db, z)
-    await grade(conn, "adjacent")
+    await grade(conn, "must_read")
     await run(db, z)
     assert fake.items == {} and fake.calls == []
 

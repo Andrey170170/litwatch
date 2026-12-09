@@ -102,11 +102,9 @@ async def test_a_focus_topic_is_graded_by_both_labs_and_the_more_inclusive_fit_s
         "escalated": False,
         "one_lab": False,
     }
-    # The verdict settles the paper in the same run: its effective grade, rarity and library.
+    # The verdict settles the paper in the same run: its effective grade and rarity.
     (g,) = await rows(conn, "SELECT * FROM effective_grades WHERE paper_id = %s", B.id)
     assert (g["fit"], g["grade"], g["rarity"]) == ("central", "must_read", "epic")
-    (saved,) = await rows(conn, "SELECT saved FROM library WHERE paper_id = %s", B.id)
-    assert saved["saved"] is True
     # Subject for every topic, the rubric for a Focus topic.
     asked = next(u for u in models.users if u.startswith("Topic: ") and B.title in u)
     assert FAITH.subject in asked and FAITH.rubric in asked
@@ -470,8 +468,6 @@ WINDOW = (date(2026, 10, 1), date(2026, 10, 14))
 async def assert_settled_on_solid(conn: Session) -> None:
     (g,) = await rows(conn, "SELECT * FROM effective_grades WHERE paper_id = %s", B.id)
     assert g["grade"] == "relevant"  # the new text has no Weight yet: solid
-    (saved,) = await rows(conn, "SELECT saved FROM library WHERE paper_id = %s", B.id)
-    assert saved["saved"] is True
 
 
 async def test_a_rewrite_read_in_settles_the_paper_on_solid(conn: Session, db, models):

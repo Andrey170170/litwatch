@@ -359,7 +359,7 @@ it. Opening the reasons of a lit thumb also offers Clear. Nothing is recorded un
 
 **Acknowledgement.** The result shows in place, so most actions say nothing more. A toast appears only for what the
 page cannot show: a copy (BibTeX, the arXiv id), Process, a miss report, and a reaction that writes the owner's word
-on a Focus topic, together with taking such a reaction back ("Marked not on CoT faithfulness; it leaves the library",
+on a Focus topic, together with taking such a reaction back ("Marked not on CoT faithfulness",
 "Mark on CoT faithfulness taken back"). The toast is short, on the surface colour with a 1 px yellow edge and a cut
 corner, centred under the main column on the desktop and just above the bottom bar on the phone, and gone after about
 2.5 s.

@@ -101,7 +101,9 @@ Numbers are the first spec's (`docs/v1/SPEC.md` at e6940ea, section 9). Status s
     ceilings on re-runs and backfills.
 51. **The library.** Focus papers at relevant or above are saved automatically; everything else by hand. Zotero's
     "Tier 1" and "Tier 2" collections become "Must read" and "Relevant" when Zotero is switched on after the
-    switch (decision 66).
+    switch (decision 66). Amended 2026-12-09 by the owner: nothing is saved automatically, so the library is a
+    deliberate list; the automatic saves made until then were cleared. Grades still drive Deep cards, kept PDFs and
+    the Notion export.
 52. **Order of work.** The core is redesigned before the switch, in two passes: this spec, then the UI sketches and
     design; no code until both are merged. 0.14 stays production meanwhile.
 

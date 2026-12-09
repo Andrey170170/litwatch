@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.api import create_app
 from litwatch.config import Config
-from litwatch.core import Cause, Fit, Opinion, Verdict
+from litwatch.core import Cause, Fit, Opinion, Reaction, ReactionReason, ReactionValue, Verdict
 from litwatch.feedback import word
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
@@ -72,21 +72,28 @@ async def test_a_topic_edit_applies_forward_and_a_depth_change_settles_its_paper
             opinions={},
         ),
     )  # fmt: skip
-    assert (await settling.settle(conn, P.id, cause=Cause.VERDICT)).saved
+    await settling.settle(conn, P.id, cause=Cause.VERDICT)
+    # A wrong-topic thumb speaks at Focus only: graded none there, relevant at Area.
+    wrong = Reaction(
+        paper_id=P.id, topic=FAITH.slug, value=ReactionValue.DOWN,
+        reason=ReactionReason.WRONG_TOPIC,
+    )  # fmt: skip
+    await settling.react(conn, wrong)
     area = body | {"depth": "area", "rubric": None}
     saved = await client.put(f"/api/settings/topics/{FAITH.slug}", json=area)
-    # Saved at once, its paper queued to re-sort: still in the library until it settles.
+    # Saved at once, its paper queued to re-sort: graded as at Focus until it settles.
     assert saved.status_code == 200 and saved.json()["resorting"] == 1
 
-    async def in_library() -> bool:
-        return (await (await conn.execute("SELECT saved FROM library")).fetchone())["saved"]
+    async def at_focus() -> bool:
+        query = "SELECT grade FROM effective_grades WHERE topic = %s"
+        return (await (await conn.execute(query, (FAITH.slug,))).fetchone())["grade"] == "none"
 
     async def resorting() -> dict:
         return (await client.get("/api/settings/taxonomy/stats")).json()["resorting"]
 
-    assert await in_library() and await resorting() == {FAITH.slug: 1}
+    assert await at_focus() and await resorting() == {FAITH.slug: 1}
     await word.drain(Bridge(conn), settling.RULES)
-    assert not await in_library() and await resorting() == {}
+    assert not await at_focus() and await resorting() == {}
 
 
 async def test_the_taxonomy_stats_show_a_settling_that_keeps_failing(client, conn: Session):

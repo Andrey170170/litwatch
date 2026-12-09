@@ -831,10 +831,9 @@ async def topic(slug: str, db: Db, params: Annotated[s.TopicPapersIn, Query()]) 
 
 
 def _ack(settled: Settled, said: str | None = None) -> s.Ack:
-    """What changed; `said` for a toast, with what it did to the library."""
-    if said and settled.was_saved and not settled.saved:
-        said += "; it leaves the library"
-    elif said and settled.saved and not settled.was_saved:
+    """What changed; `said` for a toast, with what it did to the library: only a miss report,
+    which saves the paper, moves it without the toggle."""
+    if said and settled.saved and not settled.was_saved:
         said += "; it joins the library"
     return s.Ack(
         message=said,

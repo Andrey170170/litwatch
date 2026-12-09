@@ -1,15 +1,15 @@
 """The owner's word and what follows from it.
 
-Every change that can move a paper (a verdict, a Weight, a label, a thumb, the Save toggle, an
-edit of the followed topics, a new arXiv version) ends in a settle (`settle_many`), which
-recomputes each paper's effective Fit and grade per followed topic, its rarity and whether it is
-in the library, stores them, and emits `grade.changed`, `paper.saved` and `paper.unsaved` in the
-same unit. Whoever settles names the `Cause`, which `grade.changed` carries. It also queues the
-paper's full-text passes when it qualifies for them (its Brief or Weight re-check, its Deep
-card), so the owner's word can queue one too, and drops one not started that it no longer
-qualifies for. What it takes from the configuration is its `Rules`: automatic Deep cards are
-queued only while the `deep` integration is configured and its `automatic` switch is not off,
-and release-link finds submitted only while it is configured.
+Every change that can move a paper (a verdict, a Weight, a label, a thumb, the Save toggle, an edit
+of the followed topics, a new arXiv version) ends in a settle (`settle_many`), which recomputes each
+paper's effective Fit and grade per followed topic, its rarity and whether it is in the library (by
+the owner's hand alone), stores them, and emits `grade.changed`, `paper.saved` and `paper.unsaved`
+in the same unit. Whoever settles names the `Cause`, which `grade.changed` carries. It also queues
+the paper's full-text passes when it qualifies for them (its Brief or Weight re-check, its Deep
+card), so the owner's word can queue one too, and drops one not started that it no longer qualifies
+for. What it takes from the configuration is its `Rules`: automatic Deep cards are queued only while
+the `deep` integration is configured and its `automatic` switch is not off, and release-link finds
+submitted only while it is configured.
 
 A change to papers goes through `change`, which opens a write unit of the Database gate holding
 the locks, runs the action's checks and writes in it, and settles each paper once before commit.
@@ -304,8 +304,7 @@ async def _settle(
     row = read.library.get(paper_id)
     hand = Hand(row["hand"]) if row and row["hand"] else None
     result.was_saved = bool(row and row["saved"])
-    focus_grades = [e.grade for s, e in after.items() if topics[s].depth == Depth.FOCUS]
-    result.saved = in_library(hand, focus_grades)
+    result.saved = in_library(hand)
     if result.saved != result.was_saved:
         await word_store.set_saved(unit, paper_id, result.saved)
         await outbox.emit(
@@ -460,13 +459,12 @@ async def toggle(unit: WriteUnit, paper_id: str, hand: Hand) -> None:
 
 
 async def save_taxonomy(unit: WriteUnit, tree: Taxonomy) -> tuple[taxonomy_store.Saved, int]:
-    """Save the taxonomy and, in the same unit, queue the papers of every topic it changed, or
-    under a topic or class it changed, each once, to be settled again (`queue`): a topic no
-    longer followed takes its grades with it, a new depth moves its papers' rarity, one no
-    longer at Focus its papers' place in the library, and an Area's standing follows the
-    topics under it. A new order of the topics queues the papers whose best topic it decides
-    too. Each paper is queued with the changed topics and classes it was reached through.
-    Returns what the save changed and how many papers it queued."""
+    """Save the taxonomy and, in the same unit, queue the papers of every topic it changed, or under
+    a topic or class it changed, each once, to be settled again (`queue`): a topic no longer
+    followed takes its grades with it, a new depth moves its papers' rarity and full-text passes,
+    and an Area's standing follows the topics under it. A new order of the topics queues the papers
+    whose best topic it decides too. Each paper is queued with the changed topics and classes it was
+    reached through. Returns what the save changed and how many papers it queued."""
     saved = await taxonomy_store.save(unit, tree)
     # Each topic whose papers are reached, with the changed topics and classes it is at or
     # under: an Area's standing comes from the topics under it too.

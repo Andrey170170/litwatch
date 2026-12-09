@@ -12,7 +12,17 @@ from typing import Any, LiteralString
 import pytest
 from psycopg.types.json import Jsonb
 
-from litwatch.core import Cause, Depth, Fit, Status, Taxonomy, Verdict
+from litwatch.core import (
+    Cause,
+    Depth,
+    Fit,
+    Reaction,
+    ReactionReason,
+    ReactionValue,
+    Status,
+    Taxonomy,
+    Verdict,
+)
 from litwatch.core.work import SETTLE, SETTLE_KEY, WorkItem
 from litwatch.feedback import resort, word
 from litwatch.gates.database import DatabaseGate
@@ -37,7 +47,8 @@ PAUSED = AREA.following(  # FAITH left at Area
 
 @pytest.fixture
 async def seeded(conn: Session) -> Session:
-    """Five papers in the collection, each graded related at Focus for FAITH: in the library."""
+    """Five papers in the collection, each graded related for FAITH with a wrong-topic thumb,
+    which speaks at Focus only (`thumb_speaks`): graded none while FAITH is at Focus."""
     await settling.save_tree(conn, TREE)
     await in_write(conn, papers_store.upsert, PAPERS)
     for p in PAPERS:
@@ -47,6 +58,13 @@ async def seeded(conn: Session) -> Session:
             (p.id,),
         )
         await graded(conn, p.id, FAITH.slug)
+        wrong = Reaction(
+            paper_id=p.id,
+            topic=FAITH.slug,
+            value=ReactionValue.DOWN,
+            reason=ReactionReason.WRONG_TOPIC,
+        )
+        await settling.react(conn, wrong)
     return conn
 
 
@@ -65,9 +83,15 @@ async def edit(conn: Session, tree: Taxonomy) -> int:
     return queued
 
 
-async def in_library(conn: Session) -> dict[str, bool]:
-    rows = await (await conn.execute("SELECT paper_id, saved FROM library")).fetchall()
-    return {r["paper_id"]: r["saved"] for r in rows}
+async def thumb_speaks(conn: Session) -> dict[str, bool]:
+    """Per paper, whether it settled with FAITH at Focus, where its wrong-topic thumb speaks:
+    graded none there, the verdict's relevant at Area."""
+    rows = await (
+        await conn.execute(
+            "SELECT paper_id, grade FROM effective_grades WHERE topic = %s", (FAITH.slug,)
+        )
+    ).fetchall()
+    return {r["paper_id"]: r["grade"] == "none" for r in rows}
 
 
 async def queued(conn: Session) -> dict[str, list[str]]:
@@ -110,13 +134,13 @@ async def test_an_edit_commits_with_its_papers_queued_and_the_item_settles_them(
     try, and ends."""
     monkeypatch.setattr(word, "CHUNK", 2)  # five papers: three chunks
     assert await edit(seeded, AREA) == 5
-    assert await in_library(seeded) == dict.fromkeys((p.id for p in PAPERS), True)
+    assert await thumb_speaks(seeded) == dict.fromkeys((p.id for p in PAPERS), True)
     assert await queued(seeded) == {p.id: [FAITH.slug] for p in PAPERS}
     assert [i["state"] for i in await settle_items(seeded)] == ["pending"]
 
     async with serving(WorkGate(gate), {SETTLE.kind: resort.SettleWorker(gate, RULES)}):
         await until(settled(seeded), "the queue settled")
-    assert await in_library(seeded) == dict.fromkeys((p.id for p in PAPERS), False)
+    assert await thumb_speaks(seeded) == dict.fromkeys((p.id for p in PAPERS), False)
     assert [i["outcome"] for i in await settle_items(seeded)] == ["done"]
 
 
@@ -157,10 +181,10 @@ def pausing(
 async def test_an_edit_while_the_item_runs_drops_nothing_and_settles_against_the_newest_tree(
     seeded: Session, gate: DatabaseGate, monkeypatch, at: str
 ):
-    """The first edit moves FAITH to Area (out of the library), the second back to Focus,
+    """The first edit moves FAITH to Area, the second back to Focus,
     committed while the item runs: after a chunk, or once the last chunk found the queue empty
     but before the item ends. Every paper is queued again or still, and settles against the
-    second tree, back in the library, with no queued paper left without an open item."""
+    second tree, back at Focus, with no queued paper left without an open item."""
     monkeypatch.setattr(word, "CHUNK", 2)
     last = at == "as the item ends"
     worker, paused, go = pausing(gate, lambda r: isinstance(r, Done) if last else True)
@@ -168,13 +192,13 @@ async def test_an_edit_while_the_item_runs_drops_nothing_and_settles_against_the
     async with serving(WorkGate(gate), {SETTLE.kind: worker}):
         async with asyncio.timeout(10):
             await paused.wait()
-        out = {p for p, saved in (await in_library(seeded)).items() if not saved}
+        out = {p for p, focus in (await thumb_speaks(seeded)).items() if not focus}
         assert len(out) == (5 if last else 2)  # settled under the first tree so far
         assert await edit(seeded, TREE) == 5
         assert set(await queued(seeded)) == {p.id for p in PAPERS}
         go.set()
         await until(settled(seeded), "the queue settled")
-    assert await in_library(seeded) == dict.fromkeys((p.id for p in PAPERS), True)
+    assert await thumb_speaks(seeded) == dict.fromkeys((p.id for p in PAPERS), True)
     items = await settle_items(seeded)
     assert [i["outcome"] for i in items] == (["done", "done"] if last else ["done"])
 
@@ -306,7 +330,7 @@ async def test_the_cli_import_settles_what_it_queued_itself(seeded: Session, tmp
     ran = await command(seeded, tmp_path, monkeypatch, "taxonomy", "import", str(path))
     assert ran.exit_code == 0, ran.output
     assert "re-sorted 5 papers" in ran.output
-    assert await in_library(seeded) == dict.fromkeys((p.id for p in PAPERS), False)
+    assert await thumb_speaks(seeded) == dict.fromkeys((p.id for p in PAPERS), False)
     assert await queued(seeded) == {}
 
 

@@ -50,11 +50,10 @@ def said(value: str, topic=FAITH.slug, origin=LabelOrigin.READER) -> Label:
     return Label(paper_id=P.id, topic=topic, value=LabelValue(value), origin=origin)
 
 
-def test_the_newest_hand_outranks_every_other_reason_to_be_saved():
-    assert in_library(None, [Grade.RELEVANT, None]) is True
-    assert in_library(None, [Grade.ADJACENT]) is False
-    assert in_library(Hand.UNSAVE, [Grade.MUST_READ]) is False
-    assert in_library(Hand.SAVE, []) is True
+def test_only_the_owners_hand_saves_a_paper():
+    assert in_library(None) is False
+    assert in_library(Hand.UNSAVE) is False
+    assert in_library(Hand.SAVE) is True
 
 
 def test_a_reason_must_go_with_its_thumb():
@@ -122,7 +121,7 @@ async def stored(on, table: str) -> list[dict]:
     return await (await on.execute(f"SELECT * FROM {table} ORDER BY 1, 2")).fetchall()
 
 
-async def test_a_central_verdict_saves_the_paper_and_says_so(db: Session):
+async def test_a_central_verdict_grades_the_paper_and_says_so_without_saving_it(db: Session):
     await graded(db, "central")
     assert await outbox(db) == [
         (
@@ -136,29 +135,26 @@ async def test_a_central_verdict_saves_the_paper_and_says_so(db: Session):
                 "cause": "verdict",
             },
         ),
-        ("paper.saved", {}),
     ]
     (row,) = await stored(db, "effective_grades")
     assert (row["fit"], row["grade"], row["rarity"]) == ("central", "must_read", "epic")
     # Settling again changes nothing and says nothing.
     await settling.settle(db, P.id, cause=Cause.VERDICT)
-    assert len(await outbox(db)) == 2
+    assert len(await outbox(db)) == 1
+    assert await stored(db, "library") == []
 
 
 async def test_weight_moves_the_grade_and_the_rarity(db: Session):
     await graded(db, "related")
     # Related and solid: relevant.
-    assert (await settling.settle(db, P.id, cause=Cause.VERDICT)).saved
     await weighed(db, Weight.INCREMENTAL)
     (row,) = await stored(db, "effective_grades")
     assert (row["grade"], row["rarity"]) == ("adjacent", "uncommon")
-    assert (await stored(db, "library"))[0]["saved"] is False
-    _, (kind, payload), unsaved = (await outbox(db))[-3:]
+    kind, payload = (await outbox(db))[-1]
     assert kind == "grade.changed" and (payload["before"], payload["after"]) == (
         "relevant",
         "adjacent",
     )
-    assert unsaved == ("paper.unsaved", {})
 
 
 async def test_area_and_field_topics_have_effective_grades_and_never_save(db: Session):
@@ -218,17 +214,15 @@ async def test_wrong_topic_takes_the_paper_out_and_clearing_the_thumb_brings_it_
     _, change = await settling.react(db, thumb("wrong_topic"))
     settled = change.settled[P.id]
     assert settled.grades == {FAITH.slug: (Grade.MUST_READ, Grade.NONE)}
-    assert (settled.was_saved, settled.saved) == (True, False)
     settled = (await settling.unreact(db, P.id, FAITH.slug)).settled[P.id]
     assert settled.grades == {FAITH.slug: (Grade.NONE, Grade.MUST_READ)}
-    assert settled.saved is True
 
 
 async def test_a_great_find_lifts_an_adjacent_verdict_to_related(db: Session):
     await graded(db, "adjacent")
     _, change = await settling.react(db, thumb("great_find", "up"))
     settled = change.settled[P.id]
-    assert settled.grades == {FAITH.slug: (Grade.ADJACENT, Grade.RELEVANT)} and settled.saved
+    assert settled.grades == {FAITH.slug: (Grade.ADJACENT, Grade.RELEVANT)}
 
 
 async def test_reactions_that_carry_no_word_change_nothing(db: Session):
@@ -241,7 +235,7 @@ async def test_reactions_that_carry_no_word_change_nothing(db: Session):
     ):
         _, change = await settling.react(db, reaction)
         settled = change.settled[P.id]
-        assert settled.grades == {} and settled.saved is True
+        assert settled.grades == {}
     _, change = await settling.react(db, thumb("wrong_topic", topic=None))
     settled = change.settled[P.id]
     assert settled.grades == {}
@@ -251,7 +245,7 @@ async def test_a_label_is_the_owners_word_on_any_followed_topic(db: Session):
     _, change = await settling.label(db, said("related", topic=INTERP.slug))
     settled = change.settled[P.id]
     assert settled.grades == {INTERP.slug: (None, Grade.RELEVANT)}
-    assert settled.saved is False  # an Area paper is saved by hand
+    assert settled.saved is False  # only the owner's hand saves
 
 
 async def test_the_owners_related_never_falls_below_relevant(db: Session):
@@ -259,7 +253,7 @@ async def test_the_owners_related_never_falls_below_relevant(db: Session):
     await graded(db, "none")
     _, change = await settling.label(db, said("related"))
     settled = change.settled[P.id]
-    assert settled.grades == {FAITH.slug: (Grade.NONE, Grade.RELEVANT)} and settled.saved
+    assert settled.grades == {FAITH.slug: (Grade.NONE, Grade.RELEVANT)}
 
 
 async def test_a_label_after_a_thumb_decides_and_keeps_its_origin(db: Session):
@@ -267,20 +261,22 @@ async def test_a_label_after_a_thumb_decides_and_keeps_its_origin(db: Session):
     await settling.react(db, thumb("wrong_topic"))
     first, change = await settling.label(db, said("central", origin=LabelOrigin.SAMPLE))
     settled = change.settled[P.id]
-    assert settled.grades == {FAITH.slug: (Grade.NONE, Grade.MUST_READ)} and settled.saved
+    assert settled.grades == {FAITH.slug: (Grade.NONE, Grade.MUST_READ)}
     changed, _ = await settling.label(db, first.model_copy(update={"origin": LabelOrigin.READER}))
     assert changed.origin == LabelOrigin.SAMPLE
 
 
-async def test_unsave_holds_against_a_later_regrade_until_saved_again(db: Session):
-    await graded(db, "related")
-    settled = (await settling.toggle(db, P.id, Hand.UNSAVE)).settled[P.id]
-    assert (settled.was_saved, settled.saved) == (True, False)
+async def test_only_the_toggle_moves_a_paper_in_or_out_of_the_library(db: Session):
     await graded(db, "central")
     assert (await settling.settle(db, P.id, cause=Cause.VERDICT)).saved is False
     assert (await settling.toggle(db, P.id, Hand.SAVE)).settled[P.id].saved is True
+    await graded(db, "none")
+    assert (await settling.settle(db, P.id, cause=Cause.VERDICT)).saved is True
+    assert (await settling.toggle(db, P.id, Hand.UNSAVE)).settled[P.id].saved is False
+    await graded(db, "central")
+    assert (await settling.settle(db, P.id, cause=Cause.VERDICT)).saved is False
     types = [t for t, _ in await outbox(db)]
-    assert types.count("paper.saved") == 2 and types.count("paper.unsaved") == 1
+    assert types.count("paper.saved") == 1 and types.count("paper.unsaved") == 1
 
 
 async def test_a_paper_saved_by_hand_needs_no_topic(db: Session):
@@ -290,7 +286,7 @@ async def test_a_paper_saved_by_hand_needs_no_topic(db: Session):
 
 async def test_sync_settles_what_was_written_around_it(db: Session):
     await in_write(db, verdicts.add, verdict("central"))
-    assert await settling.sync(db) == {"papers": 1, "grades_changed": 1, "saved": 1, "unsaved": 0}
+    assert await settling.sync(db) == {"papers": 1, "grades_changed": 1, "saved": 0, "unsaved": 0}
     assert await settling.sync(db) == {"papers": 1, "grades_changed": 0, "saved": 0, "unsaved": 0}
 
 
@@ -298,11 +294,11 @@ async def test_the_later_word_wins_inside_one_change(db: Session):
     async with settling.change(db, P.id, cause=Cause.OWNER) as change:
         await word.react(change.unit, thumb("wrong_topic"))
         await word.label(change.unit, said("central"))
-    assert change.settled[P.id].saved is True
+    assert change.settled[P.id].grades == {FAITH.slug: (None, Grade.MUST_READ)}
     async with settling.change(db, P.id, cause=Cause.OWNER) as change:
         await word.label(change.unit, said("central"))
         await word.react(change.unit, thumb("wrong_topic"))
-    assert change.settled[P.id].saved is False
+    assert change.settled[P.id].grades == {FAITH.slug: (Grade.MUST_READ, Grade.NONE)}
 
 
 async def test_a_change_settles_its_papers_at_its_end_even_after_an_early_return(db: Session):
@@ -314,7 +310,6 @@ async def test_a_change_settles_its_papers_at_its_end_even_after_an_early_return
 
     change = await leaves_early()
     assert change.settled[P.id].grades == {FAITH.slug: (None, Grade.MUST_READ)}
-    assert change.settled[P.id].saved
 
 
 async def test_a_change_that_fails_rolls_back_unsettled(db: Session):
@@ -330,10 +325,10 @@ async def test_words_inside_one_change_settle_once_at_its_end(db: Session):
     await graded(db, "central")
     before = await outbox(db)
     async with settling.change(db, P.id, cause=Cause.OWNER) as change:
-        await word.react(change.unit, thumb("wrong_topic"))  # alone, it would unsave
+        await word.react(change.unit, thumb("wrong_topic"))  # alone, it would grade none
         assert change.settled == {}
         await word.label(change.unit, said("central"))
-    assert change.settled[P.id].grades == {} and change.settled[P.id].saved
+    assert change.settled[P.id].grades == {}
     assert await outbox(db) == before
 
 
@@ -341,7 +336,7 @@ async def test_a_rewrite_stored_inside_a_change_is_settled_once_by_it(db: Sessio
     """A paper the owner's action fetches may arrive as a rewrite of one stored meanwhile: it
     is stored in the change's unit, which settles it once, so no step between shows."""
     await weighed(db, Weight.INCREMENTAL)
-    await graded(db, "related")  # related and incremental: adjacent, not saved
+    await graded(db, "related")  # related and incremental: adjacent
     before = await outbox(db)
     rewrite = P.model_copy(update={"abstract": "An entirely different abstract."})
     async with settling.change(db, P.id, cause=Cause.OWNER) as change:
@@ -350,8 +345,7 @@ async def test_a_rewrite_stored_inside_a_change_is_settled_once_by_it(db: Sessio
         await word.label(change.unit, said("central"))
     after = [e for e in await outbox(db) if e not in before]
     changed = [e["after"] for t, e in after if t == "grade.changed"]
-    assert changed == ["must_read"] and [t for t, _ in after].count("paper.saved") == 1
-    assert change.settled[P.id].saved and not change.settled[P.id].was_saved
+    assert changed == ["must_read"]
 
 
 async def test_a_unit_settles_only_the_papers_it_locked(db: Session):
@@ -414,7 +408,7 @@ async def test_a_later_papers_failure_rolls_the_whole_change_back(db: Session, m
     before = await outbox(db)
     with pytest.raises(RuntimeError, match="the settle failed"):
         async with settling.change(db, later, P.id, cause=Cause.OWNER) as change:
-            await word.label(change.unit, said("central"))  # P, settled first: saved
+            await word.label(change.unit, said("central"))  # P, settled first: graded
     for table in ("labels", "effective_grades", "library"):
         assert await stored(db, table) == []
     assert await outbox(db) == before
@@ -467,17 +461,18 @@ async def test_the_current_fits_are_those_of_the_current_verdicts(db: Session):
 
 
 @pytest.mark.parametrize("unfollow", [False, True])
-async def test_a_topic_no_longer_followed_at_focus_leaves_the_library(db: Session, unfollow):
+async def test_a_topic_no_longer_followed_takes_its_grades_and_one_moved_keeps_them(
+    db: Session, unfollow
+):
     await graded(db, "related")
     area = FAITH.model_copy(update={"depth": Depth.AREA, "rubric": None})
     tree = TREE.model_copy(update={"topics": [INTERP]}) if unfollow else TREE.following(area)
     assert FAITH.slug in (await settling.save_taxonomy(db, tree)).changed_topics
-    assert (await (await db.execute("SELECT saved FROM library")).fetchone())["saved"] is False
     rows = await stored(db, "effective_grades")
     # Followed at Area, it keeps its grade there; unfollowed, the grade goes with its event.
     assert [r["grade"] for r in rows] == ([] if unfollow else ["relevant"])
     if unfollow:
-        _, after = (await outbox(db))[-2]  # the grade's event, then the unsave
+        _, after = (await outbox(db))[-1]
         assert (after["topic"], after["before"], after["after"]) == (FAITH.slug, "relevant", None)
 
 

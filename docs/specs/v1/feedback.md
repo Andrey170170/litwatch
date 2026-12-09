@@ -26,7 +26,7 @@ mistake, so corrections become per-stage error rates instead of one mixed signal
 | up | great find | nothing | on a Focus topic, the owner's word: the verdict's Fit if central or related, else related; elsewhere collected |
 
 A reaction never writes a label (first v1, decision 12). The acknowledgement says what happened ("Marked not on CoT
-monitoring; it leaves the library"). Collected reactions are shown on Quality per topic and stage over the trailing
+monitoring"). Collected reactions are shown on Quality per topic and stage over the trailing
 30 days, for the owner or an agent to read and adjust classes, rubrics and thresholds by hand. Nothing retrains
 automatically.
 
@@ -55,10 +55,10 @@ A miss is a paper the owner found elsewhere that litwatch should have surfaced. 
 
 ## The library
 
-Saved papers: every paper at an effective grade of relevant or above on a Focus topic, and anything the owner saves by
-hand (an Area pick, a search result), except what the owner has unsaved. Save and Unsave are one toggle; the owner's
-newest use of it outranks every other reason, including a later re-grade, until it is used again (first v1, decision
-18). Unsaving is not a label. The library is what integrations act on; BibTeX can be copied for any paper.
+Saved papers: what the owner saves by hand (any paper: a Focus must read, an Area pick, a search result) or reports
+as a miss, except what they have unsaved since. No grade saves a paper (decision 51, amended 2026-12-09). Save and
+Unsave are one toggle; the owner's newest use of it decides. Unsaving is not a label, and it still cancels automatic
+Deep cards not started. The library is what integrations act on; BibTeX can be copied for any paper.
 
 ## Quality and Calibrate
 

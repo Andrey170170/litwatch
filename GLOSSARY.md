@@ -124,8 +124,8 @@ A paper the owner found elsewhere that litwatch should have surfaced for a topic
 A session in which litwatch asks the owner about a drawn sample of papers, the only place it asks.
 
 **Library**:
-The papers marked saved: Focus papers at relevant or above, and whatever the owner saves by hand, less what the
-owner unsaved.
+The papers the owner saved by hand (the Save toggle, or reporting a miss), less what they unsaved since. No grade saves
+a paper.
 _Avoid_: Saved list, reading list
 
 ## Detail levels
