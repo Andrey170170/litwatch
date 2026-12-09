@@ -264,7 +264,7 @@ class OpenAIProvider:
     async def submit(self, requests: list[tuple[str, RoleConfig, Request]], staged: Staged) -> str:
         """The batch's id. Its input file is uploaded first and `staged` its id, so a batch
         whose creation lost its reply can be found by its file (`find`) rather than sent twice
-        (P24). A creation that timed out, lost its connection or failed on the server may have
+        (P1). A creation that timed out, lost its connection or failed on the server may have
         made the batch (`unanswered`, `timeout`); any other error made none."""
         lines = [
             json.dumps(
