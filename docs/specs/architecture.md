@@ -1,6 +1,6 @@
 # Architecture
 
-Status (2026-12-07): **agreed; A0, A1 and A2 built,** A3 built ([`architecture/a3-lanes.md`](architecture/a3-lanes.md)), its deploy and its night check (V7) next. This is the shape of litwatch's backend rework: the rules every part of
+Status (2026-12-09): **agreed; A0, A1, A2 and A3 built,** A3 ([`architecture/a3-lanes.md`](architecture/a3-lanes.md)) deployed on 2026-12-07 and checked on the night of 2026-12-08 (V7); A4 next. This is the shape of litwatch's backend rework: the rules every part of
 the backend follows, and the milestones that bring the code to them. It fixes only what every milestone depends on.
 How each gate works inside is settled by that milestone's own shape and plan, under
 [`architecture/`](architecture/) and [`../plans/`](../plans/). A milestone may amend this spec, in its own PR,
