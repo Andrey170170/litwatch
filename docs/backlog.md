@@ -15,7 +15,7 @@ The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-ga
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
 built, deployed on 2026-12-07 and checked on the night of 2026-12-08 ([`plans/a3-lanes.md`](plans/a3-lanes.md)).
-"Live updates in the web app", below, is next, then A4.
+A4 is next; "Live updates in the web app", below, follows once the rework is done.
 
 ## The rework
 
@@ -65,28 +65,6 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   [`plans/model-gate-one-owner.md`](plans/model-gate-one-owner.md)), by indexes and behind the bookkeeping bound, so
   a step of ~1,100 calls still costs ~1,100 short units. The query takes an array of keys; merging a whole step's
   lookups into one waits until that volume shows (the slow-unit warning, A4's pool telemetry).
-
-### Live updates in the web app
-
-Next after A3 (the owner, 2026-12-07); needs shaping first. The web app shows what it last read: data that changes
-under it (the nightly, re-runs, Process jobs, Deep reads, a taxonomy edit's settling) shows only once a page is
-read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll for
-particular changes (the Digest while the nightly runs); there is no general way for the app to learn what changed.
-Make the app update itself as data changes:
-
-- **The backend says what changed.** Pipeline steps already write their events to the outbox in the same
-  transaction as their data. Serve them to the web app as a stream (server-sent events). Shaping lists the writes
-  each read depends on and adds an event where one is missing (a settle chunk, a failed digest).
-- **The front decides how to show it.** One map from each kind of event to the reads it affects, replacing the
-  per-save lists, the polling and P5's stopgap (`taxonomyWritten`, `useResortWatch`). It keeps unsaved drafts, the
-  in-visit "settled" marks in Needs you, a save's own follow-up read, and the visible paper in place when rows
-  move.
-- **Found in A3 P5's review**, deferred here: the Taxonomy page reads the re-sorting status under its own key, so
-  the shell's watch misses a re-sort seen there after a reload; an import while the tree's first read is in flight
-  leaves the old tree on screen; Needs you keeps a retired topic's split, whose label then answers 404; an import
-  that retires the only class the queue names leaves a failing re-sort shown nowhere; the scroll anchor is lost
-  when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
-  read and Needs you's in-visit marks.
 
 ### A4. Telemetry and the activity log
 
@@ -169,6 +147,30 @@ Its own project on top of A6: the labelled query set and goals first, then work 
   with the code that reads them, `quality.replay.LABELS`). After A6, which rewrites the install docs and `deploy/`.
 - **Backfill** of the archive's older papers (milestones.md): a local decision-style model over several nights, then
   the stronger graders on what it surfaces. Needs A3's lanes and A6's catalog in Postgres.
+
+## After the rework
+
+### Live updates in the web app
+
+Next once the rework is done, after A7 (the owner, 2026-12-09; first set for right after A3 on 2026-12-07);
+needs shaping first. The web app shows what it last read: data that changes under it (the nightly, re-runs, Process jobs, Deep reads, a taxonomy edit's settling) shows only once a page is
+read again, often after a reload. Each save keeps its own list of reads to refresh, and a few pages poll for
+particular changes (the Digest while the nightly runs); there is no general way for the app to learn what changed.
+Make the app update itself as data changes:
+
+- **The backend says what changed.** Pipeline steps already write their events to the outbox in the same
+  transaction as their data. Serve them to the web app as a stream (server-sent events). Shaping lists the writes
+  each read depends on and adds an event where one is missing (a settle chunk, a failed digest).
+- **The front decides how to show it.** One map from each kind of event to the reads it affects, replacing the
+  per-save lists, the polling and P5's stopgap (`taxonomyWritten`, `useResortWatch`). It keeps unsaved drafts, the
+  in-visit "settled" marks in Needs you, a save's own follow-up read, and the visible paper in place when rows
+  move.
+- **Found in A3 P5's review**, deferred here: the Taxonomy page reads the re-sorting status under its own key, so
+  the shell's watch misses a re-sort seen there after a reload; an import while the tree's first read is in flight
+  leaves the old tree on screen; Needs you keeps a retired topic's split, whose label then answers 404; an import
+  that retires the only class the queue names leaves a failing re-sort shown nowhere; the scroll anchor is lost
+  when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
+  read and Needs you's in-visit marks.
 
 ## Outside the rework
 
