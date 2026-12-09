@@ -69,6 +69,7 @@ async def test_the_guides_example_loads_by_dotted_path_and_works(conn: Session, 
     phone.http = httpx.AsyncClient(transport=httpx.MockTransport(ntfy))
     await start(db, phone)
 
+    await settling.toggle(conn, P.id, Hand.SAVE)  # only the owner's hand saves
     await grade(conn, "relevant")  # saved, but not must read: nothing
     await deliver(db, phone)
     assert sent == []

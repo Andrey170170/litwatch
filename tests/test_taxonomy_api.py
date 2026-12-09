@@ -118,8 +118,6 @@ async def test_moving_a_topic_repoints_the_following_and_settles_both_classes_pa
     assert (P.id, FAITH.slug) in await grades(conn)
     await word.drain(Bridge(conn), settling.RULES)
     assert await grades(conn) == {(Q.id, AGENTS.slug)}
-    saved_rows = await (await conn.execute("SELECT saved FROM library")).fetchall()
-    assert [r["saved"] for r in saved_rows] == [False]
 
     # The same move asked for again after a lost reply finds it done.
     again = await client.put(f"/api/settings/topics/{FAITH.slug}", json=body)
@@ -153,8 +151,6 @@ async def test_an_api_import_commits_queues_and_answers_without_settling(client,
         "resorting": 1,
     }
     assert await queued(conn) == {P.id: [FAITH.slug]} and await open_settle_items(conn) == 1
-    saved_rows = await (await conn.execute("SELECT saved FROM library")).fetchall()
-    assert [r["saved"] for r in saved_rows] == [True]  # not settled yet
 
     # Another order alone is said, though nothing is revised.
     first, child, agents, other = area.classes  # Agents and Other swapped, the topics reversed

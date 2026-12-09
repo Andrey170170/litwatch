@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from enum import StrEnum
 
 from litwatch.core.grading import Fit
 from litwatch.core.types import (
-    Grade,
     Hand,
     Label,
     LabelSetter,
@@ -76,12 +74,10 @@ def whose_word(
     return heard
 
 
-def in_library(hand: Hand | None, grades: Iterable[Grade | None]) -> bool:
-    """Whether a paper is saved: the owner's newest use of the toggle, else any Focus topic at
-    an effective grade of `relevant` or above."""
-    if hand is not None:
-        return hand == Hand.SAVE
-    return any(g is not None and g.at_least(Grade.RELEVANT) for g in grades)
+def in_library(hand: Hand | None) -> bool:
+    """Whether a paper is saved: only by the owner's hand, their newest use of the toggle. No
+    grade saves a paper (decision 51, amended 2026-12-09)."""
+    return hand == Hand.SAVE
 
 
 def rewritten(title: str, abstract: str, new: Paper) -> bool:

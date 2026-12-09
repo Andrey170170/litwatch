@@ -314,9 +314,8 @@ seven days is listed there too. All three count as terminal for the digest wait 
 
 ## 7. The library
 
-An effective grade of relevant or above on a Focus topic saves a paper. Area picks and any other paper are saved by
-hand. The owner's newest Save or Unsave outranks every other reason (carried from the first v1, decisions 18). The
-library is what integrations act on. Details in [feedback.md](feedback.md).
+Papers are saved by hand only (decision 51, amended 2026-12-09); no grade saves one. The owner's newest Save or
+Unsave decides. The library is what integrations act on. Details in [feedback.md](feedback.md).
 
 ## 8. Revisions
 

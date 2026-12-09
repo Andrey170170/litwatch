@@ -618,17 +618,17 @@ async def test_the_owners_records_on_a_topic_no_longer_followed_all_still_show(
     }
 
 
-async def test_the_library_says_whether_the_owner_or_the_grades_chose(conn: Session, shelves):
+async def test_the_library_says_what_the_owner_chose(conn: Session, shelves):
     fake, _, _, unread = shelves
     async with serving(mcp_app(conn, fake)) as http:
-        by_grades = await ok(http, "get_paper", paper_id=P.id)
+        graded = await ok(http, "get_paper", paper_id=P.id)
         for paper_id, saved in [(unread.id, True), (P.id, False)]:
             answer = await http.put(f"/api/library/{paper_id}", json={"saved": saved}, headers=AUTH)
             assert answer.status_code == 200, answer.text
         saved = await ok(http, "get_paper", paper_id=unread.id)
         unsaved = await ok(http, "get_paper", paper_id=P.id)
         only = await ok(http, "get_paper", paper_id=ONLY.id)
-    assert "Saved in the owner's library: saved automatically, by its grades." in by_grades
+    assert "Not in the owner's library." in graded  # its grades do not save it
     assert (
         "Fetched by litwatch, not processed yet.\nSaved in the owner's library: saved by the owner."
         in saved

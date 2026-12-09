@@ -134,7 +134,7 @@ Every event below but `digest.written` carries the paper's id in `paper_id`.
 | `verdict.recorded` | Grading recorded a verdict for a followed topic (Focus, Area or Field) | `topic`, `revision`: the paper revision, `verdict_id`, `fit`: `central`, `related`, `adjacent` or `none`; `weight`: the Weight it was graded with, or null before analysis; `grade`: derived from the two; `split`, `escalated`, `one_lab`: bool (`one_lab`: a Focus grade one grader's every model refused, so the other's Fit stands) |
 | `grade.changed` | A paper's effective grade or Fit for a followed topic changed, by a verdict, a new Weight, the owner's word or a taxonomy edit | `topic`, `before`, `after`: `must_read`, `relevant`, `adjacent`, `none` or null; `fit_before`, `fit_after`: `central`, `related`, `adjacent`, `none` or null; `cause`: `verdict` (a new verdict), `weight` (the pipeline moved the grade but not the Fit: a new Weight, or one a rewrite of the paper set aside), `owner` (the owner's word, or taking it back) or `taxonomy` (a topic edit or the owner's order); absent on events written before litwatch recorded it (October 2026) |
 | `paper.saved` | The paper entered the library | none |
-| `paper.unsaved` | The paper left the library (its last reason went, or the owner unsaved it) | none |
+| `paper.unsaved` | The paper left the library: the owner unsaved it | none |
 | `publication.found` | A published record was stored for the paper, by lookup or by the owner | `dblp_key`, `venue`, `year`, `doi`, `by_owner`: bool |
 | `card.requested` | The owner asked for a deep card (`POST /api/papers/<id>/card`), whatever the grade, a card already made included; the Deep pass is queued | `pass_id` |
 | `card.ready` | The `deep` integration stored a card | `model`, `pass_id` |
@@ -146,8 +146,8 @@ where there is one, else the current verdict's; the **effective grade** comes fr
 paper's current Weight through the grade table, and the owner's word of central or related never
 yields less than `relevant`. Every reader-facing surface uses it, and so should an integration.
 Grades exist for every followed topic; check the topic's depth (`GET /api/topics`) if only Focus
-topics matter to you. The **library** is every paper at an effective grade of `relevant` or above
-for some Focus topic, plus what the owner saved by hand, minus what the owner unsaved.
+topics matter to you. The **library** is what the owner saved by hand (or reported as a miss),
+minus what they unsaved since; no grade saves a paper.
 
 ## Reading litwatch's data
 
@@ -158,7 +158,7 @@ first.
 | --- | --- |
 | `store.papers.get(unit, paper_id)` | `core.Paper` (title, abstract, authors, categories, published, url, version, doi, ...) or None |
 | `store.word.effective_for(unit, paper_id)` | `{topic slug: core.Effective}` for every followed topic that has one, Focus, Area or Field: its effective `fit`, `grade` and `rarity` on the topic's page |
-| `store.word.focus_grades(unit, paper_id)` | `{topic slug: core.Grade}`, the effective grades on the Focus topics only: what the library reads |
+| `store.word.focus_grades(unit, paper_id)` | `{topic slug: core.Grade}`, the effective grades on the Focus topics only |
 | `store.word.library_row(unit, paper_id)` | a dict with `saved` (bool) and `hand` (`save`, `unsave` or None), or None |
 | `store.reading.paper(unit, paper_id)` | what the paper page shows: `saved`, and `topics`, each with `slug` (its class's), `name`, `depth` (`focus`, `area`, `field`) and `grade` |
 | `store.publications.found(unit, [paper_id])` | `{paper_id: core.Publication}` for those with a published record |
@@ -239,7 +239,7 @@ The built-in `archive` integration is a search provider.
 | `zotero` | `paper.saved`, `paper.unsaved`, `grade.changed`, `publication.found`, `card.ready` | Keeps a Zotero item per library paper with tags and notes in step; tags it `litwatch:dropped` when it leaves the library and never deletes it. A Deep read gets no note and no tags of its own (it is read on the paper page) and still counts as written for the inbox tag; a Deep card from before keeps its note and tags |
 | `webdav` | `grade.changed` to `must_read`, `paper.saved` | Stores the PDF of a `must_read` library paper for Zotero's file sync (needs `zotero`) |
 | `archive` | `paper.added`, `paper.revised` | Registers the paper with arxiv-archive (metadata, PDF and source), unless intake read it from the archive; answers searches. With `register = false` it registers nothing and only answers searches and serves PDFs, for running beside another litwatch that already registers the same papers. With `harvest = true` (and registering), intake's catalog pass also registers every new or revised arXiv paper outside intake's categories, as metadata only: `litwatch intake --catalog-from DATE` backfills it from a day |
-| `deep` | none: its work is the full-text queue's Deep passes (a saved Focus must read without a card, the owner's request) and the finds of release links | Asks the deep service for a Deep read, stores it with its figures, and records each attempt's usage, trace and reviews (`litwatch deep trace`); emits `card.ready`. Finds where a paper's code and weights are released. `automatic = false` stops the automatic Deep reads, and leaves the owner's requests and the finds on. Loads only with an archive to read papers from. See below |
+| `deep` | none: its work is the full-text queue's Deep passes (a Focus must read without a card and not unsaved, the owner's request) and the finds of release links | Asks the deep service for a Deep read, stores it with its figures, and records each attempt's usage, trace and reviews (`litwatch deep trace`); emits `card.ready`. Finds where a paper's code and weights are released. `automatic = false` stops the automatic Deep reads, and leaves the owner's requests and the finds on. Loads only with an archive to read papers from. See below |
 | `notion` | `grade.changed` for an exported topic, `gist.written`, `card.ready`, `publication.found`, `paper.revised` | Keeps a Notion database of the papers listed for the exported topics, for a reader who does not use litwatch; never deletes a page. See below |
 | `webhook` | any, by pattern | POSTs the event as JSON to a URL |
 
@@ -519,9 +519,9 @@ about papers that become must-read from now on, not about the library as it alre
 
 Notes on the example:
 
-- `paper.saved` arrives for every paper entering the library, most of them `relevant`;
-  `must_read_and_saved` filters them out. A paper that was already `must_read` and is saved again
-  is notified again, which is what "do what was skipped" means here.
+- `paper.saved` arrives for every paper the owner saves; `must_read_and_saved` filters out those
+  not `must_read`. A paper that was already `must_read` and is saved is notified then, which is
+  what "do what was skipped" means here.
 - After a failure the event comes again, so a phone may get one notification twice; for a
   notification that is acceptable. Where a repeat would do harm, keep a table of what was done,
   keyed by paper (create it in `setup`, with `CREATE TABLE IF NOT EXISTS` in a write unit), and

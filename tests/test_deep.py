@@ -1390,7 +1390,7 @@ async def test_a_pass_no_longer_wanted_at_claim_spends_nothing(db: Session):
     await grade(db, Fit.CENTRAL)
     # Unsaved by a write that missed its settle: the claim settles it first.
     await db.execute(
-        "UPDATE library SET hand = 'unsave', saved = false WHERE paper_id = %s", (P.id,)
+        "INSERT INTO library (paper_id, hand, hand_at) VALUES (%s, 'unsave', now())", (P.id,)
     )
     fake = FakeDeep(DONE)
     assert await work(db, with_text(P), make(fake)) == {"fulltext_dropped": 1}

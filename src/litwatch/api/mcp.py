@@ -739,14 +739,12 @@ def _owners_lines(p: s.Paper) -> list[str]:
 
 
 def _library(p: s.Paper) -> str:
-    """Whether the paper is in the library, and who put it there or took it out: the owner's
-    newest Save or Unsave outranks every other reason."""
+    """Whether the paper is in the library, which only the owner's newest Save or Unsave
+    decides."""
     if p.hand == Hand.SAVE:
         return "Saved in the owner's library: saved by the owner."
     if p.hand == Hand.UNSAVE:
         return "Not in the owner's library: unsaved by the owner."
-    if p.saved:
-        return "Saved in the owner's library: saved automatically, by its grades."
     return "Not in the owner's library."
 
 

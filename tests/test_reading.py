@@ -10,7 +10,7 @@ import pytest
 
 from litwatch.api import create_app
 from litwatch.config import Config
-from litwatch.core import FAILED_RUNS, Status
+from litwatch.core import FAILED_RUNS, Hand, Status
 from litwatch.feedback import word
 from litwatch.store import failures
 from litwatch.store import papers as papers_store
@@ -58,8 +58,8 @@ async def ids(client, path="/api/papers", **params) -> list[str]:
 @pytest.fixture
 async def shelves(client, conn: Session):
     """Five papers, one per place on Papers: legendary (an Area must read on a landmark), epic
-    (a Focus must read), rare (an ungraded landmark in the Focus class), common (a Field
-    adjacent on an incremental paper) and one not classified yet."""
+    (a Focus must read, saved by hand), rare (an ungraded landmark in the Focus class), common
+    (a Field adjacent on an incremental paper) and one not classified yet."""
     legendary = paper("2610.00003", title="Sparse features at scale", abstract="Dictionaries.")
     rare = paper("2610.00004", title="Probing a trace", abstract="Linear probes.")
     common = paper("2610.00005", title="Agents with tools", abstract="Tool use.")
@@ -68,6 +68,7 @@ async def shelves(client, conn: Session):
     await classify(conn, P, FAITH.slug)
     await analyse(conn, P)
     await grade(conn, P, "central")
+    await settling.toggle(conn, P.id, Hand.SAVE)
     await classify(conn, legendary, INTERP.slug)
     await analyse(conn, legendary, "landmark")
     await grade(conn, legendary, "related", INTERP)
@@ -415,7 +416,7 @@ async def test_a_thumb_takes_a_reason_from_feedback_and_says_only_what_the_page_
     client, conn: Session
 ):
     await classify(conn, P, FAITH.slug)
-    await grade(conn, P, "related")  # relevant: in the library
+    await grade(conn, P, "related")  # relevant
 
     async def thumb(value, reason, topic=FAITH.slug):
         return await client.put(
@@ -424,14 +425,12 @@ async def test_a_thumb_takes_a_reason_from_feedback_and_says_only_what_the_page_
 
     said = await thumb("down", "wrong_topic")
     assert said.json() == {
-        "message": "Marked not on Chain-of-thought faithfulness; it leaves the library",
+        "message": "Marked not on Chain-of-thought faithfulness",
         "saved": False,
         "grades": {FAITH.slug: "none"},
     }
     back = await client.delete(f"/api/reactions/{P.id}", params={"topic": FAITH.slug})
-    assert back.json()["message"] == (
-        "Mark on Chain-of-thought faithfulness taken back; it joins the library"
-    )
+    assert back.json()["message"] == "Mark on Chain-of-thought faithfulness taken back"
     assert (await thumb("up", "great_find")).json()["message"] == (
         "Marked on Chain-of-thought faithfulness"
     )
