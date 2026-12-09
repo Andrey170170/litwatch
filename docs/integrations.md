@@ -107,8 +107,9 @@ what litwatch stores of it, is under "The deep service's result" below.
 
 - **Check the present, not the event.** An event says what changed then; by the time you handle
   it the owner may have overruled a grade or unsaved the paper. Anything that acts on a grade
-  reads the paper's current effective grade and library state when it handles the event
-  (`litwatch.integrations.must_read_and_saved` does exactly that for `must_read`). An overruled
+  reads the paper's current effective grade when it handles the event, and its library state
+  too if it acts on library papers only (`litwatch.integrations.must_read_and_saved` does both
+  for `must_read`). An overruled
   `must_read`, one a later verdict superseded, or an unsaved paper gets nothing. When an unsaved
   paper is saved again, `paper.saved` arrives, so also listen to it to do what you skipped.
 - **Use only `events`, `store`, `core` and `gates.database`** from litwatch (and your own HTTP

@@ -260,8 +260,8 @@ once and the Gist cannot repeat a claim the Brief corrects. The Gist keeps the r
 instructions in the response schema. It replaces the Gist from the abstract as Weight does: the current Gist is the
 one from the full-text pass queued last for the current revision, else the one from analysis; a new one emits `gist.written`.
 
-**Weight from the full text** replaces Weight from the abstract (source `full_text`) and the grade, rarity and
-library follow. A digest already written does not change (it is a record, [digests.md](digests.md)).
+**Weight from the full text** replaces Weight from the abstract (source `full_text`) and the grade and rarity
+follow. A digest already written does not change (it is a record, [digests.md](digests.md)).
 
 **What a pass read.** A pass is queued for one paper revision and records what it read: the arXiv version of the
 text, its source (LaTeX or PDF), a hash of it and the paper's arXiv update it was read for. When the archive cannot

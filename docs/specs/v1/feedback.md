@@ -26,7 +26,7 @@ mistake, so corrections become per-stage error rates instead of one mixed signal
 | up | great find | nothing | on a Focus topic, the owner's word: the verdict's Fit if central or related, else related; elsewhere collected |
 
 A reaction never writes a label (first v1, decision 12). The acknowledgement says what happened ("Marked not on CoT
-monitoring; it leaves the library"). Collected reactions are shown on Quality per topic and stage over the trailing
+monitoring"). Collected reactions are shown on Quality per topic and stage over the trailing
 30 days, for the owner or an agent to read and adjust classes, rubrics and thresholds by hand. Nothing retrains
 automatically.
 

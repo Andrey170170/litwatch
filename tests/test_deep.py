@@ -190,12 +190,12 @@ def test_an_automatic_card_needs_a_must_read_or_a_pick_not_unsaved_and_a_request
 # -- which papers get one --------------------------------------------------------------------------
 
 
-async def test_a_saved_focus_must_read_gets_one_deep_pass_and_unsave_or_a_pause_cancels_it(
+async def test_a_focus_must_read_gets_one_deep_pass_and_unsave_or_a_pause_cancels_it(
     db: Session,
 ):
     await grade(db, Fit.RELATED)  # relevant: no card
     assert await deep_rows(db) == []
-    await grade(db, Fit.CENTRAL)  # must read, and so saved
+    await grade(db, Fit.CENTRAL)  # must read
     (row,) = await deep_rows(db)
     assert (row["reason"], row["state"], row["priority"]) == ("focus", "awaiting_text", 1)
     await settling.settle(db, P.id, cause=Cause.VERDICT)
@@ -352,6 +352,23 @@ async def test_a_missed_settle_is_swept_up_though_the_paper_has_its_brief(db: Se
         db, await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK), cause=Cause.VERDICT
     )
     assert [r["reason"] for r in await deep_rows(db)] == ["focus"]
+
+
+async def test_a_focus_must_read_that_lost_its_pass_is_swept_up_unless_unsaved(db: Session):
+    """The sweep takes a Focus must read with no card for being one, not for being saved: no
+    grade saves a paper. Its verdict is past the lookback and its Brief done, so nothing else
+    selects it; an Unsave leaves it out."""
+    await grade(db, Fit.CENTRAL)
+    await db.execute(
+        "UPDATE fulltext_passes SET state = 'done', arxiv_version = 2 WHERE kind = 'brief'"
+    )
+    await db.execute("DELETE FROM fulltext_passes WHERE kind = 'deep'")
+    await db.execute("UPDATE verdicts SET recorded_at = now() - interval '30 days'")
+    assert await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK) == [P.id]
+    await db.execute(
+        "INSERT INTO library (paper_id, hand, hand_at) VALUES (%s, 'unsave', now())", (P.id,)
+    )
+    assert await in_read(db, fulltext_store.candidates, RECONCILE_LOOKBACK) == []
 
 
 async def test_a_missed_settle_of_an_unsure_label_is_swept_up(db: Session):
@@ -1302,7 +1319,7 @@ async def test_a_paper_dismissed_or_unsaved_during_the_read_is_never_submitted(
 
     await db.execute("UPDATE papers SET dismissed_at = NULL")
     await db.execute("DELETE FROM fulltext_passes")
-    await grade(db, Fit.CENTRAL)  # saved, a Focus must read: an automatic pass
+    await grade(db, Fit.CENTRAL)  # a Focus must read: an automatic pass
     meanwhile.append(unsave)
     assert await work(db, with_text(P), make(fake)) == {"fulltext_dropped": 1}
     assert (fake.requests, await attempts(db)) == ([], [])

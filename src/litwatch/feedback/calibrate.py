@@ -93,7 +93,7 @@ async def answer(
 ) -> None:
     """Store an item's answers as one change of its paper (`word.change`): its labels are
     written together and settled once, by `rules`, so a Fit moved from one topic to another
-    does not take the paper out of the library and back. LookupError for no such item;
+    does not drop the paper's passes and queue them again. LookupError for no such item;
     ValueError for a missing Fit or one for a topic not at Focus."""
     async with db.read("calibrate item") as unit:
         item = await store.item(unit, session_id, position)

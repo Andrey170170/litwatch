@@ -110,31 +110,27 @@ async def test_answers_become_labels_and_appraisals(db: Session):
     assert (listed["paper_id"], listed["note"]) == (item["paper_id"], "about steering, not traces")
 
 
-async def test_a_fit_moved_between_topics_keeps_the_paper_in_the_library_throughout(db: Session):
-    """An item's labels are written together and settled once: moving its Fit from one Focus
-    topic to another emits no unsave and save between them."""
+async def test_a_must_read_moved_between_topics_keeps_its_deep_pass(db: Session):
+    """An item's labels are written together and settled once: moving a must read from one
+    Focus topic to another keeps its automatic Deep pass, never dropped and queued again."""
     second = AGENTS.model_copy(update={"depth": Depth.FOCUS, "rubric": "Tool use, end to end."})
     await settling.save_taxonomy(db, TREE.following(second))
     session_id = await calibrate.draw(Bridge(db), seed=1, size=4)
-    # Drawn above the line on its Focus topic: graded relevant, so in the library.
     (item,) = [
         i for i in await items(db, session_id) if i["topic"] == FAITH.slug and i["why"] == "above"
     ]
-    before = await library_events(db, item["paper_id"])
-    moved = {FAITH.slug: LabelValue.NONE, AGENTS.slug: LabelValue.RELATED}
+    paper_id = item["paper_id"]
+    await in_write(db, verdicts.add, verdict(paper_id, Fit.CENTRAL))  # must read since the draw
+    await settling.settle(db, paper_id, cause=Cause.VERDICT)
+    (before,) = await deep_passes(db, paper_id)
+    moved = {FAITH.slug: LabelValue.NONE, AGENTS.slug: LabelValue.CENTRAL}
     await answer(db, session_id, item["position"], Answer(fit=moved))
-    assert await library_events(db, item["paper_id"]) == before
+    assert await deep_passes(db, paper_id) == [before]
 
 
-async def library_events(conn: Session, paper_id: str) -> list[str]:
-    rows = await (
-        await conn.execute(
-            "SELECT type FROM outbox WHERE paper_id = %s AND type IN ('paper.saved', "
-            "'paper.unsaved') ORDER BY id",
-            (paper_id,),
-        )
-    ).fetchall()
-    return [r["type"] for r in rows]
+async def deep_passes(conn: Session, paper_id: str) -> list[dict]:
+    query = "SELECT id, state FROM fulltext_passes WHERE paper_id = %s AND kind = 'deep'"
+    return await (await conn.execute(query, (paper_id,))).fetchall()
 
 
 async def test_precision_judges_the_drawn_verdict_and_ignores_the_unanswered(db: Session):
