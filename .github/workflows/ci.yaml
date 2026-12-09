@@ -47,6 +47,7 @@ jobs:
       - run: uv run ruff format --check src tests
       - run: uv run ty check
       - run: uv run lint-imports
+      - run: uv run deptry src
       - run: uv run pytest --strict-markers
 
   deep:
