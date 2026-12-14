@@ -38,19 +38,23 @@ def diagnostic(text: str) -> str:
     return text
 
 
+def _private_key(key: Any) -> bool:
+    return isinstance(key, str) and _PRIVATE.search(key + ":") is not None
+
+
 def fields(value: Any) -> Any:
     """Project structured diagnostic fields without stringifying counts or flags."""
     if isinstance(value, str):
         return diagnostic(value)
     if isinstance(value, list | tuple):
         # Some header maps are stored as a list of name/value pairs.
-        if len(value) == 2 and isinstance(value[0], str) and re.fullmatch(_FIELD, value[0], re.I):
+        if len(value) == 2 and _private_key(value[0]) and not _PRIVATE.search(value[0]):
             return [WITHHELD, WITHHELD]
         return [fields(v) for v in value]
     if isinstance(value, dict):
         result = {}
         for key, v in value.items():
-            if isinstance(key, str) and _PRIVATE.search(key + ":"):
+            if _private_key(key):
                 continue
             result[key] = fields(v)
         return result

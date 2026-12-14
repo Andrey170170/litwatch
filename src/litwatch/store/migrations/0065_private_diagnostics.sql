@@ -51,7 +51,7 @@ $$;
 CREATE OR REPLACE FUNCTION pg_temp.safe_result(v jsonb) RETURNS jsonb
 LANGUAGE plpgsql STRICT AS $$
 BEGIN
-    IF NOT pg_temp.private_detail(v::text) THEN RETURN v; END IF;
+    -- Only inspect decoded strings. A JSON escape can hide the start of a field name.
     CASE jsonb_typeof(v)
         WHEN 'array' THEN
             IF jsonb_array_length(v) = 2 AND jsonb_typeof(v->0) = 'string'
@@ -59,13 +59,67 @@ BEGIN
                AND NOT pg_temp.private_detail(v->>0) THEN
                 RETURN '["[private detail withheld]", "[private detail withheld]"]'::jsonb;
             END IF;
-            RETURN (SELECT jsonb_agg(pg_temp.safe_result(value) ORDER BY ordinality)
-                    FROM jsonb_array_elements(v) WITH ORDINALITY);
+            RETURN coalesce((SELECT jsonb_agg(pg_temp.safe_result(value) ORDER BY ordinality)
+                    FROM jsonb_array_elements(v) WITH ORDINALITY), '[]');
         WHEN 'object' THEN
+            IF v->>'type' = 'review' AND coalesce(v->>'error', '') <> '' THEN
+                v := jsonb_set(v, '{error}', '"Review failed"');
+            END IF;
             RETURN coalesce((SELECT jsonb_object_agg(key, pg_temp.safe_result(value))
                 FROM jsonb_each(v) WHERE NOT pg_temp.private_detail(key || ':')), '{}');
-        ELSE RETURN to_jsonb(pg_temp.safe_detail(v #>> '{}'));
+        WHEN 'string' THEN RETURN to_jsonb(pg_temp.safe_detail(v #>> '{}'));
+        ELSE RETURN v;
     END CASE;
+END
+$$;
+
+-- Preserve step state, publication data and link counts. Only messages are diagnostics.
+CREATE OR REPLACE FUNCTION pg_temp.safe_progress(body jsonb) RETURNS jsonb
+LANGUAGE sql STRICT AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(body->'say') = 'string'
+        THEN jsonb_set(body, '{say}', to_jsonb(pg_temp.safe_detail(body->>'say')))
+        WHEN jsonb_typeof(body->'failed') = 'string'
+        THEN jsonb_set(body, '{failed}', to_jsonb(pg_temp.safe_detail(body->>'failed')))
+        WHEN body ? 'to' AND pg_input_is_valid(body->>'line', 'jsonb')
+        THEN jsonb_set(body, '{line}', to_jsonb(pg_temp.safe_line(body->>'line')))
+        ELSE body END
+$$;
+
+CREATE OR REPLACE FUNCTION pg_temp.safe_completion(result jsonb) RETURNS jsonb
+LANGUAGE sql STRICT AS $$
+    SELECT CASE WHEN jsonb_typeof(result) = 'array' THEN coalesce(
+        (SELECT jsonb_agg(pg_temp.safe_progress(value) ORDER BY ordinality)
+         FROM jsonb_array_elements(result) WITH ORDINALITY), '[]')
+        ELSE result END
+$$;
+
+-- Service notes used to quote the exception when a review or its revision failed.
+CREATE OR REPLACE FUNCTION pg_temp.safe_notes(notes jsonb) RETURNS jsonb
+LANGUAGE plpgsql STRICT AS $$
+DECLARE
+    n jsonb;
+    message text;
+    revision constant text := ' It is a revision: the reviews on record are of the drafts before it.';
+    stopped constant text := 'The revision that should have followed was not made';
+    kept jsonb := '[]';
+BEGIN
+    IF jsonb_typeof(notes) <> 'array' THEN RETURN notes; END IF;
+    FOR n IN SELECT value FROM jsonb_array_elements(notes) LOOP
+        IF n->>'source' = 'service' THEN
+            message := n->>'note';
+            IF starts_with(message, 'The read was not reviewed:') THEN
+                n := jsonb_set(n, '{note}', to_jsonb('The read was not reviewed.' ||
+                    CASE WHEN right(message, length(revision)) = revision THEN revision ELSE '' END));
+            ELSIF strpos(message, stopped || ':') > 0 THEN
+                n := jsonb_set(n, '{note}', to_jsonb(split_part(message, stopped || ':', 1)
+                    || stopped || '.'));
+            END IF;
+        END IF;
+        IF pg_temp.private_detail(n->>'url') THEN n := n - 'url'; END IF;
+        kept := kept || jsonb_build_array(pg_temp.safe_result(n));
+    END LOOP;
+    RETURN kept;
 END
 $$;
 
@@ -73,18 +127,15 @@ UPDATE inference_calls SET error = pg_temp.safe_detail(error), reply = pg_temp.s
 WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply);
 UPDATE provider_observations SET account_error = pg_temp.safe_detail(account_error)
 WHERE pg_temp.private_detail(account_error);
-UPDATE work_items SET error = pg_temp.safe_detail(error), result = pg_temp.safe_result(result)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(result::text);
-UPDATE work_results SET body = CASE
-    WHEN body ? 'to' AND pg_input_is_valid(body->>'line', 'jsonb')
-    THEN jsonb_set(body, '{line}', to_jsonb(pg_temp.safe_line(body->>'line')))
-    ELSE pg_temp.safe_result(body) END
-WHERE pg_temp.private_detail(body::text);
+UPDATE work_items SET error = pg_temp.safe_detail(error), result = pg_temp.safe_completion(result)
+WHERE pg_temp.private_detail(error) OR result IS DISTINCT FROM pg_temp.safe_completion(result);
+UPDATE work_results SET body = pg_temp.safe_progress(body)
+WHERE body IS DISTINCT FROM pg_temp.safe_progress(body);
 UPDATE work_items SET scope = jsonb_set(scope, '{error}',
     to_jsonb(pg_temp.safe_detail(scope->>'error')))
 WHERE kind = 'settle' AND pg_temp.private_detail(scope->>'error');
 UPDATE runs SET error = pg_temp.safe_detail(error), intake = pg_temp.safe_result(intake)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(intake::text);
+WHERE pg_temp.private_detail(error) OR intake IS DISTINCT FROM pg_temp.safe_result(intake);
 UPDATE jobs SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
 UPDATE step_failures SET last_error = pg_temp.safe_detail(last_error)
 WHERE pg_temp.private_detail(last_error);
@@ -93,19 +144,13 @@ WHERE pg_temp.private_detail(last_error);
 UPDATE digests SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
 UPDATE deep_attempts SET error = pg_temp.safe_detail(error), trace = pg_temp.safe_result(trace),
     reviews = pg_temp.safe_result(reviews), usage = pg_temp.safe_result(usage)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(trace::text)
-    OR pg_temp.private_detail(reviews::text) OR pg_temp.private_detail(usage::text);
+WHERE pg_temp.private_detail(error) OR trace IS DISTINCT FROM pg_temp.safe_result(trace)
+    OR reviews IS DISTINCT FROM pg_temp.safe_result(reviews)
+    OR usage IS DISTINCT FROM pg_temp.safe_result(usage);
 UPDATE deep_cards SET error = pg_temp.safe_detail(error), stats = pg_temp.safe_result(stats)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(stats::text);
--- Process notes can quote a failed fetch or review. Drop a private link altogether so the
--- optional URL stays valid. Leave the rest of the read untouched.
-UPDATE deep_cards SET card = jsonb_set(card, '{process_notes}', (
-    SELECT jsonb_agg(pg_temp.safe_result(
-        CASE WHEN pg_temp.private_detail(note->>'url') THEN note - 'url' ELSE note END
-    ) ORDER BY ordinality)
-    FROM jsonb_array_elements(card->'process_notes') WITH ORDINALITY AS n(note, ordinality)
-)) WHERE jsonb_typeof(card->'process_notes') = 'array'
-    AND pg_temp.private_detail((card->'process_notes')::text);
+WHERE pg_temp.private_detail(error) OR stats IS DISTINCT FROM pg_temp.safe_result(stats);
+UPDATE deep_cards SET card = jsonb_set(card, '{process_notes}', pg_temp.safe_notes(card->'process_notes'))
+WHERE card->'process_notes' IS DISTINCT FROM pg_temp.safe_notes(card->'process_notes');
 UPDATE integration_cursors SET last_error = pg_temp.safe_detail(last_error),
     setup_error = pg_temp.safe_detail(setup_error)
 WHERE pg_temp.private_detail(last_error) OR pg_temp.private_detail(setup_error);

@@ -39,7 +39,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core import work as classes
 from litwatch.core.fulltext import TEXT_PRIORITY
-from litwatch.core.privacy import diagnostic, fields
+from litwatch.core.privacy import diagnostic
 from litwatch.core.work import (
     NIGHTLIES,
     Child,
@@ -260,7 +260,7 @@ def _item(row: dict[str, Any]) -> WorkItem:
         outcome=Outcome(row["outcome"]) if row["outcome"] else None,
         error=diagnostic(row["error"]) if row["error"] else row["error"],
         priority=row["priority"],
-        result=fields(row["result"]),
+        result=_completion(row["result"]),
         cancel_asked=row["cancel_asked"],
         level=row["level"],
         parent=row["parent_id"],
@@ -932,7 +932,7 @@ async def end(
         return False
     if held["cancel_asked"] is not None and (error or "").startswith(STOPPED):
         error = CANCELLED  # the owner's cancel, committed first, is what ended it
-    kept = None if result is None else Jsonb(fields(result))
+    kept = None if result is None else Jsonb(_completion(result))
     await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = %s, error = %s, cost = %s, "
         "result = %s, ended_at = %s, lease_token = NULL, lease_until = NULL, "
@@ -1195,10 +1195,20 @@ async def asked_to_cancel(unit: ReadUnit, item_ids: Collection[int]) -> list[int
     return [r["id"] for r in rows]
 
 
+def _completion(result: Any) -> Any:
+    """Only command output and nightly summaries carry messages. Steps keep their state."""
+    if isinstance(result, list):
+        return [_result(entry) if isinstance(entry, dict) else entry for entry in result]
+    return result
+
+
 def _result(body: dict[str, Any]) -> dict[str, Any]:
-    """Project command progress on write and when following an older, unmigrated item."""
+    """Redact command messages and the link finder's failure on write and on replay."""
+    for key in ("say", "failed"):
+        if isinstance(message := body.get(key), str):
+            return body | {key: diagnostic(message)}
     if "to" not in body:
-        return fields(body)
+        return body
     # Only the error (classifier or Brief) and detail (ladder) are diagnostics.
     # Keep the research output, destination and resume keys intact.
     record = json.loads(body["line"])

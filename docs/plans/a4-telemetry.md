@@ -391,7 +391,9 @@ measurements. CI enforcement follows in P10.
 Migration 0065 removes private detail from earlier errors, failed captures, command output,
 intake reports and Deep diagnostics. It preserves the schema, unsettled work, charges,
 validated evaluation outputs, cards apart from private process notes and the refusal markers used
-by recovery. Redaction is permanent. Stop `serve` before switching images. Keep the verified P1
+by recovery. Deep review failures keep the outcome and the draft it applies to. The underlying
+exception is omitted from process notes and trace events. Redaction is permanent in the database.
+Earlier backups are unchanged. Stop `serve` before switching images. Keep the verified P1
 image as the rollback target for later stages. If an emergency return to pre-P1 is necessary,
 disable debug and avoid provider calls there. The older writer can disclose account data again.
 Before resuming P1, stop the older service, remove **only** version 65 from `schema_migrations`

@@ -331,3 +331,61 @@ async def test_deep_process_notes_keep_the_card_and_drop_private_links(conn: Ses
     await conn.execute("DELETE FROM schema_migrations WHERE version=65")
     await store.migrate(conn)
     await check_storage()
+
+
+@pytest.mark.parametrize("header", ["anthropic-workspace-id", "Zotero-API-Key", "Authorization"])
+async def test_decoded_trace_fields_agree_before_and_after_migration(conn: Session, header: str):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    trace = [
+        {"type": "review", "round": 1, "error": "quota exceeded for " + SECRET},
+        {"headers": [[header, SECRET], ["Accept", "application/json"]], "meta": {header: SECRET}},
+        {"error": "failed\nAuthorization: Basic " + SECRET},
+        {"ok": False, "usage": [0, None, {}, []]},
+    ]
+    await conn.execute("INSERT INTO deep_attempts(paper_id,automatic) VALUES (%s,false)", (P.id,))
+    await in_write(conn, integrations.attempt_ended, 1, {}, None, trace=trace)
+
+    async def read():
+        return (await (await conn.execute("SELECT trace FROM deep_attempts")).fetchone())["trace"]
+
+    new = await read()
+    await conn.execute("UPDATE deep_attempts SET trace=%s", (Jsonb(trace),))
+    old = await in_read(conn, integrations.attempt_trace, 1)
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    migrated = await read()
+    assert migrated == new == old
+    assert SECRET not in str(migrated) and migrated[-1] == trace[-1]
+    assert migrated[0]["round"] == 1 and migrated[0]["error"]
+    assert migrated[1]["headers"][1] == trace[1]["headers"][1]
+
+
+async def test_migration_preserves_non_diagnostic_execution_results(conn: Session):
+    result = {"counts": {"token": 1}, "coverage": {"why": REASON}, **OUTPUT}
+    await conn.execute(
+        "INSERT INTO work_items(kind,key,result) VALUES ('nightly:intake','example',%s)",
+        (Jsonb(result),),
+    )
+    for _ in range(2):
+        item = await in_read(conn, work.get, 1)
+        assert item and item.result == result
+        await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+        await store.migrate(conn)
+
+
+async def test_link_failure_keeps_recovery_record_without_the_credential(conn: Session):
+    await conn.execute("INSERT INTO work_items(kind,key) VALUES ('links','test')")
+    item = await in_read(conn, work.get, 1)
+    assert item
+    original = {"failed": ERROR, "model": "test", "usage": {"input": 8, "list_cost": 0.0}}
+    await in_write(conn, work.put_result, item, original)
+    await conn.execute("INSERT INTO work_results(work_id,body) VALUES (1,%s)", (Jsonb(original),))
+    before = await in_read(conn, work.results, 1)
+    assert SECRET not in str(before)
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    rows = await (await conn.execute("SELECT body FROM work_results")).fetchall()
+    assert len(rows) == 2 and SECRET not in str(rows)
+    for row in rows:
+        assert row["body"]["failed"].startswith("account:")
+        assert row["body"]["usage"] == original["usage"]

@@ -67,9 +67,42 @@ def _diagnostics(value: Any) -> Jsonb | None:
     return Jsonb(stored_json(fields(value))) if value is not None else None
 
 
+# Deep can quote a provider exception in an otherwise public process note. Retain only
+# the review outcome and which draft it applies to. See migration 0065 for older reads.
+_UNREVIEWED = "The read was not reviewed"
+_REVISION = " It is a revision: the reviews on record are of the drafts before it."
+_STOPPED = "The revision that should have followed was not made"
+
+
+def _review_note(text: str) -> str:
+    if text.startswith(_UNREVIEWED + ":"):
+        return _UNREVIEWED + "." + (_REVISION if text.endswith(_REVISION) else "")
+    if _STOPPED + ":" in text:
+        return text.partition(_STOPPED + ":")[0] + _STOPPED + "."
+    return text
+
+
+def _trace(trace: list[Any] | None) -> list[Any] | None:
+    if trace is None:
+        return None
+    return fields(
+        [
+            event | {"error": "Review failed"}
+            if isinstance(event, dict) and event.get("type") == "review" and event.get("error")
+            else event
+            for event in trace
+        ]
+    )
+
+
 def _notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A private link is optional. A redaction marker would make it an invalid URL."""
-    safe = fields(notes)
+    safe = fields(
+        [
+            note | {"note": _review_note(note["note"])} if note.get("source") == "service" else note
+            for note in notes
+        ]
+    )
     for note in safe:
         if WITHHELD in (note.get("url") or ""):
             del note["url"]
@@ -237,7 +270,7 @@ async def attempt_ended(
             "usage": _diagnostics(usage),
             "error": error and stored(error),
             "failure": failure,
-            "trace": _diagnostics(trace),
+            "trace": Jsonb(stored_json(_trace(trace))) if trace is not None else None,
             "reviews": _diagnostics(reviews),
             "id": attempt_id,
         },
@@ -322,7 +355,7 @@ async def attempt_trace(unit: ReadUnit, attempt_id: int) -> list[Any] | None:
     row = await (
         await unit.execute("SELECT trace FROM deep_attempts WHERE id = %s", (attempt_id,))
     ).fetchone()
-    return fields(row["trace"]) if row else None
+    return _trace(row["trace"]) if row else None
 
 
 async def attempt_reviews(unit: ReadUnit, attempt_id: int) -> list[Any] | None:

@@ -2,18 +2,21 @@
 
 import httpx
 import pytest
+from psycopg.types.json import Jsonb
 
+from litwatch import store
 from litwatch.core import FAILED_RUNS
 from litwatch.core.links import Identity
 from litwatch.core.privacy import WITHHELD
 from litwatch.integrations.deep import Deep, DeepClient
 from litwatch.publications import SourceError
-from litwatch.store import links, papers
+from litwatch.store import integrations, links, papers
 from tests import settling
 from tests.conftest import FAITH, TREE, paper
 from tests.fakes_http import FakeArchive, mock
 from tests.mcp_client import READ_TOKEN, TOKEN, call, mcp_app, ok, serving
 from tests.sessions import Session, in_write
+from tests.test_mcp import READ
 
 SECRET = "projection-canary"
 PREFIX = "writer refused 403 "
@@ -163,3 +166,49 @@ async def test_mcp_does_not_return_unexpected_exception_text(conn: Session):
     async with serving(mcp_app(conn, Broken())) as http:
         answer, error = await call(http, "get_paper", paper_id=P.id)
     assert error and PREFIX not in answer and SECRET not in answer
+
+
+async def test_deep_review_exception_is_not_a_research_note(conn: Session):
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers.upsert, [P])
+    why = "account " + SECRET + " exceeded limit"
+    unreviewed = f"The read was not reviewed: the review could not run ({why})."
+    revision = " It is a revision: the reviews on record are of the drafts before it."
+    failed = "The read did not pass its review: scores below 4: clarity 3."
+    skipped = f"The revision that should have followed was not made: {why}."
+    notes = [
+        {"source": "service", "kind": "tool", "note": unreviewed + revision},
+        {"source": "service", "kind": "review", "note": failed + " " + skipped},
+    ]
+    read = READ | {"process_notes": notes}
+    await in_write(
+        conn,
+        integrations.put_card,
+        P.id,
+        read,
+        "deep",
+        {},
+        revision=1,
+        version=1,
+        source="latex",
+        pass_id=None,
+    )
+
+    async def stored_card():
+        return (await (await conn.execute("SELECT card FROM deep_cards")).fetchone())["card"]
+
+    written = await stored_card()
+    await conn.execute("UPDATE deep_cards SET card=%s", (Jsonb(read),))
+    async with serving(mcp_app(conn)) as http:
+        answer = await ok(http, "get_paper", paper_id=P.id)
+        page = await http.get(
+            f"/api/papers/{P.id}", headers={"authorization": f"Bearer {READ_TOKEN}"}
+        )
+    assert page.status_code == 200
+    for body in (page.text, answer):
+        assert "not reviewed" in body and "drafts before it" in body and "clarity 3" in body
+        assert SECRET not in body
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    assert written == await stored_card()
+    assert SECRET not in str(written) and written["sections"] == READ["sections"]
