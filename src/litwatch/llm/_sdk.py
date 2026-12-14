@@ -38,6 +38,42 @@ def billing(error: object) -> bool:
     return (isinstance(code, str) and code in BILLING) or error.get("type") == "insufficient_quota"
 
 
+# Project known causes to fixed text. Even a short provider message or a plausible-looking
+# code can quote an input, a key or an account identifier.
+_REASONS = {
+    "context_length_exceeded": "prompt is too long",
+    "invalid_json_schema": "invalid schema",
+    "invalid_api_key": "invalid API key",
+    "model_not_found": "model not found",
+    "unsupported_parameter": "unsupported parameter",
+    "data_residency_mismatch": "data_residency_mismatch",
+    "rate_limit_exceeded": "rate_limit_exceeded",
+    "server_error": "server_error",
+    "invalid_json_line": "invalid JSON line",
+    "invalid_request_error": "invalid request",
+}
+
+
+def reason(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    if isinstance(body.get("error"), dict):
+        body = body["error"]
+    if billing(body):
+        return "account limit"
+    message = body.get("message")
+    if isinstance(message, str):
+        normalized = message.lower()
+        for hint in ("prompt is too long", "invalid schema", "insufficient credits"):
+            if hint in normalized:
+                return hint
+    for field in ("code", "type"):
+        code = body.get(field)
+        if isinstance(code, str) and code in _REASONS:
+            return _REASONS[code]
+    return None
+
+
 def _failure(exc: Exception, router: bool) -> Exception:
     name = type(exc).__name__
     if not isinstance(exc, (openai.APIError, anthropic.APIError)):
@@ -62,9 +98,10 @@ def _failure(exc: Exception, router: bool) -> Exception:
     if isinstance(exc, (openai.APIStatusError, anthropic.APIStatusError)):
         if exc.status_code >= 500:  # it may have run, billed or not
             return ProviderError(name, transient=True, unanswered=True)
-        return ProviderError(
-            f"{name} (HTTP {exc.status_code})", account=exc.status_code in ACCOUNT_STATUSES
-        )
+        detail = f"{name} (HTTP {exc.status_code})"
+        if why := reason(exc.body):
+            detail += f": {why}"
+        return ProviderError(detail, account=exc.status_code in ACCOUNT_STATUSES)
     return ProviderError(name)
 
 

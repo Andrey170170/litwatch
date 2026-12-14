@@ -1198,12 +1198,15 @@ async def asked_to_cancel(unit: ReadUnit, item_ids: Collection[int]) -> list[int
 async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> None:
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
-    # An evaluation line is itself a JSON object. Keep it resumable, including its charge.
+    # Evaluation lines carry research outputs and resume keys. Only classify and briefs'
+    # error and the ladder's detail are diagnostics.
     if "to" in body:
-        line = body["line"]
-        if diagnostic(line) != line:
-            line = json.dumps(fields(json.loads(line)), ensure_ascii=False)
-        kept = {"to": body["to"], "line": line}
+        kept = body
+        record = json.loads(body["line"])
+        for key in ("error", "detail"):
+            if isinstance(value := record.get(key), str) and (safe := diagnostic(value)) != value:
+                record[key] = safe
+                kept = body | {"line": json.dumps(record, ensure_ascii=False)}
     else:
         kept = fields(body)
     await unit.execute(

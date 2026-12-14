@@ -18,6 +18,7 @@ from openai.lib._pydantic import to_strict_json_schema
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
 from litwatch.llm._sdk import billing, errors, label
+from litwatch.llm._sdk import reason as failure_reason
 from litwatch.llm.batches import Answered, Staged
 from litwatch.llm.prices import openai_cost, openai_model
 from litwatch.llm.types import ACCOUNT_STATUSES, ProviderError, Reply, Request, Stop, Usage
@@ -140,7 +141,7 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
             return refused
         code = error.get("code")
         transient = code in ("server_error", "rate_limit_exceeded")
-        detail = code if transient or code == "data_residency_mismatch" else "unknown error"
+        detail = failure_reason(error) or "unknown error"
         raise ProviderError(f"response failed: {detail}", transient=transient, usage=usage)
     parts = [
         part
@@ -192,7 +193,8 @@ def _answer(line: dict[str, Any], batch_id: str, model: str) -> Answered:
     if refused := _refusal(error, unbilled):
         return refused
     if code in ACCOUNT_STATUSES or (code == 429 and billing(error)):
-        return ProviderError(f"HTTP {code} in batch {batch_id}", account=True)
+        why = failure_reason(error) or "account error"
+        return ProviderError(f"HTTP {code} in batch {batch_id}: {why}", account=True)
     return None
 
 
@@ -293,7 +295,12 @@ class OpenAIProvider:
             if batch is None:
                 raise ProviderError(f"batch {batch_id} is gone")
             if batch.status == "failed":
-                log.warning("batch %s failed", batch_id)
+                issues = getattr(batch, "errors", None)
+                if hasattr(issues, "model_dump"):
+                    issues = issues.model_dump()
+                entries = issues.get("data") if isinstance(issues, dict) else None
+                why = failure_reason(entries[0]) if isinstance(entries, list) and entries else None
+                log.warning("batch %s failed: %s", batch_id, why or "unknown error")
             model = openai_model(diagnostic(batch.model or ""))
             for file_id in (batch.output_file_id, batch.error_file_id):
                 if file_id is None:

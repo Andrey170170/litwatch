@@ -1,30 +1,52 @@
 -- A4 P1. Old SDK exception strings sometimes include the entire response, possibly truncated.
--- Withhold unsafe strings wholesale. Keep outcome prefixes (batch recovery and refusal checks),
+-- Keep context before private fields, including outcome prefixes (batch recovery and refusal checks),
 -- validated outputs, work identities, charges and counts. Safe to repeat after an older writer.
-CREATE OR REPLACE FUNCTION pg_temp.private_detail(s text) RETURNS boolean
+CREATE OR REPLACE FUNCTION pg_temp.private_at(s text) RETURNS integer
 LANGUAGE sql IMMUTABLE STRICT AS $$
-    SELECT s ~* $re$(?x)
+    SELECT regexp_instr(s, $re$(?ix)
         (\m|_)((user|account|organi[sz]ation|project)[\s_-]?id
         |(proxy[\s_-]?)?authorization|(x[\s_-]?)?api[\s_-]?key
-        |((access|refresh|auth|id)[\s_-]?)?token|password|secret|cookie|set-cookie)\M[\\'"\s]*[:=]
+        |(access|refresh|auth|api|bearer|id)[\s_-]?token|cookie|set-cookie)\M[\\'"\s]*[:=]
+        |(^|["'{,:;]|_)\s*(token|password|secret)\M[\\'"\s]*[:=]
+        |\m(token|password|secret)\s*=
         |\m(user|account|organi[sz]ation|project)[_-]id\s+\S
         |\mbearer\s+\S
         |\msk-[\w-]{8,}
         |\m[a-z][a-z0-9+.-]*://[^\s/]*@
-        |\mhttps?://\S*\?
-        |[?&](x-amz-\w+|x-goog-\w+|signature|sig)=
-    $re$
+        |[?&](x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)=
+    $re$)
+$$;
+
+CREATE OR REPLACE FUNCTION pg_temp.private_detail(s text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT pg_temp.private_at(s) > 0
 $$;
 
 CREATE OR REPLACE FUNCTION pg_temp.safe_detail(s text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
-    SELECT CASE WHEN pg_temp.private_detail(s) THEN
-        coalesce(substring(s from '^((?:account|provider|refused|invalid|timeout|truncated): )'), '')
+    SELECT CASE WHEN pos > 0 THEN split_part(left(s, pos - 1), '{', 1)
         || '[private detail withheld]' ELSE s END
+    FROM (SELECT pg_temp.private_at(s) AS pos) p
 $$;
 
 -- A command's progress can include an evaluation record encoded as a JSON line. The CLI
 -- needs the line, including the paper identity and its cost, to resume without resending.
+CREATE OR REPLACE FUNCTION pg_temp.safe_line(s text) RETURNS text
+LANGUAGE plpgsql STRICT AS $$
+DECLARE
+    record_body jsonb := s::jsonb;
+    k text;
+BEGIN
+    FOREACH k IN ARRAY ARRAY['error', 'detail'] LOOP
+        IF pg_temp.private_detail(record_body->>k) THEN
+            record_body := jsonb_set(record_body, ARRAY[k],
+                                     to_jsonb(pg_temp.safe_detail(record_body->>k)));
+        END IF;
+    END LOOP;
+    RETURN CASE WHEN record_body = s::jsonb THEN s ELSE record_body::text END;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION pg_temp.safe_result(v jsonb) RETURNS jsonb
 LANGUAGE plpgsql STRICT AS $$
 BEGIN
@@ -37,10 +59,10 @@ BEGIN
             RETURN coalesce((SELECT jsonb_object_agg(key,
                 CASE WHEN key = 'to' AND v ? 'line' THEN value
                      WHEN key = 'line' AND v ? 'to' AND pg_input_is_valid(v->>'line', 'jsonb')
-                     THEN to_jsonb(pg_temp.safe_result((v->>'line')::jsonb)::text)
+                     THEN to_jsonb(pg_temp.safe_line(v->>'line'))
                      ELSE pg_temp.safe_result(value) END)
                 FROM jsonb_each(v) WHERE NOT pg_temp.private_detail(key || ':')), '{}');
-        ELSE RETURN to_jsonb('[private detail withheld]'::text);
+        ELSE RETURN to_jsonb(pg_temp.safe_detail(v #>> '{}'));
     END CASE;
 END
 $$;

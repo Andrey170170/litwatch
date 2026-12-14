@@ -23,6 +23,22 @@ SECRET = "private-canary"
 ERROR = f"""account: PermissionDeniedError: Error code: 403 - {{'user_id': '{SECRET}'}}"""
 
 
+PUBLIC = "DBLP 503 for 2610.00001 at https://sparql.dblp.org/sparql?query=paper"
+REASON = "The register token: a way to route attention."
+OUTPUT = {"gist": "In this model, token=0 marks padding."}
+
+
+def test_plain_http_diagnostics_and_research_terms_survive():
+    assert stored(PUBLIC) == PUBLIC
+    assert stored(REASON) == REASON
+    signed = "503 for 2610.00001 at https://example.org/file?key=" + SECRET
+    safe = TextFormatter("%(levelname)s %(message)s").format(
+        logging.LogRecord("test", logging.ERROR, "x", 1, signed, (), None)
+    )
+    assert safe.startswith("ERROR 503 for 2610.00001") and SECRET not in safe
+    assert stored(f"{work.STOPPED}: api_token={SECRET}").startswith(work.STOPPED)
+
+
 def test_logs_do_not_echo_nested_credentials_or_signed_urls():
     try:
         try:
@@ -92,13 +108,18 @@ async def test_upgrade_scrubs_old_copies_without_changing_work_or_charges(
         "INSERT INTO work_results(work_id,body) VALUES (%s,%s)",
         (item["id"], Jsonb({"say": ERROR, "count": 0})),
     )
-    line = json.dumps({"paper_id": "2610.00001", "cost": 0, "error": ERROR})
+    await conn.execute("INSERT INTO runs(kind,error) VALUES ('publications',%s)", (PUBLIC,))
+    line = json.dumps(
+        {"paper_id": "2610.00001", "cost": 0, "error": ERROR, "reason": REASON, "output": OUTPUT}
+    )
     await conn.execute(
         "INSERT INTO work_results(work_id,body) VALUES (%s,%s)",
         (item["id"], Jsonb({"line": line, "to": "out.jsonl"})),
     )
     unsafe = [
         f"OPENROUTER_API_KEY={SECRET}",
+        "provider: HTTP 400 " + json.dumps({"message": SECRET, "user_id": SECRET}),
+        f"serve stopped while it ran: api_token={SECRET}",
         f"https://host.example/file?X-Amz-Signature={SECRET}",
         f"account: user_id {SECRET}",
         f"provider: Authorization: Bearer {SECRET}",
@@ -118,6 +139,11 @@ async def test_upgrade_scrubs_old_copies_without_changing_work_or_charges(
     [(_, body), (_, progress)] = await in_read(conn, work.results, item["id"])
     assert SECRET not in str(progress)
     record = json.loads(progress["line"])
+    assert record["reason"] == REASON and record["output"] == OUTPUT
+    public = await (
+        await conn.execute("SELECT error FROM runs WHERE kind='publications'")
+    ).fetchone()
+    assert public["error"] == PUBLIC
     assert record["paper_id"] == "2610.00001" and record["cost"] == 0
     assert SECRET not in str(body) and body["count"] == 0
     refusal, error, benign = await calls(conn)
@@ -134,10 +160,11 @@ async def test_new_command_progress_preserves_the_evaluation_line(conn: Session)
     await conn.execute("INSERT INTO work_items(kind,key) VALUES ('command:classify','eval')")
     item = await in_read(conn, work.get, 1)
     assert item
-    raw = {"paper_id": "2610.00001", "cost": 0, "error": ERROR}
+    raw = {"paper_id": "2610.00001", "cost": 0, "error": ERROR, "reason": REASON, "output": OUTPUT}
     await in_write(conn, work.put_result, item, {"to": "progress", "line": json.dumps(raw)})
     [(_, body)] = await in_read(conn, work.results, item.id)
     assert SECRET not in str(body) and body["to"] == "progress"
     kept = json.loads(body["line"])
+    assert kept["reason"] == REASON and kept["output"] == OUTPUT
     assert kept["paper_id"] == raw["paper_id"] and kept["cost"] == 0
     assert kept["error"].startswith("account:")

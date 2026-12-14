@@ -526,6 +526,21 @@ async def test_sdk_errors_leave_only_the_classification_and_no_exception_chain(
     )
 
 
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("prompt is too long: private-input", "prompt is too long"),
+        ("Invalid schema for response_format: private-schema", "invalid schema"),
+    ],
+)
+async def test_bad_requests_keep_a_safe_explanation(message, reason):
+    error = status_error(anthropic, 400, {"message": message, "user_id": "private-account"})
+    with pytest.raises(ProviderError) as caught:
+        await AnthropicProvider(client=SdkClient(error)).complete(HAIKU, REQUEST)
+    detail = str(caught.value)
+    assert "400" in detail and reason in detail and "private" not in detail
+
+
 async def test_anthropic_batch_read_errors_discard_the_sdk_exception_but_404_is_still_gone():
     retrieve = AsyncMock(side_effect=[status_error(anthropic, n) for n in (404, 500, 401)])
     batches = SimpleNamespace(retrieve=retrieve)
@@ -603,9 +618,11 @@ async def test_openai_batch_errors_never_echo_error_fields_or_log_the_error_body
     assert "private" not in str(error)
     failed = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
     client.end(failed, failed=True)
-    client.made[failed].errors = {"data": [{"message": "private-message"}]}
+    client.made[failed].errors = {
+        "data": [{"code": "invalid_json_line", "message": "private-message"}]
+    }
     assert await provider.results(failed) == {}
-    assert "failed" in caplog.text and "private" not in caplog.text
+    assert "invalid JSON line" in caplog.text and "private" not in caplog.text
 
 
 @pytest.mark.parametrize(

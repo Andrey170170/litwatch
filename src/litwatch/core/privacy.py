@@ -1,7 +1,7 @@
 """Safe diagnostic text. Provider adapters first select the fields safe to disclose.
 
 Never try to guess the end of a secret in a truncated error, a nested repr or a traceback.
-Withhold the affected string, preserving the call outcome used by retry and fallback.
+Keep the context before the first private field, including retry and fallback markers.
 """
 
 import re
@@ -11,27 +11,30 @@ WITHHELD = "[private detail withheld]"
 _FIELD = (
     r"(?:user|account|organization|organisation|project)[ _-]?id|"
     r"(?:proxy[ _-]?)?authorization|(?:x[ _-]?)?api[ _-]?key|"
-    r"(?:access|refresh|auth|id)[ _-]?token|token|password|secret|cookie|set-cookie"
+    r"(?:access|refresh|auth|api|bearer|id)[ _-]?token|cookie|set-cookie"
 )
+# A bare "token:" occurs in paper prose. Match credentials in assignments, structured
+# fields and query parameters without erasing a paper's discussion of tokens.
 _PRIVATE = re.compile(
     rf"""(?ix)
     (?:\b|_)(?:{_FIELD})\b[\\'"\s]*[:=]
+    | (?:^|["'{{,:;]|_)\s*(?:token|password|secret)\b[\\'"\s]*[:=]
+    | \b(?:token|password|secret)\s*=
     | \b(?:user|account|organization|organisation|project)[_-]id\s+\S
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
     | \b[a-z][a-z0-9+.-]*://[^\s/]*@
-    | \bhttps?://\S*\?
-    | [?&](?:x-amz-\w+|x-goog-\w+|signature|sig)=
+    | [?&](?:x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)=
     """
 )
-_KIND = re.compile(r"^(account|provider|refused|invalid|timeout|truncated):")
 
 
 def diagnostic(text: str) -> str:
-    if not _PRIVATE.search(text):
-        return text
-    kind = _KIND.match(text)
-    return f"{kind[0]} {WITHHELD}" if kind else WITHHELD
+    if match := _PRIVATE.search(text):
+        # An SDK body may repeat the private value in a message before its labelled field.
+        prefix = text[: match.start()].partition("{")[0]
+        return prefix + WITHHELD
+    return text
 
 
 def fields(value: Any) -> Any:

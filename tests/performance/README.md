@@ -35,8 +35,10 @@ export that revision with `git archive` into an empty scratch directory and copy
 package into its `tests/`. Run there with that revision's sources on `PYTHONPATH` and its locked
 dependencies. Alternate base and candidate on the same host and database settings for five pairs,
 using a fresh pytest process each time. Compare median elapsed time and allocated growth per 1,000
-papers. The P1 reference trial was 143.61 seconds and 26,255,360 bytes (10.02 MiB per 1,000 papers)
-on local Postgres 17 with durability disabled. Remeasure the base with each comparison.
+papers. Use production-like storage and keep `fsync`, `full_page_writes` and `synchronous_commit` on
+for V10. With these settings on local Postgres 17 the pre-A4 reference trial took 147.42 seconds
+and retained 28,475,392 bytes (10.86 MiB per 1,000 papers). Remeasure the base with each
+comparison. The CI cluster with durability disabled only measures changes under CI conditions.
 
 Query ceilings and the [web budgets](../../web/bench/flows.ts) are measured on the pre-A4 app.
 A change to a ceiling needs its own explanation and evidence in the diff. Timings are reports.
