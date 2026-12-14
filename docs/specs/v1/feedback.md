@@ -53,6 +53,13 @@ A miss is a paper the owner found elsewhere that litwatch should have surfaced. 
    pipeline disagrees with the owner, the owner's answer stands and the disagreement is shown on the miss under
    Settings and counted on Quality. That record is what says whether classification or grading missed it.
 
+From [A4](../architecture/a4-telemetry.md#two-histories-in-settings), freeze the report's paper revision,
+relevant taxonomy and thresholds, owner's assessment and completed stage results. Fill pending cells once from
+the first subsequent results for the report's paper revision and rules. Show what the pipeline would do now
+beside the original, excluding the report's own effect. Mark stale or missing evidence, including a missing
+original for an older report. Resolved records the owner's decision alone. It preserves the diagnosis and the owner's
+word even if the pipeline would still miss the paper.
+
 ## The library
 
 Saved papers: what the owner saves by hand (any paper: a Focus must read, an Area pick, a search result) or reports

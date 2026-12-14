@@ -1,6 +1,9 @@
 # Architecture
 
-Status (2026-12-09): **agreed; A0, A1, A2 and A3 built,** A3 ([`architecture/a3-lanes.md`](architecture/a3-lanes.md)) deployed on 2026-12-07 and checked on the night of 2026-12-08 (V7); A4 next. This is the shape of litwatch's backend rework: the rules every part of
+Status (2026-12-14) — **agreed, A0 through A3 built.** [A3](architecture/a3-lanes.md) deployed on 2026-12-07
+and checked on the night of 2026-12-08 (V7). [A4](architecture/a4-telemetry.md) shaped, blueprint next.
+
+This is the shape of litwatch's backend rework, the rules every part of
 the backend follows, and the milestones that bring the code to them. It fixes only what every milestone depends on.
 How each gate works inside is settled by that milestone's own shape and plan, under
 [`architecture/`](architecture/) and [`../plans/`](../plans/). A milestone may amend this spec, in its own PR,
@@ -111,12 +114,12 @@ One gate per shared resource. Nothing reaches the resource except through its ga
 
 ## Telemetry
 
-Each gate records its events on the work record it serves: admitted, waited, ran and ended for Work; calls and
-retries for Model and Fetch; slow units and lock waits for Database. They are kept in Postgres with a retention
-window; stdout logs stay for diagnostics. **The normal level is enough to debug an ordinary failure:** a failed model
-call keeps its request and raw reply, a failed fetch its status and an excerpt of the response. Debug mode keeps
-everything, and lets a pipeline run a step at a time. The Jobs page becomes a view of these records: a log of all
-work, not only the jobs the owner asked for.
+[A4](architecture/a4-telemetry.md) makes Jobs the activity log of all work. Each gate records events against
+the work, request or system activity it serves. Normal mode supports statistics and ordinary failure diagnosis,
+including the request and any reply of a failed model call. Debug adds successful captures and finer timings.
+Raw captures are for the owner's CLI only. The owner can also run a step on its own, dry by default.
+Keep the records in Postgres, expire detail and keep stdout for diagnostics.
+HTTP recording starts with representative clients in A4 and reaches all Fetch clients in A5.
 
 ## Layout and enforcement
 
@@ -147,8 +150,8 @@ merged; [`../backlog.md`](../backlog.md) lists them under each milestone.
 | **A1** | Database gate | one pool; short units, snapshot reads; locks named, ordered and owned by the gate; the runtime nesting check; settling a paper cheap and done once per paper | shape → blueprint → drive |
 | **A2** | Work gate | every loop is a Worker taking items from the Work gate; one work record per item; one Model gate per process, with the OpenAI adapter; deliveries are work items; work and request attribution in context, with its runtime check; the CLI submits and waits. Behaviour otherwise unchanged, but for one new kind of work, the release-link finder | shape → blueprint → drive |
 | **A3** | Lanes and the Orchestrator | no run lock; the nightly submits child work; the owner's work runs during it; taxonomy edits commit, then re-settle | shape → blueprint → drive |
-| **A4** | Telemetry and the activity log | gate events on work records; normal and debug levels; the Jobs page as the log of all work | shape (with sketches) → blueprint → drive |
-| **A5** | Fetch, Compute and Files gates | all HTTP, blocking work and paper files behind their gates; the Postgres limiter; the bypass checks with empty lists | blueprint each; shape for Files |
+| **A4** | [Telemetry and the activity log](architecture/a4-telemetry.md) | Gate events on work records, normal and debug levels, Jobs as the log of all work | blueprint → drive |
+| **A5** | Fetch, Compute and Files gates | all HTTP, blocking work and paper files behind their gates, HTTP telemetry complete; the Postgres limiter; the bypass checks with empty lists | blueprint each; shape for Files |
 | **A6** | The archive folded in | catalog and downloads in litwatch's Postgres on the ParadeDB image; the download worker a second process from the same image; search as good as today's; everything in compose; one cutover night | shape → blueprint → drive, with a switch plan |
 | **A7** | Search rebuilt | a benchmark and its goals set, then work until they are met | its own project |
 
