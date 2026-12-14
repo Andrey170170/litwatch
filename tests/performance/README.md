@@ -1,0 +1,42 @@
+# A4 performance checks
+
+Run these opt-in checks from the repository root with the locked dev dependencies and a
+**disposable** Postgres 17 `TEST_DATABASE_URL`. Use the [host setup](../../docs/agents/dev-host.md)
+and one suite at a time per cluster. The test fixtures create and remove their own schemas.
+Check that the benchmarks ran. Without a database, ordinary pytest skips database tests.
+
+```sh
+env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATABASE_URL" \
+    .venv/bin/python -m pytest -qs tests/performance/api.py
+env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATABASE_URL" \
+    .venv/bin/python -m pytest -qs tests/performance/nightly.py
+(cd web && env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" pnpm perf)
+```
+
+## Reading the results
+
+- [API](api.py) seeds 50,000 papers across 30 nights and the projections the routes read.
+  Each of 20 pairs makes a first request on a new application and pool, then repeats it there.
+  Cold refers to the application. PostgreSQL and OS caches stay in place. The clock measures
+  the in-process HTTP request through serialization. Each JSON record reports median and p95
+  milliseconds and the number of store queries through the read unit, excluding transaction
+  setup. Check the returned content before accepting the measurement.
+- [Web](../../web/README.md#performance-budgets) uses separate scripted responses to isolate
+  the bundle size and React commits from server and network timing.
+- [Nightly](nightly.py) starts with a fresh schema. The Monday listing has 2,500 distinct
+  papers, fixed provider responses and two full batches. All six steps run through the Work
+  gate. The Field grades need no daily writer and the digests are empty. There is no archive,
+  external download or paid inference. Elapsed time includes the final drain. Retained storage
+  measures the change in allocated bytes of the schema's tables, indexes and TOAST, including
+  reusable space. Set `NIGHTLY_PAPERS=64` inside the clean environment for a smoke run.
+
+The pre-A4 reference is `954d7892`. For [V10](../../docs/plans/a4-telemetry.md#v10-cost-of-observing-a-night),
+export that revision with `git archive` into an empty scratch directory and copy this P1 benchmark
+package into its `tests/`. Run there with that revision's sources on `PYTHONPATH` and its locked
+dependencies. Alternate base and candidate on the same host and database settings for five pairs,
+using a fresh pytest process each time. Compare median elapsed time and allocated growth per 1,000
+papers. The P1 reference trial was 143.61 seconds and 26,255,360 bytes (10.02 MiB per 1,000 papers)
+on local Postgres 17 with durability disabled. Remeasure the base with each comparison.
+
+Query ceilings and the [web budgets](../../web/bench/flows.ts) are measured on the pre-A4 app.
+A change to a ceiling needs its own explanation and evidence in the diff. Timings are reports.

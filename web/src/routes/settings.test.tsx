@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
+import { jobFixtures } from "@/test/jobs";
 import { qualityQuery } from "@/api/queries";
 import { type Call, freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
 
@@ -1466,14 +1467,7 @@ describe("Settings", () => {
 });
 
 describe("Jobs", () => {
-  const at = (h: number) => `2026-10-22T${String(h).padStart(2, "0")}:00:00Z`;
-  const base = { kind: "process", pass_id: null, papers: 1, done: 0, cost: null, error: null, actions: [] };
-  const offered = { ...base, key: "job:5", id: 5, state: "offered", paper: { id: "2610.00005", title: "An offered paper" }, at: at(8), actions: ["run", "tonight", "discard"] };
-  const running = { ...base, key: "job:6", id: 6, state: "running", paper: { id: "2610.00006", title: "A running paper" }, at: at(11) };
-  const card = { ...base, key: "card:9", id: null, pass_id: 9, kind: "deep", state: "failed", paper: { id: "2610.00009", title: "A card that failed" }, error: "no valid card", at: at(10), actions: ["again"] };
-  const done = { ...base, key: "job:3", id: 3, state: "done", done: 1, cost: 0.04, paper: { id: "2610.00003", title: "A processed paper" }, at: at(9) };
-  const jobs = { not_run: [offered], running: [running], failed: [card], done: [done] };
-  const schedule = { enabled: true, zone: "UTC", jobs: [] };
+  const { at, base, offered, running, card, jobs, schedule } = jobFixtures;
 
   it("shows the four groups, each row's state and its actions", async () => {
     viewport(true);
