@@ -69,7 +69,8 @@ out of the integration outbox.
 
 One writer owned by the service lifespan flushes every second, at 256 entries or at 1 MiB, whichever comes
 first. Write a larger capture alone. Bound the queue at 8,192 entries or 32 MiB, whichever comes first.
-Use at most one bounded worker connection at a time. Exclude recorder writes from recording. Bound retries,
+Use at most one connection from the existing workers' share at a time, under the Database gate's
+bounded admission. Leave the Work gate and request reserves alone. Exclude recorder writes from recording. Bound retries,
 deduplicate flushes by ID and commit diagnostic counters with their batch. Refresh summaries from durable
 facts. No dropped diagnostic can undo work or alter a charge.
 
@@ -231,19 +232,19 @@ changing durable state documents the handover and rehearses rollback and re-upgr
 
 ## P. Stages
 
-One PR per stage, in order. Pass CI and the listed evidence before proceeding, then merge and deploy runtime
-changes in order. Apply each verification claim to the behavior introduced so far. Repeat it as later stages
+One PR per stage, in order. Pass CI and the listed evidence, then merge and deploy each runtime change
+before the next stage starts. Apply each verification claim to the behavior introduced so far. Repeat it as later stages
 extend that behavior. The [verification method](../agents/verification.md) applies throughout, including
 the hot-path, API, migration and integration checks wherever triggered.
 
 | Stage | Build | Evidence before proceeding |
 |---|---|---|
-| **P1** | **Baseline and privacy.** Measure the current app on V9's workload and preserve the V10 baseline. Establish initial CI ceilings. Introduce safe error and capture records, close disclosure paths and clean historical errors and raw refusals, including `inference_calls.reply`. | V1, V2 on current paths. Establish a safe rollback image before expanding capture. |
-| **P2** | **Work and Database.** Durable progress, attempts and wait causes, bounded recorder, expiry, hourly summaries, CLI statistics, shared health rules, logs, metrics and `/status`. | V1, V3 through the monitor, V4. Show pressure before timeout and the alarm across restart. |
+| **P1** | **Baseline and privacy.** Build the V9 generator and benchmark runner. Measure the pre-A4 app, freeze initial budgets and retain the V10 baseline. Close the disclosure paths in R3 with safe error and capture records. Redact account metadata from historical errors and raw refusals, including `inference_calls.reply`. | V1, V2 on current paths, V9 baseline. Establish a safe rollback image before expanding capture. |
+| **P2** | **Work, Database and API requests.** Durable progress, attempts and wait causes, bounded recorder, expiry, hourly summaries and shared health rules. Record statistics by route and expose slow and failed requests through the CLI. Publish logs, metrics and `/status`. | V1, V3 through the monitor, V4, V10 comparison. Check CLI history and route counts with fast, slow and failed requests. Show pressure before timeout and the alarm across restart. |
 | **P3** | **Jobs.** Paginated activity and item endpoints, attention count and actions. Add Jobs to Settings → System beside Runs and cost. Redirect `/settings/runs/jobs`. Show All work, My jobs, Nights and Background, six steps and linked passes. | V3 through Jobs, V5. Follow a stalled night to recovery without raw content. |
-| **P4** | **Model evidence.** Capture failures for normal, batched and decision calls. Link each send, recovered batch line, retry, shared result and fallback. Verify billed errors and implement batch-only estimates. | V1, V2, V4, V6. Reconcile costs through retries, restarts and resumed jobs. |
-| **P5** | **Targeted debug and HTTP.** Add scope controls, successful captures, release-link waits and host checks, archive and DBLP evidence, CLI inspection and references from Jobs. Apply retention across capture paths. | V2, V4, V6. Show separate scopes within a batch and unchanged fetch behavior. |
-| **P6** | **Individual paper steps.** Submit classify, analyse and grade through `serve`. Factor out previews and reuse ordinary writes, locks and due checks for apply. | V6, V7. Demonstrate isolation on a selected paper before broadening scope. |
+| **P4** | **Model evidence.** Capture failures for normal, batched and decision calls. Link each send, recovered batch line, retry, shared result and fallback. Verify billed errors and implement batch-only estimates. | V1, V2, V3 recovery and cost, V4, V6, V10 comparison. Explain the missed batch deadline and reconcile costs through retries, restarts and resumed jobs. |
+| **P5** | **Targeted debug and HTTP.** Add scope controls, successful captures, release-link waits and host checks, archive and DBLP evidence, CLI inspection and references from Jobs. Apply retention across capture paths. | V2, V4, V6, V10 comparison. Show separate scopes within a batch and unchanged fetch behavior. |
+| **P6** | **Individual paper steps.** Submit classify, analyse and grade through `serve`. Factor out previews and reuse ordinary writes, locks and due checks for apply. | V4, V6, V7. Demonstrate isolation on a selected paper before broadening scope. |
 | **P7** | **Other steps.** Intake by harvest window, Text passes by queue and digests by complete period. Preview acquisition needs, reconciliation and digest output. Apply with the corresponding holds and eligibility checks. | V7. Reject paper selections here. No partial publication or download from preview. |
 | **P8** | **Delivery history.** Link All events and Jobs both ways. Keep All, Failed, Waiting and Skipped filters. Retry and Skip only for the current blocker, setup retry alone. | V1, V5, V8 deliveries. Inspect the external test target and the cursor. |
 | **P9** | **Misses.** Freeze the diagnosis, show the independent current comparison and add Resolved. Preserve the owner's word and Save behavior. | V1, V5, V8 misses. Show edits and regrading leave the original intact. |
@@ -331,7 +332,9 @@ evidence separately.
 
 ### V9. Regressions are measurable
 
-Generate a deterministic collection of 50,000 papers and 30 nights, including a 2,500-paper night.
+In P1 generate a deterministic collection of 50,000 papers and 30 nights, including a 2,500-paper night.
+Keep the generator, fixed responses and runner reproducible. Through P9 run the affected benchmarks and
+check their budgets locally as stage evidence, including new Jobs routes in P3. P10 runs the suite in CI.
 Use no production access or paid inference in CI. Measure cold and warm API median and p95 latency,
 query counts, initial and per-route gzip bytes and render counts across Digest, Topics, Papers, paper detail,
 Jobs, Settings and representative search. Include recorder runtime and storage measurements.
@@ -343,11 +346,14 @@ Start a new evaluation with empty output and verify resume past a torn UTF-8 rec
 
 ### V10. Cost of observing a night
 
-Compare five paired runs with fixed responses against the P1 baseline on the same host and workload.
+At P2, P4, P5 and P10 compare five paired runs against the pre-A4 baseline preserved in P1.
+Use the same host, fixed responses and generated 2,500-paper night from V9 for both sides of each pair.
 Target at most **5% added median elapsed time** and **25 MiB of additional retained database and index
-space per 1,000 papers** in normal mode on a healthy night. Report failure and debug growth separately.
-Investigate missed targets before shipping. After the final deployment, reconcile a real weekday nightly
-read-only across Jobs, logs, the call journal and Vergil. Check the steps, waits, outcomes and spend.
+space per 1,000 papers** in normal mode on a healthy night. Report peak batch staging space and growth
+from failures and debug separately. Investigate missed targets before shipping.
+
+After the final deployment, reconcile a real weekday nightly read-only across Jobs, logs, the call journal
+and Vergil. Check the steps, waits, outcomes and spend.
 
 Real batching evidence typically costs $3–8 a night and can exceed that. The existing $5 per-change
 allowance stands. Ask separately before uncapped paid checks or activity beyond authorized access.
