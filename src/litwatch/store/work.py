@@ -28,6 +28,7 @@ condition `take` reads (`NEEDS`). Claims run one at a time, under the claim lock
 
 from __future__ import annotations
 
+import json
 from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -38,6 +39,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core import work as classes
 from litwatch.core.fulltext import TEXT_PRIORITY
+from litwatch.core.privacy import diagnostic, fields
 from litwatch.core.work import (
     NIGHTLIES,
     Child,
@@ -930,7 +932,7 @@ async def end(
         return False
     if held["cancel_asked"] is not None and (error or "").startswith(STOPPED):
         error = CANCELLED  # the owner's cancel, committed first, is what ended it
-    kept = None if result is None else Jsonb(result)
+    kept = None if result is None else Jsonb(fields(result))
     await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = %s, error = %s, cost = %s, "
         "result = %s, ended_at = %s, lease_token = NULL, lease_until = NULL, "
@@ -1196,8 +1198,16 @@ async def asked_to_cancel(unit: ReadUnit, item_ids: Collection[int]) -> list[int
 async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> None:
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
+    # An evaluation line is itself a JSON object. Keep it resumable, including its charge.
+    if "to" in body:
+        line = body["line"]
+        if diagnostic(line) != line:
+            line = json.dumps(fields(json.loads(line)), ensure_ascii=False)
+        kept = {"to": body["to"], "line": line}
+    else:
+        kept = fields(body)
     await unit.execute(
-        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(body))
+        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(kept))
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 

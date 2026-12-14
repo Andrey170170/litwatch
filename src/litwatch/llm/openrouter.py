@@ -12,14 +12,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import httpx2  # the HTTP client this SDK is built on
 import openai
 from openai import AsyncOpenAI
 from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
+from litwatch.core.privacy import diagnostic
+from litwatch.llm._sdk import errors, label
 from litwatch.llm.types import (
-    ACCOUNT_STATUSES,
     Choice,
     DecisionRequest,
     Predicate,
@@ -118,8 +118,7 @@ def _mapping(value: Any) -> dict[str, Any]:
 def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Reply:
     """The answers as the JSON a chat model gives for the same request. An answer that is
     missing or of the wrong type is left out, so the gateway rejects the reply as invalid."""
-    sent = json.dumps(raw, default=str)
-    raw = raw if isinstance(raw, dict) else {}
+    raw = _mapping(raw)
     answers = _mapping(raw.get("answers"))
     out: dict[str, Any] = {}
     for q in request.questions:
@@ -140,10 +139,16 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
         prompt_tokens=values.get("input_tokens") or 0,
         completion_tokens=values.get("output_tokens") or 0,
         cost=values.get("cost"),
-        generation_id=raw.get("id"),
-        provider=raw.get("provider"),
+        generation_id=label(raw.get("id")),
+        provider=label(raw.get("provider")),
     )
-    return Reply(json.dumps(out), Stop.COMPLETE, usage, raw=sent)
+    # Retain malformed answers for diagnosis without copying the provider's whole envelope.
+    sent = {k: raw[k] for k in ("id", "model", "provider", "answers") if k in raw}
+    if "usage" in raw:
+        sent["usage"] = {
+            k: values[k] for k in ("input_tokens", "output_tokens", "cost") if k in values
+        }
+    return Reply(json.dumps(out), Stop.COMPLETE, usage, raw=diagnostic(json.dumps(sent)))
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -168,9 +173,9 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
         prompt_tokens=values.get("prompt_tokens") or 0,
         completion_tokens=values.get("completion_tokens") or 0,
         cost=values.get("cost"),
-        generation_id=raw.get("id"),
-        provider=raw.get("provider"),
-        service_tier=raw.get("service_tier"),
+        generation_id=label(raw.get("id")),
+        provider=label(raw.get("provider")),
+        service_tier=label(raw.get("service_tier")),
         cached_tokens=prompt.get("cached_tokens"),
         cache_write_tokens=prompt.get("cache_write_tokens"),
         reasoning_tokens=output.get("reasoning_tokens"),
@@ -182,10 +187,12 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
     text = choice.message.content or ""
     if said := getattr(choice.message, "refusal", None):
         said = "\n\n".join(filter(None, (text, said)))
-        return Reply(text, Stop.REFUSED, usage, refusal="unspecified", raw=said)
+        return Reply(
+            diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
+        )
     finish = getattr(choice, "finish_reason", None)
     if finish == "content_filter":
-        return Reply(text, Stop.REFUSED, usage, refusal="content_filter")
+        return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
     return Reply(text, Stop.TRUNCATED if finish == "length" else Stop.COMPLETE, usage)
 
 
@@ -237,31 +244,14 @@ class OpenRouterProvider:
     async def _call(self, pending: Any, role: RoleConfig) -> Any:
         """The SDK's failures as provider errors, and a request OpenRouter declined for its
         content as the refusal it is (a 403 like the account's own)."""
-        try:
-            return await pending
-        except openai.APITimeoutError as exc:
-            if isinstance(exc.__cause__, httpx2.ConnectTimeout):
-                # The connection never opened, so nothing was sent: worth another attempt.
-                raise ProviderError("APITimeoutError while connecting", transient=True) from exc
-            raise ProviderError(type(exc).__name__, timeout=True) from exc
-        # OpenRouter answers 404 when a model's only provider has no endpoint up, which the
-        # SDK never retries.
-        except openai.APIConnectionError as exc:
-            if isinstance(exc.__cause__, httpx2.ConnectError):  # never opened: nothing was sent
-                raise ProviderError("APIConnectionError while connecting", transient=True) from exc
-            # It may have been sent: billed or not.
-            raise ProviderError(type(exc).__name__, transient=True, unanswered=True) from exc
-        except openai.InternalServerError as exc:  # any 5xx: it may have run, billed or not
-            raise ProviderError(type(exc).__name__, transient=True, unanswered=True) from exc
-        except (openai.NotFoundError, openai.RateLimitError) as exc:
-            raise ProviderError(type(exc).__name__, transient=True) from exc
-        except openai.PermissionDeniedError as exc:
-            if category := declined(exc.body):
-                # An answered error, not billed.
+        with errors(router=True):
+            try:
+                return await pending
+            except openai.PermissionDeniedError as exc:
+                if not (category := declined(exc.body)):
+                    raise
+                # An answered error, not billed. The body can identify the account and
+                # repeat the input, even in fields such as the moderation reasons.
                 usage = Usage(model=role.model, via="openrouter", effort=role.effort, cost=0.0)
-                said = json.dumps(exc.body, default=str)
-                return Reply("", Stop.REFUSED, usage, refusal=category, raw=said)
-            raise ProviderError(f"{type(exc).__name__}: {exc}", account=True) from exc
-        except openai.APIError as exc:
-            account = getattr(exc, "status_code", None) in ACCOUNT_STATUSES
-            raise ProviderError(f"{type(exc).__name__}: {exc}", account=account) from exc
+                summary = json.dumps({"status": 403, "refusal": category})
+                return Reply("", Stop.REFUSED, usage, refusal=category, raw=summary)

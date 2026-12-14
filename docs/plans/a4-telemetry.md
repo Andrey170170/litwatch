@@ -382,3 +382,17 @@ or historical event replay.
 A5 completes HTTP coverage and owns retry policy. A6 folds in the archive. A7 owns search relevance.
 General live updates follow the rework. Automated model quality regression checks remain
 [separate work](../backlog.md).
+
+## P1 handover
+
+Use the [benchmark instructions](../../tests/performance/README.md) to reproduce the pre-A4
+measurements. CI enforcement follows in P10.
+
+Migration 0065 removes private detail from earlier errors, failed captures and command output.
+It preserves the schema, unsettled work, charges, validated answers and the refusal markers used
+by recovery. Redaction is permanent. Stop `serve` before switching images. Keep the verified P1
+image as the rollback target for later stages. If an emergency return to pre-P1 is necessary,
+disable debug and avoid provider calls there. The older writer can disclose account data again.
+Before resuming P1, stop the older service, remove **only** version 65 from `schema_migrations`
+and run `litwatch db migrate` with P1 to scrub intervening writes. Check the open work, charges,
+delivery cursors and access to diagnostics before starting `serve`.

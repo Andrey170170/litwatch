@@ -361,6 +361,19 @@ def gateway(gate, run: int) -> Gateway:
     return door(models, providers, CallJournal(gate, run), retry_delays=(0.0,))
 
 
+async def test_status_does_not_echo_an_account_error_written_by_an_older_image(
+    conn: Session, monitor
+):
+    await conn.execute(
+        "INSERT INTO provider_observations(provider,account_error,account_error_at) "
+        "VALUES ('openrouter','account: user_id=private-canary',now())"
+    )
+    status = await monitor.get("/status")
+    assert component(status.json(), "provider-openrouter")["status"] == "degraded"
+    assert "private-canary" not in status.text
+    assert "private-canary" not in (await monitor.get("/metrics")).text
+
+
 async def test_an_account_error_fails_its_provider_until_its_next_reply(
     conn: Session, gate, monitor
 ):

@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 from litwatch.core import Paper
 from litwatch.core.evaluation import Outcome
 from litwatch.core.grading import Opinion
+from litwatch.core.privacy import diagnostic
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
@@ -135,7 +136,7 @@ async def put_classified(
             uncertain,
             probability,
             keyword,
-            error,
+            diagnostic(error) if error else error,
         ),
     )
 
@@ -176,7 +177,7 @@ async def put_graded(
             opinion("judge"),
             opinion("check"),
             split,
-            error,
+            diagnostic(error) if error else error,
         ),
     )
 

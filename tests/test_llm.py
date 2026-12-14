@@ -5,6 +5,8 @@ import os
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import anthropic
 import httpx2
@@ -23,6 +25,7 @@ from litwatch.llm.types import DEFAULT_MAX_TOKENS
 from litwatch.store import calls as calls_store
 from tests.conftest import calls
 from tests.fakes import (
+    OpenAIBatches,
     ScriptedProvider,
     SdkClient,
     anthropic_message,
@@ -494,6 +497,139 @@ async def test_any_other_openrouter_403_is_the_account_and_stops_the_list(
     assert caught.value.kind == "account" and anthropic.sent == []
     (row,) = await calls(conn)
     assert row["error"].startswith("account: ")
+
+
+@pytest.mark.parametrize(
+    ("sdk", "provider", "role"),
+    [
+        (anthropic, AnthropicProvider, HAIKU),
+        (openai, OpenAIProvider, SOL),
+        (openai, OpenRouterProvider, MUSE),
+    ],
+)
+@pytest.mark.parametrize("status", [403, 500])
+async def test_sdk_errors_leave_only_the_classification_and_no_exception_chain(
+    sdk, provider, role, status
+):
+    error = status_error(sdk, status, {"user_id": "private-account"})
+    error.args = ("private-account",)
+    error.__cause__ = RuntimeError("https://example.org/?signature=private-signature")
+    with pytest.raises(ProviderError) as caught:
+        await provider(client=SdkClient(error)).complete(role, REQUEST)
+    failure = caught.value
+    assert type(error).__name__ in str(failure) and "private" not in str(failure)
+    assert failure.__cause__ is None and failure.__context__ is None
+    assert (failure.account, failure.transient, failure.unanswered) == (
+        status == 403,
+        status == 500,
+        status == 500,
+    )
+
+
+async def test_anthropic_batch_read_errors_discard_the_sdk_exception_but_404_is_still_gone():
+    retrieve = AsyncMock(side_effect=[status_error(anthropic, n) for n in (404, 500, 401)])
+    batches = SimpleNamespace(retrieve=retrieve)
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    assert await provider.status("batch_1") == "gone"
+    for account in (False, True):
+        with pytest.raises(ProviderError) as caught:
+            await provider.status("batch_1")
+        assert caught.value.account is account
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+async def test_anthropic_stream_failure_cannot_report_the_results_url():
+    async def lines():
+        yield SimpleNamespace(custom_id="first", result=SimpleNamespace(type="expired"))
+        raise httpx2.ReadError("https://example.org/results?sig=canary")
+
+    batches = SimpleNamespace(results=AsyncMock(return_value=lines()))
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    with pytest.raises(RuntimeError, match="ReadError") as caught:
+        await provider.results("batch_1")
+    assert "canary" not in str(caught.value) and caught.value.__context__ is None
+
+
+async def test_openrouter_declines_keep_the_category_without_the_403_body():
+    metadata = {"reasons": ["private-reason"], "flagged_input": "private-input"}
+    body = _forbidden(metadata) | {"user_id": "private-account", "message": "private-message"}
+    provider = OpenRouterProvider(client=SdkClient(status_error(openai, 403, body)))
+    reply = await provider.complete(MUSE, REQUEST)
+    assert (reply.stop, reply.refusal, reply.usage.cost) == (Stop.REFUSED, "moderation", 0.0)
+    assert "private" not in repr(reply) and "user_id" not in repr(reply)
+    assert reply.raw and "403" in reply.raw
+
+
+async def test_a_billed_failure_keeps_the_charge_without_private_usage_labels():
+    completion = openrouter_completion()
+    completion.choices = []
+    completion.provider = "user_id=canary"
+    completion.id = "https://example.org/?sig=canary"
+    completion.service_tier = "Bearer canary"
+    provider = OpenRouterProvider(client=SdkClient(completion))
+    with pytest.raises(ProviderError) as caught:
+        await provider.complete(MUSE, REQUEST)
+    usage = caught.value.usage
+    assert usage is not None and usage.cost == 0.0021 and caught.value.transient
+    assert "canary" not in usage.model_dump_json()
+
+
+async def test_openai_billed_errors_and_declines_keep_the_code_without_the_message():
+    failure = {"code": "server_error", "message": "private-message"}
+    refusal = {"code": "invalid_prompt", "message": "private-message"}
+    client = SdkClient(
+        openai_response(status="failed", error=failure),
+        openai_response(status="failed", error=refusal),
+        status_error(openai, 400, refusal),
+    )
+    provider = OpenAIProvider(client=client)
+    with pytest.raises(ProviderError, match="server_error") as caught:
+        await provider.complete(SOL, REQUEST)
+    assert caught.value.transient and "private" not in str(caught.value)
+    assert caught.value.usage is not None and caught.value.usage.cost == pytest.approx(0.0043)
+    for cost in (0.0043, 0.0):
+        reply = await provider.complete(SOL, REQUEST)
+        assert reply.refusal == "invalid_prompt" and reply.usage.cost == pytest.approx(cost)
+        assert "private" not in repr(reply)
+
+
+async def test_openai_batch_errors_never_echo_error_fields_or_log_the_error_body(caplog):
+    client = OpenAIBatches(lambda body: (401, {"code": "private-code"}))
+    provider = OpenAIProvider(client=client)
+    batch = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
+    client.end(batch)
+    error = (await provider.results(batch))["key"]
+    assert isinstance(error, ProviderError) and error.account
+    assert "private" not in str(error)
+    failed = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
+    client.end(failed, failed=True)
+    client.made[failed].errors = {"data": [{"message": "private-message"}]}
+    assert await provider.results(failed) == {}
+    assert "failed" in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("provider", "role", "message"),
+    [
+        (
+            AnthropicProvider,
+            HAIKU,
+            anthropic_message(
+                "Authorization: Bearer canary", "refusal", category="canary-category"
+            ),
+        ),
+        (OpenAIProvider, SOL, openai_response(refusal="Authorization: Bearer canary")),
+        (
+            OpenRouterProvider,
+            MUSE,
+            openrouter_completion("user_id=canary", refusal="Bearer canary"),
+        ),
+    ],
+)
+async def test_refusal_content_is_safe_in_both_text_and_raw(provider, role, message):
+    reply = await provider(client=SdkClient(message)).complete(role, REQUEST)
+    assert reply.stop == Stop.REFUSED and reply.refusal == "unspecified"
+    assert "canary" not in repr(reply)
 
 
 async def test_a_role_without_credentials_fails_as_a_call_error():

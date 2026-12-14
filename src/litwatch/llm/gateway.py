@@ -45,6 +45,7 @@ from pydantic import BaseModel, ValidationError
 
 from litwatch.config import Models, RoleConfig, secret
 from litwatch.core.budget import CallStart, Found
+from litwatch.core.privacy import diagnostic
 from litwatch.gates.context import current_work
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
@@ -119,7 +120,7 @@ class CallError(Exception):
     ) -> None:
         # Provider text can carry a NUL, which Postgres text cannot hold; the message is
         # stored as a paper's last error.
-        detail = detail.replace("\x00", "") if detail else detail
+        detail = diagnostic(detail.replace("\x00", "")) if detail else detail
         self.kind, self.detail, self.usage, self.model = kind, detail, usage, model
         super().__init__(f"{kind}: {detail}" if detail else kind)
 
@@ -129,6 +130,19 @@ class CallError(Exception):
         question to the same model. A timeout, a provider or account error or missing
         credentials say nothing about the paper."""
         return self.kind in ("invalid", "refused", "truncated")
+
+
+def _validate(request: Request, reply: Reply) -> Any:
+    """Raise outside the handler. Validation exceptions retain the entire model reply."""
+    try:
+        return request.output.model_validate(_without_nul(json.loads(reply.text)))
+    except json.JSONDecodeError:
+        detail = "not JSON"
+    except ValidationError as exc:
+        errors = [(".".join(map(str, e["loc"])) or "reply", e["msg"]) for e in exc.errors()]
+        said = "; ".join(f"{where}: {msg}" for where, msg in errors)
+        detail = f"{exc.error_count()} validation errors: {said}"
+    raise CallError("invalid", detail, reply.usage)
 
 
 class Journal(Protocol):
@@ -877,16 +891,7 @@ class Gateway:
                 raise CallError("refused", reply.refusal, reply.usage)
             if reply.stop == Stop.TRUNCATED:
                 raise CallError("truncated", usage=reply.usage)
-            try:
-                value = request.output.model_validate(_without_nul(json.loads(reply.text)))
-            except json.JSONDecodeError as exc:
-                raise CallError("invalid", "not JSON", reply.usage) from exc
-            except ValidationError as exc:
-                # Where it failed and what the validator said there; never the reply's text.
-                errors = [(".".join(map(str, e["loc"])) or "reply", e["msg"]) for e in exc.errors()]
-                said = "; ".join(f"{where}: {msg}" for where, msg in errors)
-                detail = f"{exc.error_count()} validation errors: {said}"
-                raise CallError("invalid", detail, reply.usage) from exc
+            value = _validate(request, reply)
         except CallError as exc:
             exc.model = role.label
             # No cost is invented for transport failures. A refusal keeps its category, so

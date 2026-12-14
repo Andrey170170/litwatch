@@ -23,6 +23,7 @@ from litwatch.archive import ArchiveClient
 from litwatch.config import ROLES, Config, secret
 from litwatch.core import FAILED_RUNS
 from litwatch.core.budget import Spend
+from litwatch.core.privacy import diagnostic
 from litwatch.events import Integration
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.integrations.deep import Deep
@@ -372,7 +373,7 @@ def _mcp_metrics(calls: McpCalls) -> list[str]:
 
 def _component(id_: str, status: str, reason: str | None, now: datetime) -> dict[str, Any]:
     found = {"id": id_, "status": status, "observed_at": now.isoformat()}
-    return found | ({"reason": reason} if reason else {})
+    return found | ({"reason": diagnostic(reason)} if reason else {})
 
 
 def due_night(config: Config, now: datetime) -> tuple[datetime, datetime] | None:

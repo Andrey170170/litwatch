@@ -1,0 +1,68 @@
+-- A4 P1. Old SDK exception strings sometimes include the entire response, possibly truncated.
+-- Withhold unsafe strings wholesale. Keep outcome prefixes (batch recovery and refusal checks),
+-- validated outputs, work identities, charges and counts. Safe to repeat after an older writer.
+CREATE OR REPLACE FUNCTION pg_temp.private_detail(s text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT s ~* $re$(?x)
+        (\m|_)((user|account|organi[sz]ation|project)[\s_-]?id
+        |(proxy[\s_-]?)?authorization|(x[\s_-]?)?api[\s_-]?key
+        |((access|refresh|auth|id)[\s_-]?)?token|password|secret|cookie|set-cookie)\M[\\'"\s]*[:=]
+        |\m(user|account|organi[sz]ation|project)[_-]id\s+\S
+        |\mbearer\s+\S
+        |\msk-[\w-]{8,}
+        |\m[a-z][a-z0-9+.-]*://[^\s/]*@
+        |\mhttps?://\S*\?
+        |[?&](x-amz-\w+|x-goog-\w+|signature|sig)=
+    $re$
+$$;
+
+CREATE OR REPLACE FUNCTION pg_temp.safe_detail(s text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT CASE WHEN pg_temp.private_detail(s) THEN
+        coalesce(substring(s from '^((?:account|provider|refused|invalid|timeout|truncated): )'), '')
+        || '[private detail withheld]' ELSE s END
+$$;
+
+-- A command's progress can include an evaluation record encoded as a JSON line. The CLI
+-- needs the line, including the paper identity and its cost, to resume without resending.
+CREATE OR REPLACE FUNCTION pg_temp.safe_result(v jsonb) RETURNS jsonb
+LANGUAGE plpgsql STRICT AS $$
+BEGIN
+    IF NOT pg_temp.private_detail(v::text) THEN RETURN v; END IF;
+    CASE jsonb_typeof(v)
+        WHEN 'array' THEN
+            RETURN (SELECT jsonb_agg(pg_temp.safe_result(value) ORDER BY ordinality)
+                    FROM jsonb_array_elements(v) WITH ORDINALITY);
+        WHEN 'object' THEN
+            RETURN coalesce((SELECT jsonb_object_agg(key,
+                CASE WHEN key = 'to' AND v ? 'line' THEN value
+                     WHEN key = 'line' AND v ? 'to' AND pg_input_is_valid(v->>'line', 'jsonb')
+                     THEN to_jsonb(pg_temp.safe_result((v->>'line')::jsonb)::text)
+                     ELSE pg_temp.safe_result(value) END)
+                FROM jsonb_each(v) WHERE NOT pg_temp.private_detail(key || ':')), '{}');
+        ELSE RETURN to_jsonb('[private detail withheld]'::text);
+    END CASE;
+END
+$$;
+
+UPDATE inference_calls SET error = pg_temp.safe_detail(error), reply = pg_temp.safe_detail(reply)
+WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply);
+UPDATE provider_observations SET account_error = pg_temp.safe_detail(account_error)
+WHERE pg_temp.private_detail(account_error);
+UPDATE work_items SET error = pg_temp.safe_detail(error), result = pg_temp.safe_result(result)
+WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(result::text);
+UPDATE work_results SET body = pg_temp.safe_result(body) WHERE pg_temp.private_detail(body::text);
+UPDATE runs SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
+UPDATE jobs SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
+UPDATE step_failures SET last_error = pg_temp.safe_detail(last_error)
+WHERE pg_temp.private_detail(last_error);
+UPDATE fulltext_passes SET last_error = pg_temp.safe_detail(last_error)
+WHERE pg_temp.private_detail(last_error);
+UPDATE digests SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
+UPDATE deep_attempts SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
+UPDATE deep_cards SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
+UPDATE integration_cursors SET last_error = pg_temp.safe_detail(last_error),
+    setup_error = pg_temp.safe_detail(setup_error)
+WHERE pg_temp.private_detail(last_error) OR pg_temp.private_detail(setup_error);
+UPDATE eval_results SET error = pg_temp.safe_detail(error), grade_error = pg_temp.safe_detail(grade_error)
+WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(grade_error);

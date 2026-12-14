@@ -10,8 +10,15 @@ import logging
 import os
 from datetime import UTC, datetime
 
+from litwatch.core.privacy import diagnostic, fields
+
 # The convention's level names.
 LEVELS = {"WARNING": "warn", "CRITICAL": "error"}
+
+
+class TextFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return diagnostic(super().format(record))
 
 
 class JsonFormatter(logging.Formatter):
@@ -25,7 +32,7 @@ class JsonFormatter(logging.Formatter):
         line |= getattr(record, "fields", {})
         if record.exc_info:
             line["error"] = self.formatException(record.exc_info)
-        return json.dumps(line, ensure_ascii=False)
+        return json.dumps(fields(line), ensure_ascii=False)
 
 
 def setup(level: int = logging.INFO) -> None:
@@ -34,7 +41,7 @@ def setup(level: int = logging.INFO) -> None:
     if os.environ.get("LITWATCH_LOG_FORMAT", "text").lower() == "json":
         handler.setFormatter(JsonFormatter())
     else:
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(TextFormatter("%(asctime)s %(levelname)s %(message)s"))
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)

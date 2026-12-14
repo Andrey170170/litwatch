@@ -123,6 +123,18 @@ async def test_a_decisions_endpoint_declining_the_content_is_a_refusal():
     assert (caught.value.kind, str(caught.value)) == ("refused", "refused: refusal")
 
 
+async def test_a_decisions_reply_keeps_answers_and_billing_without_account_metadata():
+    sent = decisions_reply({"circuits": {"type": "noul", "noul": 0.9}})
+    sent["user_id"] = "private-account"
+    sent["usage"]["metadata"] = {"key": "private-key"}
+    sent["error"] = {"message": "private-message"}
+    provider = OpenRouterProvider(client=SdkClient(sent))
+    reply = await provider.decide(JEV, REQUEST)
+    assert json.loads(reply.text) == {"circuits": 0.9} and reply.usage.cost == 0.00005
+    assert reply.raw and json.loads(reply.raw)["answers"] == sent["answers"]
+    assert "private" not in reply.raw and "user_id" not in reply.raw
+
+
 async def test_a_decision_is_journalled_and_reused(conn: Session, journal):
     client = SdkClient(anthropic_message(json.dumps(CHAT)))
     gw = gateway(HAIKU, client, journal)

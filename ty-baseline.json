@@ -901,12 +901,6 @@
     ],
     "src/litwatch/llm/anthropic.py": [
       {
-        "rule": "deprecated",
-        "startColumn": 1,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 17,
