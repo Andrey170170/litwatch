@@ -126,6 +126,7 @@ async def test_a_decisions_endpoint_declining_the_content_is_a_refusal():
 async def test_a_decisions_reply_keeps_answers_and_billing_without_account_metadata():
     sent = decisions_reply({"circuits": {"type": "noul", "noul": 0.9}})
     sent["user_id"] = "private-account"
+    sent.update(id="user_private", model="org-private", provider="project_private")
     sent["usage"]["metadata"] = {"key": "private-key"}
     sent["error"] = {"message": "private-message"}
     provider = OpenRouterProvider(client=SdkClient(sent))
@@ -133,6 +134,7 @@ async def test_a_decisions_reply_keeps_answers_and_billing_without_account_metad
     assert json.loads(reply.text) == {"circuits": 0.9} and reply.usage.cost == 0.00005
     assert reply.raw and json.loads(reply.raw)["answers"] == sent["answers"]
     assert "private" not in reply.raw and "user_id" not in reply.raw
+    assert "private" not in reply.usage.model_dump_json()
 
 
 async def test_a_decision_is_journalled_and_reused(conn: Session, journal):

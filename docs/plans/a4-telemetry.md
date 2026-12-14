@@ -388,8 +388,9 @@ General live updates follow the rework. Automated model quality regression check
 Use the [benchmark instructions](../../tests/performance/README.md) to reproduce the pre-A4
 measurements. CI enforcement follows in P10.
 
-Migration 0065 removes private detail from earlier errors, failed captures and command output.
-It preserves the schema, unsettled work, charges, validated answers and the refusal markers used
+Migration 0065 removes private detail from earlier errors, failed captures, command output,
+intake reports and Deep diagnostics. It preserves the schema, unsettled work, charges,
+validated evaluation outputs, cards apart from private process notes and the refusal markers used
 by recovery. Redaction is permanent. Stop `serve` before switching images. Keep the verified P1
 image as the rollback target for later stages. If an emergency return to pre-P1 is necessary,
 disable debug and avoid provider calls there. The older writer can disclose account data again.

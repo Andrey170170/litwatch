@@ -44,7 +44,8 @@ asking the archive for a paper's files at urgent priority, as opening a PDF in t
 
 A paper the archive has not fetched is asked for at urgent priority, and the answer waits a bounded time; past it,
 the agent is told the paper is being fetched and to ask again, rather than hanging. A paper the archive cannot get
-says so.
+says so. Errors in a digest or a request for a paper's files give the failure state without
+the underlying provider or archive diagnostics.
 
 The server's instructions tell agents to use it before the web for arXiv papers.
 

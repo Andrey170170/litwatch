@@ -36,6 +36,7 @@ from litwatch.config import Config, RoleConfig
 from litwatch.core import Depth, Fit, Paper, Status, Taxonomy
 from litwatch.core.classification import Source, keyword, with_ancestors
 from litwatch.core.evaluation import Outcome, Recall, Share
+from litwatch.core.privacy import diagnostic
 from litwatch.gates.database import DatabaseGate, ReadUnit, WriteUnit
 from litwatch.jobs.context import ModelRun, model_run
 from litwatch.llm import ModelGate
@@ -454,7 +455,7 @@ def _lost(o: Outcome, row: dict[str, Any] | None) -> str:
             why += f"; graded {o.fit} ({', '.join(fits)})"
     elif not o.graded:
         why += "; not graded yet"
-    return why
+    return diagnostic(why)
 
 
 def report(

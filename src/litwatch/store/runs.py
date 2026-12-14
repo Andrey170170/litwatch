@@ -8,6 +8,7 @@ from typing import Any
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from litwatch.core import privacy
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.failures import ACTIONABLE
@@ -165,7 +166,7 @@ async def harvested(
             fetched,
             inserted,
             updated,
-            None if intake is None else Jsonb(stored_json(intake)),
+            None if intake is None else Jsonb(stored_json(privacy.fields(intake))),
             run_id,
         ),
     )
@@ -260,6 +261,8 @@ async def _set(
         sets.append(sql.SQL("{} = %s").format(sql.Identifier(name)))
         if name == "error" and value is not None:  # text from outside: an exception's message
             value = stored(value)
+        elif name == "intake":
+            value = privacy.fields(value)
         values.append(Jsonb(stored_json(value)) if name in _JSON and value is not None else value)
     await unit.execute(
         sql.SQL("UPDATE runs SET {} WHERE id = %s").format(sql.SQL(", ").join(sets)),

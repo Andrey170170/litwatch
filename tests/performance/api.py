@@ -2,6 +2,7 @@
 
 import json
 from math import ceil
+from pathlib import Path
 from statistics import median
 from time import perf_counter
 
@@ -9,6 +10,7 @@ import pytest
 
 from litwatch.api import create_app
 from litwatch.gates.database import ReadUnit
+from litwatch.quality import replay
 from tests import settling
 from tests.conftest import TREE, AppClient, gate_on
 from tests.sessions import Session
@@ -33,6 +35,9 @@ SELECT id, CASE WHEN topic='agents' THEN 'Tool use in language agents'
        'We measure how memory changes a language agent''s choice of tools.',
        '["Example Author"]', ARRAY['cs.CL'], 'cs.CL', day::timestamp AT TIME ZONE 'UTC', day
 FROM listing;
+INSERT INTO classifications(paper_id,paper_revision,taxonomy_revision,primary_class,
+                            model,classified_at)
+SELECT id,1,'fixture',topic,'fixture',(day+time '00:10') AT TIME ZONE 'UTC' FROM listing;
 INSERT INTO memberships(paper_id,class,source,class_version,paper_revision)
 SELECT id, topic, 'classifier', version, 1 FROM listing JOIN classes ON slug = topic;
 INSERT INTO effective_grades(paper_id,topic,fit,grade,rarity)
@@ -45,8 +50,16 @@ INSERT INTO analyses(paper_id,paper_revision,primary_class,gist,weight,weight_re
                      contribution,releases_code,releases_weights,model)
 SELECT id,1,topic,'Fixed response for experiment ' || i,'solid','Measured.',
        'method',false,false,'fixture' FROM listing;
-INSERT INTO verdicts(paper_id,topic,topic_version,paper_revision,fit,reason,opinions)
-SELECT id, topic, version, 1, 'related', 'In scope.', '{}' FROM listing JOIN topics ON class=topic;
+INSERT INTO verdicts(paper_id,topic,topic_version,paper_revision,fit,reason,opinions,recorded_at)
+SELECT id, topic, version, 1, 'related', 'In scope.', '{}', (day+time '00:30') AT TIME ZONE 'UTC'
+FROM listing JOIN topics ON class=topic;
+-- Keep the draw inside Quality's rolling 90-day window.
+INSERT INTO calibration_sessions(seed) VALUES (42);
+INSERT INTO calibration_items(session_id,position,paper_id,topic,why,verdict_id,answer,answered_at)
+SELECT s.id, row_number() OVER (ORDER BY v.paper_id), v.paper_id, v.topic, 'above', v.id,
+       'related', s.drawn_at
+FROM calibration_sessions s CROSS JOIN verdicts v
+WHERE v.topic='cot-faithfulness' ORDER BY v.paper_id LIMIT 10;
 INSERT INTO runs(kind,started_at,finished_at,fetched,inserted)
 SELECT 'nightly',day::timestamp AT TIME ZONE 'UTC', (day+time '01:00') AT TIME ZONE 'UTC',
        count(*), count(*) FROM listing GROUP BY day ORDER BY day;
@@ -74,30 +87,48 @@ FLOWS = {
     "/papers": (("total",), 50000),
     "/papers/2611.00001": (("id",), "2611.00001"),
     "/jobs": (("done",), 20),
+    "/settings/schedule": (("jobs", 0, "kind"), "nightly"),
+    "/summary": (("status", "papers"), 2500),
+    "/settings/quality": (("calibration", 0, "precision_n"), 10),
     "/settings/runs": ((), 30),
+    "/settings/calibrate": ((0, "answered"), 10),
+    "/jobs/replays/offer": (("papers",), 100),
     "/papers?q=dictionary": (("total",), 500),
     "/papers?q=sparse+features": (("total",), 14250),
 }
 
-# Store statements per request (transaction setup and teardown belong to the gate).
+# Unit statements per request, including the replay offer's locks. Schedule reads config only.
 BUDGETS = {
     "/digests/days/2026-11-27": 9,
     "/topics": 6,
     "/papers": 5,
     "/papers/2611.00001": 22,
     "/jobs": 3,
+    "/settings/schedule": 0,
+    "/summary": 17,
+    "/settings/quality": 15,
     "/settings/runs": 1,
+    "/settings/calibrate": 1,
+    "/jobs/replays/offer": 18,
     "/papers?q=dictionary": 5,
     "/papers?q=sparse+features": 5,
 }
 SAMPLES = 20
 
 
-async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch):
+async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    # The offer reads both label files. Use fixed Focus papers from the collection.
+    (tmp_path / "fit.csv").write_text(
+        "paper_id,topic,fit,cohort\n"
+        + "".join(f"2610.{i:05d},cot-faithfulness,related,owner\n" for i in range(10, 1001, 10))
+    )
+    (tmp_path / "regression.csv").write_text("paper_id,topic,tier,source\n")
+    monkeypatch.setattr(replay, "LABELS", tmp_path)
     await settling.save_tree(conn, TREE)
     await conn.execute(COLLECTION)
     for table in (
         "papers",
+        "classifications",
         "memberships",
         "effective_grades",
         "rarities",
@@ -144,7 +175,8 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch):
                     samples.append(await sample(client, route))
         for phase, samples in observations.items():
             times, counts = zip(*samples, strict=True)
-            assert min(counts) == max(counts) > 0
+            assert min(counts) == max(counts), route
+            assert counts[0] > 0 or BUDGETS[route] == 0, route
             result = {
                 "route": route,
                 "phase": phase,

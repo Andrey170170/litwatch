@@ -9,7 +9,8 @@ from typing import Any
 
 WITHHELD = "[private detail withheld]"
 _FIELD = (
-    r"(?:user|account|organization|organisation|project)[ _-]?id|"
+    r"(?:user|account|org|organi[sz]ation|project|workspace)[ _-]?id|"
+    r"openai-(?:organization|project)|anthropic-workspace|"
     r"(?:proxy[ _-]?)?authorization|(?:x[ _-]?)?api[ _-]?key|"
     r"(?:access|refresh|auth|api|bearer|id)[ _-]?token|cookie|set-cookie"
 )
@@ -17,10 +18,10 @@ _FIELD = (
 # fields and query parameters without erasing a paper's discussion of tokens.
 _PRIVATE = re.compile(
     rf"""(?ix)
-    (?:\b|_)(?:{_FIELD})\b[\\'"\s]*[:=]
+    (?:\b|_)(?:{_FIELD})\b[\\'"\s]*(?:[:=]|,\s*[\\'"])
     | (?:^|["'{{,:;]|_)\s*(?:token|password|secret)\b[\\'"\s]*[:=]
     | \b(?:token|password|secret)\s*=
-    | \b(?:user|account|organization|organisation|project)[_-]id\s+\S
+    | \b(?:user|account|org|organi[sz]ation|project|workspace)[_-]id\s+\S
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
     | \b[a-z][a-z0-9+.-]*://[^\s/]*@
@@ -42,6 +43,9 @@ def fields(value: Any) -> Any:
     if isinstance(value, str):
         return diagnostic(value)
     if isinstance(value, list | tuple):
+        # Some header maps are stored as a list of name/value pairs.
+        if len(value) == 2 and isinstance(value[0], str) and re.fullmatch(_FIELD, value[0], re.I):
+            return [WITHHELD, WITHHELD]
         return [fields(v) for v in value]
     if isinstance(value, dict):
         result = {}

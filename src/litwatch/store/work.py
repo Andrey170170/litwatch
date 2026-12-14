@@ -258,9 +258,9 @@ def _item(row: dict[str, Any]) -> WorkItem:
         lease_token=row["lease_token"],
         lease_until=row["lease_until"],
         outcome=Outcome(row["outcome"]) if row["outcome"] else None,
-        error=row["error"],
+        error=diagnostic(row["error"]) if row["error"] else row["error"],
         priority=row["priority"],
-        result=row["result"],
+        result=fields(row["result"]),
         cancel_asked=row["cancel_asked"],
         level=row["level"],
         parent=row["parent_id"],
@@ -1195,22 +1195,26 @@ async def asked_to_cancel(unit: ReadUnit, item_ids: Collection[int]) -> list[int
     return [r["id"] for r in rows]
 
 
+def _result(body: dict[str, Any]) -> dict[str, Any]:
+    """Project command progress on write and when following an older, unmigrated item."""
+    if "to" not in body:
+        return fields(body)
+    # Only the error (classifier or Brief) and detail (ladder) are diagnostics.
+    # Keep the research output, destination and resume keys intact.
+    record = json.loads(body["line"])
+    changed = False
+    for key in ("error", "detail"):
+        if isinstance(value := record.get(key), str) and (safe := diagnostic(value)) != value:
+            record[key] = safe
+            changed = True
+    return body | {"line": json.dumps(record, ensure_ascii=False)} if changed else body
+
+
 async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> None:
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
-    # Evaluation lines carry research outputs and resume keys. Only classify and briefs'
-    # error and the ladder's detail are diagnostics.
-    if "to" in body:
-        kept = body
-        record = json.loads(body["line"])
-        for key in ("error", "detail"):
-            if isinstance(value := record.get(key), str) and (safe := diagnostic(value)) != value:
-                record[key] = safe
-                kept = body | {"line": json.dumps(record, ensure_ascii=False)}
-    else:
-        kept = fields(body)
     await unit.execute(
-        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(kept))
+        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(_result(body)))
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 
@@ -1223,7 +1227,7 @@ async def results(unit: ReadUnit, item_id: int, after: int = 0) -> list[tuple[in
             (item_id, after),
         )
     ).fetchall()
-    return [(r["id"], r["body"]) for r in rows]
+    return [(r["id"], _result(r["body"])) for r in rows]
 
 
 # -- the processes that serve work items -----------------------------------------------------------

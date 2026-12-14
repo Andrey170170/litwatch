@@ -15,6 +15,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from litwatch.api import integrations as integrations_api
 from litwatch.api import schemas as s
 from litwatch.api.deps import (
+    Access,
     Db,
     Rules,
     protected,
@@ -44,6 +45,7 @@ from litwatch.core import (
 )
 from litwatch.core.classification import Membership, Source, standing
 from litwatch.core.digests import DAILY, DigestPeriod
+from litwatch.core.privacy import diagnostic
 from litwatch.core.rules import FAILED_RUNS, REACTION_WORDS
 from litwatch.events import Integration
 from litwatch.feedback import misses, word
@@ -337,7 +339,7 @@ async def pdf(
         503: {"description": "The archive, asked for a paper litwatch lacks, did not answer"},
     },
 )
-async def paper(paper_id: str, request: Request, db: Db) -> s.Paper:
+async def paper(paper_id: str, request: Request, db: Db, access: Access) -> s.Paper:
     """The paper's page; for a paper litwatch has not fetched, the archive's record of it."""
     st = request.app.state
     try:
@@ -353,6 +355,18 @@ async def paper(paper_id: str, request: Request, db: Db) -> s.Paper:
         raise HTTPException(status_code=503, detail=ARCHIVE_DOWN) from exc
     if found is None:
         raise HTTPException(status_code=404, detail="no such paper")
+    if access == "read":
+        # Deep can see which work failed, but only the owner may inspect its errors.
+        for item in (
+            *found.states,
+            found.card_pass,
+            found.process,
+            found.link_answer,
+            found.owner_find,
+            found.open_find,
+        ):
+            if item is not None:
+                item.error = None
     return found
 
 
@@ -695,7 +709,7 @@ async def set_publication(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SourceError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=diagnostic(str(exc))) from exc
     await lookups.store_record(db, paper_id, record, by_owner=True)
     return record
 

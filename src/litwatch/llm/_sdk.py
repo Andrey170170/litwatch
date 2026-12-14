@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from collections.abc import Generator
 
 import anthropic
@@ -25,9 +26,38 @@ BILLING = frozenset(
 )
 
 
-def label(value: object) -> str | None:
-    """A reported ID, provider or service tier in usage, which is logged and journalled."""
-    return diagnostic(value) if isinstance(value, str) else None
+# Even a syntactically valid label can be an account identifier instead of a model,
+# generation or serving provider. Never keep part of a rejected label.
+_PRIVATE_LABEL = re.compile(
+    r"(?:^|[_. /:-])(?:user|acct|account|org|organi[sz]ation|proj(?:ect)?|workspace|tenant|"
+    r"key|sk|token|bearer|secret)(?:id)?(?:[_. /:-]|$)",
+    re.I,
+)
+
+
+def label(value: object, pattern: str) -> str | None:
+    """A provider-reported label safe for both the journal and the log."""
+    if (
+        isinstance(value, str)
+        and len(value) <= 128
+        and re.fullmatch(pattern, value)
+        and not _PRIVATE_LABEL.search(value)
+        and diagnostic(value) == value
+    ):
+        return value
+    return None
+
+
+def service_tier(value: object) -> str | None:
+    return label(value, "auto|default|flex|scale|priority|fast|ultrafast|standard|batch")
+
+
+def created_id(response: object) -> str:
+    """The SDK's permissive parser can return a success without an ID."""
+    identifier = getattr(response, "id", None)
+    if not isinstance(identifier, str) or not identifier.strip():
+        raise ProviderError("missing ID in creation response", unanswered=True)
+    return identifier
 
 
 def billing(error: object) -> bool:
@@ -76,9 +106,15 @@ def reason(body: object) -> str | None:
 
 def _failure(exc: Exception, router: bool) -> Exception:
     name = type(exc).__name__
+    # A successful HTTP response the SDK couldn't read may represent a paid call or
+    # an accepted batch. Keep the reservation or look up the batch before resending.
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return ProviderError(name, unanswered=True)
+    if isinstance(exc, (openai.APIResponseValidationError, anthropic.APIResponseValidationError)):
+        return ProviderError(f"{name} (HTTP {exc.status_code})", unanswered=True)
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return RuntimeError(f"{name} (HTTP {exc.response.status_code})")
     if not isinstance(exc, (openai.APIError, anthropic.APIError)):
-        # Keep unexpected transport and decoding failures outside the gateway's retry
-        # policy. In particular, an unreadable response is no evidence of a free call.
         return RuntimeError(name)
     if isinstance(exc, (openai.APITimeoutError, anthropic.APITimeoutError)):
         if isinstance(exc.__cause__, httpx2.ConnectTimeout):
@@ -88,19 +124,17 @@ def _failure(exc: Exception, router: bool) -> Exception:
         if isinstance(exc.__cause__, httpx2.ConnectError):  # never opened, nothing sent
             return ProviderError(f"{name} while connecting", transient=True)
         return ProviderError(name, transient=True, unanswered=True)
-    if isinstance(exc, openai.RateLimitError) and not router and billing(exc.body):
-        return ProviderError(f"{name} (HTTP 429, account limit)", account=True)
-    # OpenRouter answers 404 when a model's only provider has no endpoint up.
-    if isinstance(exc, (openai.RateLimitError, anthropic.RateLimitError)) or (
-        router and isinstance(exc, openai.NotFoundError)
-    ):
-        return ProviderError(name, transient=True)
     if isinstance(exc, (openai.APIStatusError, anthropic.APIStatusError)):
-        if exc.status_code >= 500:  # it may have run, billed or not
-            return ProviderError(name, transient=True, unanswered=True)
         detail = f"{name} (HTTP {exc.status_code})"
         if why := reason(exc.body):
             detail += f": {why}"
+        if exc.status_code >= 500:  # it may have run, billed or not
+            return ProviderError(detail, transient=True, unanswered=True)
+        if isinstance(exc, openai.RateLimitError) and not router and billing(exc.body):
+            return ProviderError(detail, account=True)
+        # OpenRouter answers 404 when a model's only provider has no endpoint up.
+        if exc.status_code == 429 or (router and exc.status_code == 404):
+            return ProviderError(detail, transient=True)
         return ProviderError(detail, account=exc.status_code in ACCOUNT_STATUSES)
     return ProviderError(name)
 

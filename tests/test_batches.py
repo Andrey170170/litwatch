@@ -704,6 +704,17 @@ async def test_anthropic_batches_carry_the_request_key_and_are_priced_at_half():
     assert (usage.cost, usage.service_tier) == (pytest.approx(full / 2), "batch")
 
 
+async def test_anthropic_batch_usage_and_price_warnings_do_not_repeat_account_labels(caplog):
+    message = anthropic_message(GOOD)
+    message.model, message.id = "org-canary", "project_canary"
+    batches = Batches(message)
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    batch = await provider.submit([("key", BRIEF, ask(1))], Staged())
+    reply = (await provider.results(batch))["key"]
+    assert isinstance(reply, Reply) and reply.usage.cost is None
+    assert "canary" not in repr(reply.usage) + caplog.text
+
+
 # -- the journal -----------------------------------------------------------------------------------
 
 
@@ -1498,6 +1509,60 @@ async def test_an_openai_batch_is_found_by_its_file_through_every_page_of_the_sd
     assert await provider.find("file-1") == "batch_1"
     assert await provider.find("file-9") is None  # no batch was made of it
     assert await provider.find(None) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "strict"),
+    [(b'{"private":', False), (b'{"private":true}', True), (b"{}", False)],
+)
+async def test_an_unreadable_creation_reply_adopts_the_batch_by_its_staged_file(
+    conn: Session, db, content, strict
+):
+    client = OpenAIBatches()
+    create = client.batches.create
+    normal = SdkClient(openai_response(GOOD))
+    client.responses = normal.responses
+
+    async def accepted(request: httpx2.Request):
+        batch = await create(**json.loads(request.content))
+        client.end(batch.id)
+        return httpx2.Response(200, content=content, headers={"content-type": "application/json"})
+
+    async with openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        _strict_response_validation=strict,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(accepted)),
+    ) as sdk:
+        client.batches.create = sdk.batches.create
+        gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
+        try:
+            answer = await asyncio.wait_for(gw.ask("brief", ask(1)), 5)
+        finally:
+            await gw.close()
+    assert client.listings == 1 and normal.sent == []
+    assert answer.usage.service_tier == "batch"
+    (row,) = await calls(conn)
+    assert (row["batch_id"], row["cost"], row["answered"]) == (
+        "batch_1",
+        pytest.approx(SOL_BATCHED),
+        True,
+    )
+
+
+async def test_an_unreadable_upload_reply_cannot_have_created_a_batch():
+    def unreadable(request):
+        return httpx2.Response(200, content=b"{", headers={"content-type": "application/json"})
+
+    staged = Staged()
+    async with openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(unreadable)),
+    ) as sdk:
+        with pytest.raises(ProviderError) as caught:
+            await OpenAIProvider(client=sdk).submit([("key", SOL, ask(1))], staged)
+    assert staged == [] and not caught.value.unanswered and not caught.value.timeout
 
 
 @pytest.mark.parametrize("failure", ["server", "lost", "hang"])

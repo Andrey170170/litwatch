@@ -59,6 +59,7 @@ from litwatch.archive import ArchiveClient, ArchiveError, listed, stored_text
 from litwatch.config import Models, RoleConfig
 from litwatch.core import Depth, Fit, Paper
 from litwatch.core.digests import DigestPeriod
+from litwatch.core.privacy import diagnostic
 from litwatch.digests import writer
 from litwatch.fulltext import brief
 from litwatch.gates.database import DatabaseGate, ReadUnit
@@ -760,7 +761,7 @@ def _said(role: str, r: Row) -> str:
     """What an answer says, for the owner to read: the Fit and its reason; the Weight and the
     Gist; or the overstatement line, the Weight and the Brief's first 80 words."""
     if r.outcome != "answered" or r.output is None:
-        return f"*{r.outcome}*" + (f": {r.detail}" if r.detail else "")
+        return f"*{r.outcome}*" + (f": {diagnostic(r.detail)}" if r.detail else "")
     o = r.output
     if role in GRADERS:
         return f"**{o['fit']}**. {o['reason']}"

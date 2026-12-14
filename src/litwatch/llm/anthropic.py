@@ -9,7 +9,7 @@ from anthropic import AsyncAnthropic, transform_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
-from litwatch.llm._sdk import errors, label
+from litwatch.llm._sdk import created_id, errors, label, service_tier
 from litwatch.llm.batches import Staged
 from litwatch.llm.prices import anthropic_cost
 from litwatch.llm.types import (
@@ -53,7 +53,7 @@ def messages_request(role: RoleConfig, request: Request) -> dict[str, Any]:
 def reply_of(message: Any, role: RoleConfig | None, *, batch: bool = False) -> Reply:
     """The reply of a message, priced at the batch rate for an answer from a batch. Without the
     role (an answer of a batch no call awaits) the model is the message's and the effort unknown."""
-    model = role.model if role else diagnostic(message.model)
+    model = role.model if role else label(message.model, r"claude-[a-z0-9.-]+") or "unknown"
     u = message.usage
     cache_read = u.cache_read_input_tokens or 0
     cache_write = u.cache_creation_input_tokens or 0
@@ -66,9 +66,9 @@ def reply_of(message: Any, role: RoleConfig | None, *, batch: bool = False) -> R
         cost=anthropic_cost(
             model, u.input_tokens, cache_read, cache_write, u.output_tokens, batch=batch
         ),
-        generation_id=label(message.id),
+        generation_id=label(message.id, r"msg_[a-zA-Z0-9_-]+"),
         provider="anthropic",
-        service_tier="batch" if batch else label(getattr(u, "service_tier", None)),
+        service_tier="batch" if batch else service_tier(getattr(u, "service_tier", None)),
         cached_tokens=cache_read,
         cache_write_tokens=cache_write,
     )
@@ -117,7 +117,7 @@ class AnthropicProvider:
                     for key, role, request in requests
                 ]
             )
-        return batch.id
+        return created_id(batch)
 
     async def status(self, batch_id: str) -> str:
         """`in_progress`, `canceling` or `ended`; `gone` when the API no longer has it (deleted,

@@ -81,7 +81,8 @@ JavaScript. Each attempt keeps the job's trace (its turns, cells, host calls wit
 by `litwatch deep trace`; `litwatch deep notes` lists the cards' process notes (decision 81). A card may carry **process notes**: what the
 agent could not do because of its tools, access or budget, written by the model or added by the service for a fetch
 refused or failed on the network, the fetch budget used up, or a cell timeout (decision 82). They go to neither
-Zotero nor Notion.
+Zotero nor Notion. Litwatch removes credentials, signed URLs and account metadata from the
+trace, reviews and process notes before storing or displaying them.
 
 A card's automatic reasons are its own, not the library's: picks are not saved (decision 3) and still get cards. When
 the pass is about to start, `deep` checks its reason still holds: for a Focus must read, the effective grade is still

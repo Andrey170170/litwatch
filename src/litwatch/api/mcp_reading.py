@@ -67,7 +67,8 @@ async def text_of(
             lambda: read_text(archive, paper, URGENT, pdf=pdf, executor=executor), wait
         )
     except TextUnavailable as exc:
-        raise Unobtainable(str(exc)) from exc
+        # The exception quotes the archive's free-form job errors.
+        raise Unobtainable("no text available") from exc
 
 
 async def pdf_of(archive: ArchiveClient, paper: Paper, *, wait: float) -> tuple[Paper, bytes]:
@@ -89,7 +90,7 @@ async def pdf_of(archive: ArchiveClient, paper: Paper, *, wait: float) -> tuple[
             archive.request(known, "pdf", URGENT) if job is None else archive.job(job["id"])
         )
         if (status := job_status(job)) in DONE:
-            raise Unobtainable(f"its PDF {str(job.get('error') or status)[:200]}")
+            raise Unobtainable(f"its PDF {status}")
         if status in WAITING:
             return None
         body = await archive.available_pdf(known.id, known.version)

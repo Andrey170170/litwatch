@@ -8,15 +8,18 @@ import traceback
 import pytest
 from psycopg.types.json import Jsonb
 
-from litwatch import store
+from litwatch import logs, store
 from litwatch.llm import CallError
 from litwatch.logs import JsonFormatter, TextFormatter
-from litwatch.store import work
+from litwatch.quality import briefs
+from litwatch.store import integrations, runs, work
 from litwatch.store.text import stored
 from tests.conftest import calls, started
 from tests.fakes import SdkClient, anthropic_message
 from tests.sessions import Session, in_read, in_write
+from tests.test_deep import NOTE, REVIEWS, RICH
 from tests.test_llm import MODELS, REQUEST, gateway
+from tests.test_quality_briefs import ANSWER, P, entries
 from tests.working import command
 
 SECRET = "private-canary"
@@ -116,7 +119,14 @@ async def test_upgrade_scrubs_old_copies_without_changing_work_or_charges(
         "INSERT INTO work_results(work_id,body) VALUES (%s,%s)",
         (item["id"], Jsonb({"line": line, "to": "out.jsonl"})),
     )
+    old = await command(conn, tmp_path, monkeypatch, "work", "follow", str(item["id"]))
+    assert old.exit_code == 1 and "failed: account:" in old.output
+    assert SECRET not in old.output and SECRET not in (tmp_path / "out.jsonl").read_text()
     unsafe = [
+        f"workspace_id: {SECRET}",
+        f"org_id={SECRET}",
+        f"OpenAI-Organization: {SECRET}",
+        json.dumps([["Authorization", "Basic " + SECRET]]),
         f"OPENROUTER_API_KEY={SECRET}",
         "provider: HTTP 400 " + json.dumps({"message": SECRET, "user_id": SECRET}),
         f"serve stopped while it ran: api_token={SECRET}",
@@ -148,7 +158,7 @@ async def test_upgrade_scrubs_old_copies_without_changing_work_or_charges(
     assert SECRET not in str(body) and body["count"] == 0
     refusal, error, benign = await calls(conn)
     assert refusal["error"] == "refused: moderation" and refusal["usage"]["cost"] == 0.01
-    assert error["error"].startswith("account:")
+    assert error["error"].startswith("account:") and "403" in error["error"]
     assert benign["reply"] == "harmless"
     assert await store.migrate(conn) == []
     replay = await command(conn, tmp_path, monkeypatch, "work", "follow", str(item["id"]))
@@ -168,3 +178,156 @@ async def test_new_command_progress_preserves_the_evaluation_line(conn: Session)
     assert kept["reason"] == REASON and kept["output"] == OUTPUT
     assert kept["paper_id"] == raw["paper_id"] and kept["cost"] == 0
     assert kept["error"].startswith("account:")
+
+
+@pytest.mark.parametrize("style", ["text", "json"])
+def test_access_log_omits_query_and_sdk_debug(monkeypatch, capsys, style):
+    monkeypatch.setenv("LITWATCH_LOG_FORMAT", style)
+    handler = logs._handler()
+    target = "/share?url=https%3A%2F%2Fexample.org%2Fpaper%3Fsig%3D" + SECRET
+    handler.handle(
+        logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "h11_impl.py",
+            477,
+            '%s - "%s %s HTTP/%s" %d',
+            ("local", "GET", target, "1.1", 200),
+            None,
+        )
+    )
+    for name in ("anthropic._base_client", "openai", "httpx2"):
+        handler.handle(logging.LogRecord(name, logging.DEBUG, "sdk", 1, SECRET, (), None))
+    output = capsys.readouterr().err
+    assert "GET /share HTTP/1.1" in output and "200" in output
+    assert SECRET not in output and "?url=" not in output
+
+
+async def test_paid_brief_still_valid_after_upgrade_follow_and_resume(
+    conn: Session, tmp_path, monkeypatch
+):
+    entry = entries()[0]
+    brief = "The next token: " + ANSWER["brief"]
+    result = briefs.Result.model_validate(
+        {
+            "paper_id": P.id,
+            "cost": 0.1,
+            "request": "a",
+            "chars": 500,
+            "inputs": briefs.inputs(P, entry),
+            "output": ANSWER | {"brief": brief},
+        }
+    )
+    await conn.execute(
+        "INSERT INTO work_items(kind,key,state,outcome,ended_at) "
+        "VALUES ('command:briefs','b','ended','done',now())"
+    )
+    await conn.execute(
+        "INSERT INTO work_results(work_id,body) VALUES (1,%s)",
+        (Jsonb({"to": "brief.jsonl", "line": result.model_dump_json()}),),
+    )
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    ran = await command(conn, tmp_path, monkeypatch, "work", "follow", "1")
+    assert ran.exit_code == 0, ran.output
+    out = tmp_path / "brief.jsonl"
+    assert briefs.spent(out) == [0.1] and briefs.left(out, "a", [(P, entry)]) == []
+    assert brief in briefs.report(
+        "trial", [entry], {P.id: P}, briefs.results(out), {}, briefs.spent(out)
+    )
+    failure = result.model_copy(update={"error": ERROR, "output": None})
+    report = briefs.report("trial", [entry], {P.id: P}, {P.id: failure}, {}, [0.1])
+    assert SECRET not in report and "account:" in report
+
+
+async def test_private_trace_redaction_across_old_and_new_writers(
+    conn: Session, tmp_path, monkeypatch
+):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    await conn.execute("INSERT INTO deep_attempts(paper_id,automatic) VALUES (%s,false)", (P.id,))
+    trace = json.loads(json.dumps(RICH))
+    trace[1]["fetch"]["hops"][0]["url"] = "https://example.org/file?sig=" + SECRET
+    trace[1]["fetch"]["hops"][0]["headers"] = [["Authorization", "Basic " + SECRET]]
+    reviews = [REVIEWS[0] | {"retelling": "workspace_id: " + SECRET}]
+    await in_write(
+        conn, integrations.attempt_ended, 1, {"turns": 1}, None, trace=trace, reviews=reviews
+    )
+
+    async def check():
+        attempt = await (
+            await conn.execute("SELECT trace,reviews,usage FROM deep_attempts")
+        ).fetchone()
+        assert SECRET not in str(attempt)
+        assert attempt["usage"]["turns"] == 1 and attempt["reviews"][0]["round"] == 1
+        assert attempt["trace"][1]["fetch"]["hops"][0]["status"] == 302
+
+    await check()
+    await conn.execute(
+        "UPDATE deep_attempts SET trace=%s,reviews=%s,error=%s",
+        (Jsonb(trace), Jsonb(reviews), ERROR),
+    )
+    for flags in ([], ["--json"]):
+        shown = await command(conn, tmp_path, monkeypatch, "deep", "trace", P.id, *flags)
+        assert shown.exit_code == 0 and "302" in shown.output, shown.output
+        assert SECRET not in shown.output
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    await check()
+
+
+async def test_nested_intake_and_settle_diagnostics(conn: Session):
+    run = await started(conn, "nightly")
+    intake = {"categories": {"cs.CL": {"errors": [ERROR], "records": 0}}}
+    await in_write(conn, runs.harvested, run, fetched=0, inserted=0, updated=0, intake=intake)
+    assert SECRET not in str(await in_read(conn, runs.get, run))
+    await conn.execute("UPDATE runs SET intake=%s", (Jsonb(intake),))
+    await conn.execute(
+        "INSERT INTO work_items(kind,key,scope) VALUES ('settle','queue',%s)",
+        (Jsonb({"failures": 5, "error": ERROR}),),
+    )
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    found = await in_read(conn, runs.get, run)
+    assert (
+        found
+        and SECRET not in str(found)
+        and found["intake"]["categories"]["cs.CL"]["records"] == 0
+    )
+    item = await in_read(conn, work.get, 1)
+    assert item and SECRET not in str(item.scope) and item.scope["failures"] == 5
+
+
+async def test_deep_process_notes_keep_the_card_and_drop_private_links(conn: Session):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    note = NOTE | {"source": "service", "note": ERROR, "url": "https://example.org/?sig=" + SECRET}
+    card = OUTPUT | {"process_notes": [NOTE, note]}
+    await in_write(
+        conn,
+        integrations.put_card,
+        P.id,
+        card,
+        "writer",
+        {},
+        revision=1,
+        version=1,
+        source="latex",
+        pass_id=None,
+    )
+
+    async def check_storage():
+        row = await (await conn.execute("SELECT card FROM deep_cards")).fetchone()
+        kept = row["card"]
+        assert SECRET not in str(kept) and kept["gist"] == OUTPUT["gist"]
+        public, private = kept["process_notes"]
+        assert public == NOTE and private["note"].startswith("account:") and "url" not in private
+
+    await check_storage()
+    await conn.execute("UPDATE deep_cards SET card = %s", (Jsonb(card),))
+    for read in (integrations.process_notes, integrations.deep_notes):
+        [found] = await in_read(conn, read)
+        assert SECRET not in str(found["notes"])
+    found = await in_read(conn, integrations.card, P.id)
+    assert found and SECRET not in str(found["card"])
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    await check_storage()

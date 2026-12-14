@@ -191,7 +191,9 @@ async def test_a_card_request_needs_an_integration_that_answers_it(conn: Session
 async def test_search_adds_what_providers_find_outside_the_collection(conn: Session, make):
     archive = Shelf("archive", [hit("2609.00002", 2), hit(P.id, 3), hit("2609.00003", 9)])
     slow = Shelf("slow", [hit("2609.00004", 4)], delay=0.5)
-    broken = Shelf("broken", error=RuntimeError("index is rebuilding"))
+    # The message echoes the account before its labelled field, beyond the display limit.
+    detail = '{"message":"search-canary' + "x" * 300 + '","user_id":"search-canary"}'
+    broken = Shelf("broken", error=RuntimeError("index is rebuilding " + detail))
     client = await make([archive, slow, broken], timeout=0.1)
 
     found = (await client.get("/api/papers", params={"q": "hidden"})).json()
@@ -208,6 +210,7 @@ async def test_search_adds_what_providers_find_outside_the_collection(conn: Sess
     assert cards["slow"]["search"]["left_out"] == 1
     assert "no answer within" in cards["slow"]["search"]["last_error"]
     assert "index is rebuilding" in cards["broken"]["search"]["last_error"]
+    assert "search-canary" not in cards["broken"]["search"]["last_error"]
 
     # The window goes to the providers as it is.
     window = {"q": "hidden", "since": "2025-03-01", "until": "2026-02-28"}

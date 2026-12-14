@@ -17,7 +17,7 @@ from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
-from litwatch.llm._sdk import billing, errors, label
+from litwatch.llm._sdk import billing, created_id, errors, label, service_tier
 from litwatch.llm._sdk import reason as failure_reason
 from litwatch.llm.batches import Answered, Staged
 from litwatch.llm.prices import openai_cost, openai_model
@@ -45,6 +45,10 @@ STATUSES = {
     "failed": "ended",  # its input was refused: nothing is answered
 }
 LISTED = 100  # batches per page, looking for the one made from a file (`find`)
+
+
+def _model(value: object) -> str:
+    return label(value, r"(?:gpt-|o[0-9])[a-z0-9.-]*") or "unknown"
 
 
 def _status(status: str) -> str:
@@ -103,9 +107,9 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     call awaits) the model is the response's and the effort unknown. A response that failed is
     a provider error that carries its usage, but for one declined for its content, which is a
     refusal. The reply keeps the role's model, and is priced as the response's."""
-    served = diagnostic(body.get("model") or (role.model if role else ""))
+    served = _model(body.get("model") or (role.model if role else ""))
     model = role.model if role else openai_model(served)
-    tier = "batch" if batch else label(body.get("service_tier"))
+    tier = "batch" if batch else service_tier(body.get("service_tier"))
     u = body.get("usage")
     cost = None
     cache_read = cache_write = reasoning = None
@@ -127,7 +131,7 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
         prompt_tokens=u["input_tokens"] if u else 0,
         completion_tokens=u["output_tokens"] if u else 0,
         cost=cost,
-        generation_id=label(body.get("id")),
+        generation_id=label(body.get("id"), r"resp_[a-zA-Z0-9_-]+"),
         provider="openai",
         service_tier=tier,
         cached_tokens=cache_read,
@@ -226,8 +230,8 @@ class OpenAIProvider:
     async def submit(self, requests: list[tuple[str, RoleConfig, Request]], staged: Staged) -> str:
         """The batch's id. Its input file is uploaded first and `staged` its id, so a batch
         whose creation lost its reply can be found by its file (`find`) rather than sent twice
-        (P1). A creation that timed out, lost its connection or failed on the server may have
-        made the batch (`unanswered`, `timeout`); any other error made none."""
+        (P1). A timeout, a lost or unreadable reply or a server failure may have made the
+        batch (`unanswered`, `timeout`); any other error made none."""
         lines = [
             json.dumps(
                 {
@@ -243,18 +247,18 @@ class OpenAIProvider:
         upload = ("requests.jsonl", "\n".join(lines).encode(), "application/jsonl")
         try:
             with errors():
-                file = await self.client.files.create(file=upload, purpose="batch")
+                file_id = created_id(await self.client.files.create(file=upload, purpose="batch"))
         except ProviderError as exc:
             if exc.account:
                 raise
             # No batch can come of a file not known to be uploaded.
             raise ProviderError(f"the batch's file was not uploaded: {exc}") from exc
-        await staged(file.id)
+        await staged(file_id)
         with errors():
             batch = await self.client.batches.create(
-                input_file_id=file.id, endpoint=ENDPOINT, completion_window="24h"
+                input_file_id=file_id, endpoint=ENDPOINT, completion_window="24h"
             )
-        return batch.id
+        return created_id(batch)
 
     async def find(self, reference: str | None) -> str | None:
         """The batch made of the input file `reference`, in any state, through every page of
@@ -264,7 +268,7 @@ class OpenAIProvider:
         with errors():
             async for batch in self.client.batches.list(limit=LISTED):
                 if batch.input_file_id == reference:
-                    return batch.id
+                    return created_id(batch)
         return None
 
     async def _batch(self, batch_id: str) -> Any:
@@ -301,7 +305,7 @@ class OpenAIProvider:
                 entries = issues.get("data") if isinstance(issues, dict) else None
                 why = failure_reason(entries[0]) if isinstance(entries, list) and entries else None
                 log.warning("batch %s failed: %s", batch_id, why or "unknown error")
-            model = openai_model(diagnostic(batch.model or ""))
+            model = openai_model(_model(batch.model))
             for file_id in (batch.output_file_id, batch.error_file_id):
                 if file_id is None:
                     continue

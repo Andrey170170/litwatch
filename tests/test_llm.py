@@ -30,6 +30,7 @@ from tests.fakes import (
     SdkClient,
     anthropic_message,
     door,
+    openai_body,
     openai_response,
     openrouter_completion,
     status_error,
@@ -260,6 +261,41 @@ async def test_an_attempt_whose_reply_was_lost_keeps_a_row_with_its_charge_unkno
     assert (second["error"], second["usage"]["cost"]) == (None, pytest.approx(0.0043))
 
 
+@pytest.mark.parametrize(("sdk", "role"), [(openai, SOL), (anthropic, HAIKU)])
+@pytest.mark.parametrize(
+    ("content", "failure"),
+    [
+        (b'{"private":', "JSONDecodeError"),
+        (b"\xff", "UnicodeDecodeError"),
+        (b'{"private":true}', "APIResponseValidationError (HTTP 200)"),
+    ],
+)
+async def test_an_unreadable_success_keeps_the_charge_unknown_and_the_reservation(
+    conn: Session, journal, sdk, role, content, failure
+):
+    def unreadable(request):
+        return httpx2.Response(200, content=content, headers={"content-type": "application/json"})
+
+    client = openai.AsyncOpenAI if sdk is openai else anthropic.AsyncAnthropic
+    room = ceilings.Ceiling(1.0, {})
+    async with client(
+        api_key="k",
+        max_retries=0,
+        _strict_response_validation=True,
+        http_client=sdk.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(unreadable)),
+    ) as api:
+        gw = gateway(Models(brief=role), journal=journal, **{role.provider: api})
+        with spending(ceiling=room), pytest.raises(CallError) as raised:
+            await gw.ask("brief", REQUEST)
+    cause = raised.value.__cause__
+    assert isinstance(cause, ProviderError) and cause.unanswered
+    assert cause.__cause__ is None and cause.__context__ is None
+    (row,) = await calls(conn)
+    assert row["error"] == f"provider: {failure}"
+    assert row["usage"]["cost"] is None and row["responded_at"] is None
+    assert room.in_flight == 0 and room.spent == row["reserved"] > 0
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 async def test_a_5xx_may_have_been_billed_so_its_reservation_is_kept_and_its_row_stays_its_own(
     conn: Session, journal, provider
@@ -282,7 +318,9 @@ async def test_a_5xx_may_have_been_billed_so_its_reservation_is_kept_and_its_row
         await gw.ask("brief", REQUEST)
     assert raised.value.kind == "ceiling"  # the retry did not fit beside the kept reservation
     (row,) = await calls(conn)  # the retry, never admitted, has no row, nor overwrites this one
-    assert row["error"] == "provider: InternalServerError" and row["usage"]["cost"] is None
+    assert (
+        row["error"] == "provider: InternalServerError (HTTP 500)" and row["usage"]["cost"] is None
+    )
 
 
 async def test_an_openrouter_5xx_is_tried_again_and_its_charge_is_unknown(conn: Session, journal):
@@ -290,7 +328,8 @@ async def test_an_openrouter_5xx_is_tried_again_and_its_charge_is_unknown(conn: 
     gw = gateway(Models(check=MUSE), openrouter=client, journal=journal)
     assert (await gw.ask("check", REQUEST)).value.yes and len(client.sent) == 2
     first, second = await calls(conn)  # it may have run, billed or not
-    assert (first["error"], first["usage"]["cost"]) == ("provider: InternalServerError", None)
+    assert first["error"] == "provider: InternalServerError (HTTP 503)"
+    assert first["usage"]["cost"] is None
     assert (second["error"], second["usage"]["cost"]) == (None, 0.0021)
 
 
@@ -507,7 +546,7 @@ async def test_any_other_openrouter_403_is_the_account_and_stops_the_list(
         (openai, OpenRouterProvider, MUSE),
     ],
 )
-@pytest.mark.parametrize("status", [403, 500])
+@pytest.mark.parametrize("status", [403, 404, 429, 500])
 async def test_sdk_errors_leave_only_the_classification_and_no_exception_chain(
     sdk, provider, role, status
 ):
@@ -518,10 +557,11 @@ async def test_sdk_errors_leave_only_the_classification_and_no_exception_chain(
         await provider(client=SdkClient(error)).complete(role, REQUEST)
     failure = caught.value
     assert type(error).__name__ in str(failure) and "private" not in str(failure)
+    assert f"HTTP {status}" in str(failure)
     assert failure.__cause__ is None and failure.__context__ is None
     assert (failure.account, failure.transient, failure.unanswered) == (
         status == 403,
-        status == 500,
+        status in (429, 500) or (status == 404 and provider is OpenRouterProvider),
         status == 500,
     )
 
@@ -553,14 +593,18 @@ async def test_anthropic_batch_read_errors_discard_the_sdk_exception_but_404_is_
         assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
-async def test_anthropic_stream_failure_cannot_report_the_results_url():
+@pytest.mark.parametrize("status", [None, 503])
+async def test_anthropic_stream_failure_cannot_report_the_results_url(status):
     async def lines():
         yield SimpleNamespace(custom_id="first", result=SimpleNamespace(type="expired"))
-        raise httpx2.ReadError("https://example.org/results?sig=canary")
+        url = "https://example.org/results?sig=canary"
+        if status:
+            httpx2.Response(status, request=httpx2.Request("GET", url)).raise_for_status()
+        raise httpx2.ReadError(url)
 
     batches = SimpleNamespace(results=AsyncMock(return_value=lines()))
     provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
-    with pytest.raises(RuntimeError, match="ReadError") as caught:
+    with pytest.raises(RuntimeError, match="HTTP 503" if status else "ReadError") as caught:
         await provider.results("batch_1")
     assert "canary" not in str(caught.value) and caught.value.__context__ is None
 
@@ -575,18 +619,57 @@ async def test_openrouter_declines_keep_the_category_without_the_403_body():
     assert reply.raw and "403" in reply.raw
 
 
-async def test_a_billed_failure_keeps_the_charge_without_private_usage_labels():
+@pytest.mark.parametrize(
+    ("identifier", "provider_name", "tier"),
+    [
+        ("https://example.org/?sig=canary", "user_id=canary", "Bearer canary"),
+        ("user_canary", "org-canary", "proj_canary"),
+        ("gen-user_canary", "Account canary", "canary"),
+        ("gen-acct-canary", "customer canary", "canary"),
+        ("private-canary", "canary@example.org", "canary"),
+    ],
+)
+async def test_a_billed_failure_keeps_the_charge_without_private_usage_labels(
+    identifier, provider_name, tier
+):
     completion = openrouter_completion()
     completion.choices = []
-    completion.provider = "user_id=canary"
-    completion.id = "https://example.org/?sig=canary"
-    completion.service_tier = "Bearer canary"
+    completion.provider = provider_name
+    completion.id = identifier
+    completion.service_tier = tier
     provider = OpenRouterProvider(client=SdkClient(completion))
     with pytest.raises(ProviderError) as caught:
         await provider.complete(MUSE, REQUEST)
     usage = caught.value.usage
     assert usage is not None and usage.cost == 0.0021 and caught.value.transient
     assert "canary" not in usage.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "name", ["Sail Research", "Google AI Studio", "OpenAI/Flex", "Z.AI", "DeepInfra (FP8)"]
+)
+async def test_openrouter_keeps_serving_names_and_generation_ids(name):
+    completion = openrouter_completion()
+    completion.provider = name
+    completion.id = "gen-1790000000-AbC123"
+    completion.service_tier = "flex"
+    provider = OpenRouterProvider(client=SdkClient(completion))
+    usage = (await provider.complete(MUSE, REQUEST)).usage
+    assert (usage.provider, usage.generation_id, usage.service_tier) == (
+        name,
+        completion.id,
+        "flex",
+    )
+
+
+async def test_openai_batch_usage_and_price_warnings_do_not_repeat_an_account_as_a_model(caplog):
+    client = OpenAIBatches(lambda body: openai_body(model="gpt-6.2-sol-org-canary"))
+    provider = OpenAIProvider(client=client)
+    batch = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
+    client.end(batch)
+    reply = (await provider.results(batch))["key"]
+    assert isinstance(reply, Reply) and reply.usage.cost is None
+    assert "canary" not in repr(reply.usage) + caplog.text
 
 
 async def test_openai_billed_errors_and_declines_keep_the_code_without_the_message():

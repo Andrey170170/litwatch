@@ -18,7 +18,7 @@ from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
-from litwatch.llm._sdk import errors, label
+from litwatch.llm._sdk import errors, label, service_tier
 from litwatch.llm.types import (
     Choice,
     DecisionRequest,
@@ -32,6 +32,10 @@ from litwatch.llm.types import (
 
 BASE_URL = "https://openrouter.ai/api/v1"
 DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
+GENERATION = r"gen-[a-zA-Z0-9_-]+"
+MODEL = r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_-]+)?"
+# Display names such as "Sail Research", "Z.AI" and routes such as "openai/flex".
+PROVIDER = r"(?a)[A-Za-z0-9][\w./-]*(?: [A-Z0-9][\w./-]*)*(?: \([\w.-]+\))?"
 
 # Chosen from the 0.x inference journal and a provider trial; see evals/2026-10-01-providers.md.
 DEFAULT_ROUTING: dict[str, tuple[str, ...]] = {
@@ -139,11 +143,18 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
         prompt_tokens=values.get("input_tokens") or 0,
         completion_tokens=values.get("output_tokens") or 0,
         cost=values.get("cost"),
-        generation_id=label(raw.get("id")),
-        provider=label(raw.get("provider")),
+        generation_id=label(raw.get("id"), GENERATION),
+        provider=label(raw.get("provider"), PROVIDER),
     )
     # Retain malformed answers for diagnosis without copying the provider's whole envelope.
-    sent = {k: raw[k] for k in ("id", "model", "provider", "answers") if k in raw}
+    labels = {
+        "id": usage.generation_id,
+        "model": label(raw.get("model"), MODEL),
+        "provider": usage.provider,
+    }
+    sent: dict[str, Any] = {k: v for k, v in labels.items() if v is not None}
+    if "answers" in raw:
+        sent["answers"] = raw["answers"]
     if "usage" in raw:
         sent["usage"] = {
             k: values[k] for k in ("input_tokens", "output_tokens", "cost") if k in values
@@ -173,9 +184,9 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
         prompt_tokens=values.get("prompt_tokens") or 0,
         completion_tokens=values.get("completion_tokens") or 0,
         cost=values.get("cost"),
-        generation_id=label(raw.get("id")),
-        provider=label(raw.get("provider")),
-        service_tier=label(raw.get("service_tier")),
+        generation_id=label(raw.get("id"), GENERATION),
+        provider=label(raw.get("provider"), PROVIDER),
+        service_tier=service_tier(raw.get("service_tier")),
         cached_tokens=prompt.get("cached_tokens"),
         cache_write_tokens=prompt.get("cache_write_tokens"),
         reasoning_tokens=output.get("reasoning_tokens"),

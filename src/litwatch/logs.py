@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from copy import copy
 from datetime import UTC, datetime
 
 from litwatch.core.privacy import diagnostic, fields
@@ -35,15 +36,36 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(fields(line), ensure_ascii=False)
 
 
-def setup(level: int = logging.INFO) -> None:
-    """Send every logger's records, uvicorn's included, to stderr in the configured format."""
+def _operational(record: logging.LogRecord) -> bool | logging.LogRecord:
+    # SDKs can enable request and header logging after setup, on first import.
+    if record.name.partition(".")[0] in {"anthropic", "openai", "httpx", "httpx2", "httpcore"}:
+        return record.levelno >= logging.WARNING
+    if record.name == "uvicorn.access":
+        # The query may itself be an encoded signed URL shared from the phone.
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return False
+        client, method, target, version, status = args
+        record = copy(record)
+        record.args = (client, method, str(target).partition("?")[0], version, status)
+        return record
+    return True
+
+
+def _handler() -> logging.StreamHandler:
     handler = logging.StreamHandler()
+    handler.addFilter(_operational)
     if os.environ.get("LITWATCH_LOG_FORMAT", "text").lower() == "json":
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(TextFormatter("%(asctime)s %(levelname)s %(message)s"))
+    return handler
+
+
+def setup(level: int = logging.INFO) -> None:
+    """Send every logger's records, uvicorn's included, to stderr in the configured format."""
     root = logging.getLogger()
-    root.handlers = [handler]
+    root.handlers = [_handler()]
     root.setLevel(level)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     # The MCP SDK logs every stateless request at info; /mcp logs its own line per call.

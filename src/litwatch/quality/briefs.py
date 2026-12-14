@@ -29,6 +29,7 @@ from litwatch.archive import (
 from litwatch.config import Models, RoleConfig
 from litwatch.core import Paper, Taxonomy
 from litwatch.core.budget import CallStart, Found
+from litwatch.core.privacy import diagnostic
 from litwatch.fulltext import brief, trim
 from litwatch.llm import CallError, ModelGate, Usage
 from litwatch.llm.gateway import Journal
@@ -358,7 +359,8 @@ def report(
         r = found.get(e.id)
         if r is None or r.output is None:
             why = "answered for other inputs: run it again" if e.id in stale else "not run"
-            lines.append(f"| {e.id} | {r.error if r else why} | {_owner(e)} | | | |")
+            detail = diagnostic(r.error) if r and r.error else why
+            lines.append(f"| {e.id} | {detail} | {_owner(e)} | | | |")
             continue
         o = r.output
         failed = checks(o)

@@ -341,7 +341,7 @@ async def test_a_paper_the_archive_cannot_get_says_so_and_an_outage_is_an_error(
     async with serving(app) as http:
         text, failed = await call(http, "read_paper", paper_id=HELD.id)
         assert not failed and text.startswith(f"The archive cannot get arXiv:{HELD.id}'s text: ")
-        assert "source failed; PDF failed" in text
+        assert "no text available" in text
         page, failed = await call(http, "view_pdf_page", paper_id=HELD.id, page=1)
         assert (
             not failed and page == f"The archive cannot get arXiv:{HELD.id}'s PDF: its PDF failed."
@@ -422,8 +422,8 @@ async def test_a_complete_pdf_job_with_no_pdf_served_is_an_error(conn: Session, 
         text, failed = await call(http, "read_paper", paper_id=PDF_ONLY.id)
         page, page_failed = await call(http, "view_pdf_page", paper_id=PDF_ONLY.id, page=1)
         component, metrics = await _component(app)
-    assert failed and "no PDF served" in text and "try again in a minute" in text
-    assert page_failed and "serves no PDF" in page
+    assert failed and "try again in a minute" in text
+    assert page_failed and "try again in a minute" in page
     assert component["status"] == "degraded"
     assert 'litwatch_mcp_calls_total{tool="read_paper",outcome="error"} 1' in metrics
 
@@ -442,11 +442,11 @@ async def test_a_job_answer_of_no_known_status_is_an_error_not_fetching(conn: Se
     app = reading_app(conn, Statusless(), wait=0.2)
     async with serving(app) as http:
         text, failed = await call(http, "read_paper", paper_id=HELD.id)
-        assert failed and "unknown status 'None'" in text, text
+        assert failed and "try again in a minute" in text, text
         app.state.archive.http = mock(FakeArchive(status="queued").handle)
         page, page_failed = await call(http, "view_pdf_page", paper_id=HELD.id, page=1)
         component, metrics = await _component(app)
-    assert page_failed and "unknown status 'queued'" in page, page
+    assert page_failed and "try again in a minute" in page and "queued" not in page, page
     assert component["status"] == "degraded"
     assert 'outcome="fetching"} 1' not in metrics
 

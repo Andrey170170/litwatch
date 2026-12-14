@@ -223,10 +223,16 @@ async def test_a_must_read_with_a_deep_card_gets_every_column_and_its_deep_read(
         source="latex",
         pass_id=None,
     )
+    # An older writer could leave a failure beside a valid card after a failed rewrite.
+    await conn.execute(
+        "UPDATE deep_cards SET error = %s WHERE paper_id = %s",
+        ("rewrite failed: user_id=export-canary", A.id),
+    )
     await grade(conn, A, FAITH.slug, "must_read")
     n = notion(fake)
     assert await start(db, n)
-    assert NOTED not in json.dumps(fake.requests)  # every request it was sent
+    sent = json.dumps(fake.requests)
+    assert NOTED not in sent and "export-canary" not in sent and "rewrite failed" not in sent
 
     notion_db = await in_read(conn, state.database, n.name)
     column = notion_db.topics[FAITH.slug]["column"]

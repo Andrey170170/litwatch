@@ -19,8 +19,10 @@ env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATAB
   Each of 20 pairs makes a first request on a new application and pool, then repeats it there.
   Cold refers to the application. PostgreSQL and OS caches stay in place. The clock measures
   the in-process HTTP request through serialization. Each JSON record reports median and p95
-  milliseconds and the number of store queries through the read unit, excluding transaction
-  setup. Check the returned content before accepting the measurement.
+  milliseconds and the number of statements through `ReadUnit.execute`, including the replay
+  offer's locks and excluding transaction setup. The 13 routes include the shared summary
+  and the Settings overview reads. Schedule reads configuration only. Each flow checks its
+  returned content before accepting the measurement.
 - [Web](../../web/README.md#performance-budgets) uses separate scripted responses to isolate
   the bundle size and React commits from server and network timing.
 - [Nightly](nightly.py) starts with a fresh schema. The Monday listing has 2,500 distinct

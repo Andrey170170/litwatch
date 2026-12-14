@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from litwatch.core import (
     Depth,
@@ -29,6 +29,10 @@ from litwatch.core.budget import Spend
 from litwatch.core.contracts import deep as contract
 from litwatch.core.digests import DigestPeriod, DigestRole, DigestState
 from litwatch.core.evaluation import Recall
+from litwatch.core.privacy import diagnostic
+
+# Older writers may have stored private detail. Apply the display rule only to diagnostics.
+Diagnostic = Annotated[str, AfterValidator(diagnostic)]
 
 # The most days one History request covers.
 HISTORY_SPAN = timedelta(days=92)
@@ -44,7 +48,7 @@ class RunStatus(BaseModel):
     run_id: int | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
     papers: int = 0  # classified by the run (so far, while it runs)
     waiting: int | None = None  # still to classify, while it runs
     judging_failed: int = 0  # papers its judging failed on, still to be tried again (D8)
@@ -419,7 +423,7 @@ class OpenState(BaseModel):
     ]
     revision: int
     topic: str | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
     refused: bool = False
     pass_id: int | None = None
 
@@ -511,7 +515,7 @@ class CardPass(BaseModel):
     state: Literal["awaiting_text", "ready", "running", "failed"]
     queued_at: datetime
     failed_runs: int = 0
-    error: str | None = None
+    error: Diagnostic | None = None
 
 
 class ReleaseLink(BaseModel):
@@ -536,7 +540,7 @@ class LinkFind(BaseModel):
     state: Literal["queued", "running", "done", "failed"]
     by: Literal["finder", "owner"]
     at: datetime
-    error: str | None = None
+    error: Diagnostic | None = None
     answered: bool = False
     links: int | None = None
 
@@ -553,7 +557,7 @@ class JobRef(BaseModel):
 
     id: int
     state: JobState
-    error: str | None = None
+    error: Diagnostic | None = None
 
 
 class ProcessJob(JobRef):
@@ -754,7 +758,7 @@ class Digest(DigestMark):
 
     gist: str | None = None
     text: str | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
     written_at: datetime
     papers: list[DigestPaper]
     job: JobRef | None = None
@@ -770,7 +774,7 @@ class TodayRun(BaseModel):
     deadline: datetime
     papers: int = 0
     total: int | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
 
 
 class Day(BaseModel):
@@ -846,7 +850,7 @@ class Failing(BaseModel):
     paper_id: str | None = None
     failures: int
     retry_at: datetime | None = None  # tried again then, or at once on retry
-    error: str | None = None
+    error: Diagnostic | None = None
 
 
 class SetupFailing(BaseModel):
@@ -854,7 +858,7 @@ class SetupFailing(BaseModel):
 
     failures: int
     retry_at: datetime | None = None  # tried again then, or at once on retry
-    error: str | None = None
+    error: Diagnostic | None = None
     failed_at: datetime | None = None
 
 
@@ -863,7 +867,7 @@ class SearchStats(BaseModel):
 
     queries: int = 0
     left_out: int = 0  # failed or too slow, and left out of the response
-    last_error: str | None = None
+    last_error: Diagnostic | None = None
     last_error_at: datetime | None = None
 
 
@@ -876,7 +880,7 @@ class IntegrationCard(BaseModel):
     lag: int = 0  # outbox events after its cursor, wanted or not
     failing: Failing | None = None
     setup_failing: SetupFailing | None = None
-    last_error: str | None = None  # kept after a recovery
+    last_error: Diagnostic | None = None  # kept after a recovery
     failed_at: datetime | None = None
     skipped: int = 0
     answers_card_requests: bool = False
@@ -969,7 +973,7 @@ class Job(BaseModel):
     cost: float | None = None
     estimate: float | None = None
     ceiling: float | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
     at: datetime
     actions: list[JobAction] = []
 
@@ -1114,7 +1118,7 @@ class Stuck(BaseModel):
     revision: int
     title: str
     failed_runs: int
-    last_error: str | None = None
+    last_error: Diagnostic | None = None
     refused: list[str] = Field(default_factory=list)
     stopped_by_refusal: bool = False
     failed_at: datetime
@@ -1134,7 +1138,7 @@ class TextPassStuck(BaseModel):
     kind: Literal["brief", "weight", "deep"]
     state: Literal["failed", "awaiting_text"]
     failed_runs: int
-    last_error: str | None = None
+    last_error: Diagnostic | None = None
     refused: bool = False
     queued_at: datetime
     since: datetime
@@ -1149,7 +1153,7 @@ class FailedDigest(BaseModel):
     topic: str
     period: DigestPeriod
     day: date
-    error: str | None = None
+    error: Diagnostic | None = None
     written_at: datetime
     acknowledged_at: datetime | None = None
 
@@ -1183,7 +1187,7 @@ class LastNight(BaseModel):
     steps and passes, the failed digests, and the Deep notes (which wait on nothing)."""
 
     run: int | None = None
-    error: str | None = None
+    error: Diagnostic | None = None
     splits: list[Split]
     awaiting_classification: list[Stuck]
     analysis_failed: list[Stuck]
@@ -1300,7 +1304,7 @@ class NightRun(BaseModel):
     finished_at: datetime | None = None
     cost: Decimal
     after_cost: Decimal
-    error: str | None = None
+    error: Diagnostic | None = None
     counts: RunCounts
     fetched: int
     inserted: int
