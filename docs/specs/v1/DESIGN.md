@@ -308,10 +308,10 @@ opens its paper.
 for the owner's topic when the reported paper went through the pipeline, in the miss record's cells: classifier,
 uncertain band, keywords, then one per grader the topic's depth asks (Focus: judge, check; Area: judge, area check,
 check; Field: field grade). A cell's top edge is cyan where the stage would have admitted it, red where it would have
-let it go, grey while the run is pending or the grader was not asked; grading always answers, since it runs for the
-reported topic whatever classification said, and "the stage that let it go" reads the Fit that stands by the depth's
-rule, which the API carries. From A4, keep the [original diagnosis](feedback.md#misses) alongside what the
-pipeline would do now. Edit the topic, Edit the class, Resolved. The owner marks a miss resolved independently
+let it go, grey while pending or unavailable. Grading is requested for the reported topic whatever classification
+said. Distinguish a failed stage from one never asked. Where a verdict exists, read the standing Fit from the API.
+From A4, keep the [original diagnosis](feedback.md#misses) alongside the current comparison, marking stale or
+unavailable evidence. Edit the topic, Edit the class, Resolved. The owner marks a miss resolved independently
 of the current comparison.
 
 **Topics and the topic editor.** Focus, Area and Field lists in the fixed order. A row drags by its ⋮⋮ grip to a new

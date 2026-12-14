@@ -36,7 +36,7 @@ table of nights, latest three jobs and All jobs link. Each night opens its work 
 - **Open small groups in place.** The nightly and long groups open on a page of their own, linkable, with a way
   back to the same list, filter and position. A group with failures opens on Failed with All one tap away.
   A successful group opens on All. In a nightly keep the sequence of steps visible around the problem, including
-  waits, steps still to come and why digests were withheld when they were.
+  waits, steps still to come, steps intentionally omitted and why digests were withheld when they were.
 - **Full-text passes have their own group.** Link to the relevant work from the nightly's Text passes step.
   Dispatching passes, waiting for the ones the digests need and actually working them are different activities.
   A pass can predate the nightly or outlast its wait. On [December 8](../../plans/a3-lanes.md) the run cost
@@ -85,21 +85,22 @@ scopes are active and how to end them. Blueprint sets the lifetime of a paper's 
 
 **Privacy applies before logging, storing or displaying anything**, at either level. Exclude credentials,
 authentication headers, signed URLs and provider account metadata, including when embedded in an error or
-body. Remove OpenRouter's account `user_id` from new and already stored error text, including work records and
-the call journal. Apply the same display rules to older records. Keep the paper content, prompts and
+body. This includes free-text messages, nested exceptions and raw refusals. Remove OpenRouter's account
+`user_id` from new and already stored errors, including work records, the call journal and provider
+observations. Apply the same display rules to older records. Keep the paper content, prompts and
 replies needed for diagnosis subject to those exclusions. Only the owner can inspect diagnostics. No new
 access for research MCP, Deep's read token or exports. Logs, metrics and Vergil get safe operational information,
 never raw captures.
 
 ## Health and history
 
-- Flag an item on its **third consecutive failed attempt**. Count retryable errors such as a pool timeout
+- Flag an item on its **third consecutive failed attempt**. Count operational errors such as a pool timeout
   or lost database connection even when the Work gate gives the item back to try again. Keep the streak on
   the work record across restarts. Taking a new lease alone proves no progress.
-- Separately flag an unusually long lack of progress,
-  judged by the kind of work and the reason for the wait. A healthy batch poll, a parent's next turn and an
-  expected hold are ordinary waits. Repeated checks of a persistently failing text source must still show up.
-  Show the evidence when the cause is uncertain.
+- A paper's own failed grading stays under the [paper failure rules](../v1/pipeline.md). Separately flag an
+  unusually long lack of progress by kind of work and reason for the wait. A healthy batch poll, a parent's
+  next turn and an expected hold are ordinary waits. Repeated checks of a persistently failing text source
+  must still show up. Show the evidence when the cause is uncertain.
 - Surface operational problems in Jobs and report degradation through `/status` for Vergil, including looping
   work and connection pressure. Keep the existing JSON logs and Prometheus metrics. Recovery clears the live
   warning on evidence of progress or resolution. A failed outcome remains in history.
@@ -118,21 +119,27 @@ execution, recovery, accounting, model reuse and historical evaluations. Expirin
 readable and distinguishes expired evidence from an event that never happened.
 
 Make historical statistics available through the CLI and database. Keep latency, throughput, failures and
-retries by operation (including API routes), usage and spend by role and model, refusal, validation and fallback rates, HTTP
-performance and failures by host, database waits and contention, queue depth and waiting versus execution
-time. Preserve the counts behind rates and distinguish actual sends from reuse. A dashboard can wait.
+retries by operation (including API routes), usage and spend by role and model, refusal, validation and fallback
+rates, HTTP performance and failures by host, database waits and contention, queue depth and waiting versus
+execution time. Preserve the counts behind rates and distinguish actual sends from reuse. A dashboard can wait.
 
 ## Running one step
 
-The owner can run a pipeline step from the CLI over selected papers and inspect the result before choosing
-another step. Use the ordinary Work and Model gates. **Dry run by default** leaves the collection, verdicts,
-downstream work and integration outbox untouched. Each invocation reads the stored collection. To make a
-classification available to grading, run classification with `--apply`, which writes under the ordinary rules.
+The owner can run one step from the CLI through the ordinary Work and Model gates, inspect the result and
+choose another step. Classify, analyse and grade take selected papers. Intake takes a harvest window, the
+nightly's Text passes step reconciles the queue, and digests cover the full due set for the requested period
+under the [publication rules](../v1/digests.md). Reject unsupported selections explicitly. A paper selection
+must never silently start a queue sweep or publish a partial digest.
 
-Journal calls and account for real spend in either mode. Normal reuse rules apply to eligible validated
-answers. Applying runs the step against current inputs, so it need not reproduce an earlier preview. The
-owner can independently bypass cached answers to ask the model afresh. Debug capture alone changes neither
-writes nor reuse. No paused interactive pipeline.
+**Dry run by default.** Read the stored collection. Show what would be done without changing it, writing
+verdicts, submitting downstream work or emitting events. Use available text and report missing inputs without
+requesting archive downloads. A preview can read eligible cached answers. Its own answers and refusals stay
+out of production decisions, including reuse, concurrent calls, fallback choices and provider health.
+
+Journal calls and account for real spend in either mode. `--apply` runs the step against current inputs and
+writes under the ordinary rules. To feed classification into grading, apply classification first. Applying
+can cost another call and produce a different answer. In either mode the owner can bypass cached answers
+to ask the model afresh. Debug capture alone changes neither writes nor reuse. No paused interactive pipeline.
 
 ## Two histories in Settings
 
@@ -141,16 +148,19 @@ applicable, result (delivered, failed, waiting, skipped or ignored), attempts, l
 by All, Failed, Waiting or Skipped. Link events and the delivery work items that handled them in both directions.
 Keep the outcome when the cursor moves on. Only the currently blocking event can be retried or skipped.
 Setup failure keeps Retry alone. No replay of past events. Blueprint chooses a compact representation for
-ignored events. A cursor alone cannot say which events were delivered, skipped or ignored.
+ignored events. Start history where reliable evidence begins for each integration, preserving existing
+blockers. A cursor alone cannot say which older events were delivered, skipped, ignored or never considered.
 
 **Misses** keeps the report's diagnosis. Preserve the paper revision, relevant taxonomy and thresholds, the
 owner's assessment and what each stage had concluded at report time. For a pending stage, fill its cell once
-with the first subsequent result for that report. Keep pending or unavailable evidence explicit. A later
-revision, re-grade or taxonomy edit cannot rewrite the diagnosis. For pre-A4 reports without a snapshot, show
-the original as unavailable. Never present a reconstruction from current data as a historical snapshot.
+with the first subsequent result for that report's paper revision and applicable rules. Keep pending or
+unavailable evidence explicit. A later revision, re-grade or taxonomy edit cannot rewrite the diagnosis.
+For pre-A4 reports without a snapshot, show the original as unavailable.
 
 Show the original alongside how the pipeline would treat the paper now, independently of the owner's override
-and membership from reporting it. **Resolved** records the owner's decision that the miss has been dealt with.
+and membership from reporting it. Use evidence compatible with the current revision and rules. A verdict
+under an older rubric can still stand for reading while the comparison reads stale or unavailable.
+**Resolved** records the owner's decision that the miss has been dealt with.
 A fix can precede review, and the owner can accept a known limitation. Neither fact implies the other.
 
 ## Accounting and evaluations
@@ -160,8 +170,9 @@ A fix can precede review, and the owner can accept a known limitation. Neither f
   accounting. When the only comparable billed calls for a role were batched, estimate the normal price from
   the batch mean adjusted for the applicable discount. Label estimates as such.
 - Keep maintained evaluation inputs and benchmarks in the repository, apart from archived historical reports.
-  Raw run outputs stay untracked. Preserve CLI defaults and the labels shipped for Run replay. Verify that
-  evaluations resume past an interrupted last record using the existing JSON-lines recovery.
+  Keep default inputs usable and ship the labels for Run replay. New raw outputs go to untracked locations
+  shared by the corresponding run and report commands. Historical runs remain readable separately and never
+  seed a new run's progress or spend. Verify resume past an interrupted record using the existing JSON-lines recovery.
 - Run a reproducible performance evaluation in CI on generated data at realistic collection size, without
   production access or paid inference. Measure median and p95 API latency and query counts for Digest, Topics,
   Papers, paper detail, Jobs, Settings and representative searches. Measure initial and per-route bundle sizes,
@@ -177,7 +188,8 @@ The above and the [A4 backlog](../../backlog.md) are covered. In addition to the
   failed attempt in Jobs and `/status` before digests are late. Restarting `serve` preserves the warning.
   Normal evidence explains the eventual recovery and cost.
 - Compare runtime and storage overhead at nightly volume with the baseline and budgets set in blueprint.
-- Targeted debug, capture boundaries, redaction, expiry and diagnostic loss under pressure work as specified.
+- Check targeted debug, expiry, dry-run isolation and diagnostic loss under pressure. Verify redaction from
+  refusal bodies, exception chains and older stored errors through to CLI output, Jobs, logs and `/status`.
 - After deployment, a **read-only** check of a real weekday nightly reconciles the activity log with actual
   steps, waits, outcomes and spend. Inject failures only in a sandbox.
 

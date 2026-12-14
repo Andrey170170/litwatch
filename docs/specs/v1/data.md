@@ -248,8 +248,9 @@ From [A4](../architecture/a4-telemetry.md#health-and-history), report operationa
 work and database pressure too, before the night ends. Keep raw captures off this port.
 
 The status document says when litwatch cannot do its job; a paper's own failure is the app's (pipeline.md, section 9).
-All of these read the latest nightly run that has finished, unless said otherwise (one whose process died has no
-known end, and `nightly` already reads it failed).
+A nightly's run stays alive while its parent work item is open, including between turns and across restarts.
+Use the recorded outcome to determine failure. An interrupted attempt can recover. Unless stated otherwise,
+the checks below that depend on a night read the latest finished nightly.
 
 - `pipeline` is degraded when, at one step, more distinct papers stopped during that run than max(5, 2 % of the
   papers it classified). The steps are classification, analysis, grading (a paper counts once however many topics) and
