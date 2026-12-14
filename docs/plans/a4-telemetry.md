@@ -93,12 +93,13 @@ accounting, validated answer reuse and evaluation intact. D1 governs temporary s
 ### D1. Stage pending batch requests
 
 A batch may answer hours after a restart. A key cannot reconstruct a prompt, and the paper may have changed.
-Accept the temporary writes and storage. Stage the exact sanitized inputs by call ID while the batch can
-answer. Tie them to the journal's per-send identity through submission, adoption and settlement. Keep batch
-settlement distinct from a waiting caller's validation. Drop ordinary successes upon validation, retain
+Stage the exact sanitized inputs durably by call ID before provider submission, outside the recorder buffer.
+If staging fails, mark a capture gap and let the work proceed. Tie staged inputs to the journal's per-send
+identity through submission, adoption and settlement. Separate batch settlement from the waiting caller's
+validation. Drop ordinary successes upon validation, retain
 failures and debug successes for their respective windows and expire unresolved staging at the end of the
 existing batch recovery window (`store.calls.RESULTS_KEPT`, currently 28 days). Keep inputs for short
-synchronous calls in memory until the outcome is known. Mark a capture gap if staging fails.
+synchronous calls in memory until the outcome is known.
 
 ### D2. Renewable 24-hour paper debug
 
@@ -142,14 +143,14 @@ source. Runs and cost keeps the broader spend outside jobs, with the split.
 ### D5. Explain eligibility and preview the judgment
 
 A completed grade is often the one the owner wants to investigate. A dry step explains why ordinary execution
-would skip the paper and still lets the owner inspect the current question and result. Say whether apply
-would write and whether a model was called. Reuse eligible answers unless `--fresh` is given. A cache miss
-can cost money.
+would skip the paper and offers explicit CLI inspection of the current question and result (R3). Say whether
+apply would write and whether a model was called. Reuse production-eligible answers by default. A cache
+miss can cost money.
 
 Each invocation reads persisted inputs. To feed classification into grading, apply classification first.
 `--apply` uses current inputs and ordinary eligibility, locks and write rules. It can cost another call and
-produce a different answer. `--fresh` only changes reuse, independently of apply. Neither flag forces a
-verdict overwrite.
+produce a different answer. In either mode `--fresh` bypasses saved answers, shared flights and prior
+batch results, stops and adoption. Leave existing sends alone. Neither flag forces a verdict overwrite.
 
 ### D6. Standard warnings
 
@@ -197,12 +198,17 @@ Only an explicit local owner CLI read retrieves diagnostic bodies. The activity 
 Never return raw scope, payloads, work results or lease tokens through it. Keep diagnostic access out of
 research MCP, Deep's read token and integrations.
 
+Keep preview questions and replies for inspection in expiring captures only (7 days for success, 30 for
+failure). Put only safe summaries and capture IDs in `work_results.body` and `work_items.result` so
+`work follow` cannot replay the bodies.
+
 ### R4. A preview changes production
 
-Reuse the evaluation exclusion in the call journal under the same Model gate and provider limits. Disable
+Use the same Model gate and provider limits. Select production-eligible answers and refusals independently
+of journal writes and provider observations. Setting `observes=False` alone admits evaluation history.
+Exclude evaluation and preview records from those reads. Isolate preview writes like evaluations and disable
 provider observations. Keep preview sends out of production flights, batch adoption, refusal history, price
-estimates, health and all later production choices. Read eligible production answers one way. Account for
-real sends exactly once, including preview spend.
+estimates, health and all later production choices. Account for real sends exactly once, including preview spend.
 
 Separate deciding from saving in the step services. Use `archive.text.stored_text` to read available text
 and report missing inputs. Dry runs leave domain records, verdicts, downstream work and the integration
@@ -212,14 +218,16 @@ outbox untouched. A transaction rollback cannot undo an archive request or an ex
 
 - **Deliveries.** Record per-integration outcomes in the unit advancing or updating the cursor, including
   partial advances on failure or conflict. Store ignored stretches compactly with their actual settled event
-  identities and delivery item. Derive waiting from settled events beyond the cursor. Serialize Skip against
-  the current blocker. An interrupted external delivery has unknown effect until confirmed. Keep counts and
-  final outcomes after detailed attempts expire. Start history where evidence begins, preserving existing
-  blockers. Never infer past delivery from a cursor alone.
+  identities and delivery item. Derive waiting from settled events beyond the cursor. Retry and Skip must
+  identify the expected blocker and recheck it under the cursor lock. An interrupted external delivery
+  has unknown effect until confirmed. Keep counts and final outcomes after detailed attempts expire.
+  Start history where evidence begins, preserving existing blockers. Never infer past delivery from a cursor alone.
 - **Misses.** Under the taxonomy and paper locks, snapshot the report's revision, relevant rules and thresholds,
   owner's assessment and existing stage evidence before adding the owner's override. Fill pending cells once
-  in the matching classification or grading write, checking revision and rules. Mark older gaps and stale
-  comparisons explicitly. Compare against current evidence independent of the owner's word and membership
+  in the matching classification or grading write. For both pending cells and current comparisons, check
+  the actual question inputs, including revision, rules and the class name shown to the grader. A rename
+  can leave the topic version unchanged. Leave incompatible cells unfilled and mark stale or unverifiable
+  evidence unavailable. Compare against current evidence independent of the owner's word and membership
   from reporting. Store the owner's resolution independently.
 
 ### R6. Rollback resumes the wrong work
@@ -242,7 +250,7 @@ the hot-path, API, migration and integration checks wherever triggered.
 | **P1** | **Baseline and privacy.** Build the V9 generator and benchmark runner. Measure the pre-A4 app, freeze initial budgets and retain the V10 baseline. Close the disclosure paths in R3 with safe error and capture records. Redact account metadata from historical errors and raw refusals, including `inference_calls.reply`. | V1, V2 on current paths, V9 baseline. Establish a safe rollback image before expanding capture. |
 | **P2** | **Work, Database and API requests.** Durable progress, attempts and wait causes, bounded recorder, expiry, hourly summaries and shared health rules. Record statistics by route and expose slow and failed requests through the CLI. Publish logs, metrics and `/status`. | V1, V3 through the monitor, V4, V10 comparison. Check CLI history and route counts with fast, slow and failed requests. Show pressure before timeout and the alarm across restart. |
 | **P3** | **Jobs.** Paginated activity and item endpoints, attention count and actions. Add Jobs to Settings → System beside Runs and cost. Redirect `/settings/runs/jobs`. Show All work, My jobs, Nights and Background, six steps and linked passes. | V3 through Jobs, V5. Follow a stalled night to recovery without raw content. |
-| **P4** | **Model evidence.** Capture failures for normal, batched and decision calls. Link each send, recovered batch line, retry, shared result and fallback. Verify billed errors and implement batch-only estimates. | V1, V2, V3 recovery and cost, V4, V6, V10 comparison. Explain the missed batch deadline and reconcile costs through retries, restarts and resumed jobs. |
+| **P4** | **Model evidence.** Capture failures for normal, batched and decision calls. Give `litwatch ping` a fresh, journalled diagnostic run. Link each send, recovered batch line, retry, shared result and fallback. Verify billed errors and implement batch-only estimates. | V1, V2, V3 recovery and cost, V4, V6, V10 comparison. Explain the missed batch deadline and reconcile costs through retries, restarts and resumed jobs. |
 | **P5** | **Targeted debug and HTTP.** Add scope controls, successful captures, release-link waits and host checks, archive and DBLP evidence, CLI inspection and references from Jobs. Apply retention across capture paths. | V2, V4, V6, V10 comparison. Show separate scopes within a batch and unchanged fetch behavior. |
 | **P6** | **Individual paper steps.** Submit classify, analyse and grade through `serve`. Factor out previews and reuse ordinary writes, locks and due checks for apply. | V4, V6, V7. Demonstrate isolation on a selected paper before broadening scope. |
 | **P7** | **Other steps.** Intake by harvest window, Text passes by queue and digests by complete period. Preview acquisition needs, reconciliation and digest output. Apply with the corresponding holds and eligibility checks. | V7. Reject paper selections here. No partial publication or download from preview. |
@@ -283,8 +291,9 @@ scans off.
 
 Seed synthetic secrets in nested errors, 403 replies, URLs and old rows. Inspect storage, CLI, API, exception
 logs, metrics, `/status`, MCP, Deep and exports. Exercise mixed targeted and unrelated calls in one batch,
-scope expiry and clearing, restart and the 7- and 30-day boundaries. Check pending staging through recovery,
-validation and expiry, including late failure. Verify omissions are visible.
+scope expiry and clearing, restart and the 7- and 30-day boundaries. Restart after batch submission before
+the first buffer flush. Check staged inputs through recovery, validation, late failure and expiry. Verify
+omissions are visible and expired preview bodies cannot be recovered from command results.
 
 ### V3. The November 30 incident is visible
 
@@ -312,23 +321,27 @@ states and action eligibility after a stale read.
 ### V6. Calls and charges reconcile
 
 Exercise normal and batched calls, retries, fallback, reuse, adoption, unknown charges and a billed
-OpenRouter completion with no choices. Compare journal, run, job spend across runs, ceiling and monthly
+OpenRouter completion with no choices. For `ping`, follow a billed failure with a successful retry and
+verify separate send IDs and charges. Compare journal, run, job spend across runs, ceiling and monthly
 totals. Check the actual batch discount in estimates. Make one real call per changed provider. Exercise
 changed HTTP clients with fakes and test targets, using a disposable archive for writes.
 
 ### V7. Preview is isolated
 
 Use a fixed sandbox set. Compare domain rows, outbox, downloads, provider health and subsequent
-production-style calls before and after each dry step. Race identical preview and live calls. Check
-fresh and cached behavior and spend. Apply separately, including after changing inputs. Verify eligibility,
-admission and publication guards still hold.
+production-style calls before and after each dry step. Seed an evaluation-only answer and refusal and
+verify neither affects preview. Race identical preview and live calls. With a matching batch open, run
+`--fresh` and `--fresh --apply` on eligible work. Verify a distinct send and charge record for each. Check reuse,
+`work follow` after expiry and apply after changing inputs. Verify eligibility, admission and publication
+guards still hold.
 
 ### V8. History stays truthful
 
 Race Retry and Skip against delivery. Crash after handling, change subscriptions and test late commits
 against the outbox snapshot. Verify the cursor and evidence agree. Race a miss report against regrading,
-revise the paper, change a rubric and resolve before and after recovery. Check stale, pending and missing
-evidence separately.
+revise the paper, change a rubric and resolve before and after recovery. Rename a class before the first
+grade and verify it cannot fill the original pending cell. Rename it after grading and verify the old
+grade is stale for comparison. Check stale, pending and missing evidence separately.
 
 ### V9. Regressions are measurable
 
