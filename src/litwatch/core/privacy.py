@@ -30,7 +30,31 @@ _PRIVATE = re.compile(
 )
 
 
+def deep_failure(text: str) -> str:
+    """Deep forwards provider exceptions as plain text. Keep only known causes and limits."""
+    if text in {
+        "cell budget exhausted",
+        "cell budget exhausted without an answer",
+        "cell budget exhausted without a submit",
+        "the finder stopped without answering",
+        "the model stopped without submitting",
+        "the find gave no answer",
+        "no valid card",
+        "not running on the ChatGPT subscription",
+    } or re.fullmatch(r"wall clock of [0-9]+ minutes exceeded", text):
+        return text
+    if status := re.match(r"the deep service refused the find: [0-9]{3}\b", text):
+        return status[0]
+    if text.startswith("the deep service returned a find litwatch cannot read"):
+        return "the deep service returned a find litwatch cannot read"
+    if re.search("usage limit reached|quota exceeded", text, re.I):
+        return "usage limit reached"
+    return "Deep job failed"
+
+
 def diagnostic(text: str) -> str:
+    if text.startswith("FindError: "):
+        return "FindError: " + deep_failure(text.removeprefix("FindError: "))
     if match := _PRIVATE.search(text):
         # An SDK body may repeat the private value in a message before its labelled field.
         prefix = text[: match.start()].partition("{")[0]

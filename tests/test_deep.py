@@ -1032,7 +1032,9 @@ async def deep_status(conn: Session, d: Deep) -> dict:
 
 async def test_the_deep_component_reads_the_sign_in_and_a_service_failure_until_a_card(db: Session):
     await grade(db, Fit.CENTRAL)
-    fake = FakeDeep({"error": "usage limit reached", "failure": "service", "trace": []})
+    fake = FakeDeep(
+        {"error": "usage limit reached for private-canary", "failure": "service", "trace": []}
+    )
     d = make(fake)
     assert (await deep_status(db, d))["status"] == "healthy"
     fake.auth = {"state": "missing", "detail": "no credential stored; run `login`"}
@@ -1046,6 +1048,8 @@ async def test_the_deep_component_reads_the_sign_in_and_a_service_failure_until_
     failed = await deep_status(db, d)
     assert failed["status"] == "degraded"
     assert "service failure at" in failed["reason"] and "usage limit reached" in failed["reason"]
+    assert "private-canary" not in failed["reason"]
+    assert "private-canary" not in str(await attempts(db))
     # It holds after the pause, until the service makes a card again.
     await unpause(db)
     assert (await deep_status(db, d))["status"] == "degraded"

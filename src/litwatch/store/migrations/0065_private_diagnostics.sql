@@ -23,9 +23,28 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT pg_temp.private_at(s) > 0
 $$;
 
+-- Match core.privacy.deep_failure even for service messages with no labelled secret.
+CREATE OR REPLACE FUNCTION pg_temp.deep_failure(s text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT CASE
+        WHEN s IN ('cell budget exhausted', 'cell budget exhausted without an answer',
+            'cell budget exhausted without a submit', 'the finder stopped without answering',
+            'the model stopped without submitting', 'the find gave no answer', 'no valid card',
+            'not running on the ChatGPT subscription')
+            OR s ~ '^wall clock of [0-9]+ minutes exceeded$' THEN s
+        WHEN s ~ '^the deep service refused the find: [0-9]{3}\M'
+            THEN substring(s FROM '^the deep service refused the find: [0-9]{3}')
+        WHEN starts_with(s, 'the deep service returned a find litwatch cannot read')
+            THEN 'the deep service returned a find litwatch cannot read'
+        WHEN s ~* 'usage limit reached|quota exceeded' THEN 'usage limit reached'
+        ELSE 'Deep job failed' END
+$$;
+
 CREATE OR REPLACE FUNCTION pg_temp.safe_detail(s text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
-    SELECT CASE WHEN pos > 0 THEN split_part(left(s, pos - 1), '{', 1)
+    SELECT CASE WHEN starts_with(s, 'FindError: ') THEN 'FindError: ' ||
+            pg_temp.deep_failure(substr(s, length('FindError: ') + 1))
+        WHEN pos > 0 THEN split_part(left(s, pos - 1), '{', 1)
         || '[private detail withheld]' ELSE s END
     FROM (SELECT pg_temp.private_at(s) AS pos) p
 $$;
@@ -80,7 +99,7 @@ LANGUAGE sql STRICT AS $$
         WHEN jsonb_typeof(body->'say') = 'string'
         THEN jsonb_set(body, '{say}', to_jsonb(pg_temp.safe_detail(body->>'say')))
         WHEN jsonb_typeof(body->'failed') = 'string'
-        THEN jsonb_set(body, '{failed}', to_jsonb(pg_temp.safe_detail(body->>'failed')))
+        THEN jsonb_set(body, '{failed}', to_jsonb(pg_temp.deep_failure(body->>'failed')))
         WHEN body ? 'to' AND pg_input_is_valid(body->>'line', 'jsonb')
         THEN jsonb_set(body, '{line}', to_jsonb(pg_temp.safe_line(body->>'line')))
         ELSE body END
@@ -128,7 +147,8 @@ WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply);
 UPDATE provider_observations SET account_error = pg_temp.safe_detail(account_error)
 WHERE pg_temp.private_detail(account_error);
 UPDATE work_items SET error = pg_temp.safe_detail(error), result = pg_temp.safe_completion(result)
-WHERE pg_temp.private_detail(error) OR result IS DISTINCT FROM pg_temp.safe_completion(result);
+WHERE error IS DISTINCT FROM pg_temp.safe_detail(error)
+    OR result IS DISTINCT FROM pg_temp.safe_completion(result);
 UPDATE work_results SET body = pg_temp.safe_progress(body)
 WHERE body IS DISTINCT FROM pg_temp.safe_progress(body);
 UPDATE work_items SET scope = jsonb_set(scope, '{error}',
@@ -139,6 +159,22 @@ WHERE pg_temp.private_detail(error) OR intake IS DISTINCT FROM pg_temp.safe_resu
 UPDATE jobs SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);
 UPDATE step_failures SET last_error = pg_temp.safe_detail(last_error)
 WHERE pg_temp.private_detail(last_error);
+-- A completed Deep job can supply the same opaque error to the attempt, card and pass.
+-- Match those copies before changing the attempt. Other pass errors include archive waits.
+WITH failures AS (
+    SELECT id, paper_id, pass_id, error, pg_temp.deep_failure(error) AS summary
+    FROM deep_attempts
+    WHERE job_id IS NOT NULL AND failure IS NOT NULL AND usage IS NOT NULL
+      AND NOT starts_with(error, 'the deep service returned a job litwatch cannot store:')
+      AND error <> pg_temp.deep_failure(error)
+), cards AS (
+    UPDATE deep_cards c SET error = f.summary
+    FROM failures f WHERE c.paper_id = f.paper_id AND c.error = f.error
+), passes AS (
+    UPDATE fulltext_passes p SET last_error = f.summary
+    FROM failures f WHERE p.id = f.pass_id AND p.last_error = f.error
+)
+UPDATE deep_attempts a SET error = f.summary FROM failures f WHERE a.id = f.id;
 UPDATE fulltext_passes SET last_error = pg_temp.safe_detail(last_error)
 WHERE pg_temp.private_detail(last_error);
 UPDATE digests SET error = pg_temp.safe_detail(error) WHERE pg_temp.private_detail(error);

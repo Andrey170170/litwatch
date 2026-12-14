@@ -39,7 +39,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core import work as classes
 from litwatch.core.fulltext import TEXT_PRIORITY
-from litwatch.core.privacy import diagnostic
+from litwatch.core.privacy import deep_failure, diagnostic
 from litwatch.core.work import (
     NIGHTLIES,
     Child,
@@ -1204,9 +1204,10 @@ def _completion(result: Any) -> Any:
 
 def _result(body: dict[str, Any]) -> dict[str, Any]:
     """Redact command messages and the link finder's failure on write and on replay."""
-    for key in ("say", "failed"):
-        if isinstance(message := body.get(key), str):
-            return body | {key: diagnostic(message)}
+    if isinstance(message := body.get("failed"), str):
+        return body | {"failed": deep_failure(message)}
+    if isinstance(message := body.get("say"), str):
+        return body | {"say": diagnostic(message)}
     if "to" not in body:
         return body
     # Only the error (classifier or Brief) and detail (ladder) are diagnostics.

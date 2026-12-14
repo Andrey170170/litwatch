@@ -10,7 +10,7 @@ from typing import Any, Literal
 from psycopg.types.json import Jsonb
 
 from litwatch.core.deepread import Figure
-from litwatch.core.privacy import WITHHELD, fields
+from litwatch.core.privacy import WITHHELD, deep_failure, fields
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored, stored_json
 
@@ -347,6 +347,17 @@ async def attempts(unit: ReadUnit, paper_id: str) -> list[dict[str, Any]]:
             (paper_id,),
         )
     ).fetchall()
+    # The CLI also reads pre-migration attempts. A finished job supplied its own error,
+    # except when Litwatch rejected the returned document locally.
+    for attempt in attempts:
+        if (
+            attempt["job_id"]
+            and attempt["failure"]
+            and attempt["usage"] is not None
+            and (error := attempt["error"])
+            and not error.startswith("the deep service returned a job litwatch cannot store:")
+        ):
+            attempt["error"] = deep_failure(error)
     return fields(attempts)
 
 

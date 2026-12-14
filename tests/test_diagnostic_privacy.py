@@ -373,19 +373,62 @@ async def test_migration_preserves_non_diagnostic_execution_results(conn: Sessio
         await store.migrate(conn)
 
 
-async def test_link_failure_keeps_recovery_record_without_the_credential(conn: Session):
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ERROR, "Deep job failed"),
+        ("quota exceeded for " + SECRET, "usage limit reached"),
+        (
+            "the deep service refused the find: 413 " + SECRET,
+            "the deep service refused the find: 413",
+        ),
+        ("the finder stopped without answering", "the finder stopped without answering"),
+    ],
+)
+async def test_link_failure_keeps_recovery_record_without_the_credential(
+    conn: Session, error, expected
+):
     await conn.execute("INSERT INTO work_items(kind,key) VALUES ('links','test')")
     item = await in_read(conn, work.get, 1)
     assert item
-    original = {"failed": ERROR, "model": "test", "usage": {"input": 8, "list_cost": 0.0}}
+    await conn.execute("UPDATE work_items SET error=%s", ("FindError: " + error,))
+    original = {"failed": error, "model": "test", "usage": {"input": 8, "list_cost": 0.0}}
     await in_write(conn, work.put_result, item, original)
     await conn.execute("INSERT INTO work_results(work_id,body) VALUES (1,%s)", (Jsonb(original),))
     before = await in_read(conn, work.results, 1)
+    older = await in_read(conn, work.get, 1)
+    assert older and older.error == "FindError: " + expected
     assert SECRET not in str(before)
     await conn.execute("DELETE FROM schema_migrations WHERE version=65")
     await store.migrate(conn)
     rows = await (await conn.execute("SELECT body FROM work_results")).fetchall()
     assert len(rows) == 2 and SECRET not in str(rows)
     for row in rows:
-        assert row["body"]["failed"].startswith("account:")
+        assert row["body"]["failed"] == expected
         assert row["body"]["usage"] == original["usage"]
+    assert (await (await conn.execute("SELECT error FROM work_items")).fetchone())[
+        "error"
+    ] == "FindError: " + expected
+
+
+async def test_a_prior_deep_provider_failure_is_summarized_with_its_copies(conn: Session):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    message = "unexpected provider reply for " + SECRET
+    await conn.execute(
+        "INSERT INTO deep_attempts(paper_id, automatic, job_id, usage, ended_at, error, failure) "
+        "VALUES (%s, false, 'job', '{\"list_cost\":0.42}', now(), %s, 'service')",
+        (P.id, message),
+    )
+    await conn.execute("INSERT INTO deep_cards(paper_id,error) VALUES (%s,%s)", (P.id, message))
+    [attempt] = await in_read(conn, integrations.attempts, P.id)
+    assert SECRET not in attempt["error"]
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    row = await (
+        await conn.execute(
+            "SELECT a.error, c.error AS card, a.usage FROM deep_attempts a "
+            "JOIN deep_cards c USING(paper_id)"
+        )
+    ).fetchone()
+    assert row["error"] == row["card"] == "Deep job failed"
+    assert row["usage"]["list_cost"] == 0.42

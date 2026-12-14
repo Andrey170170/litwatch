@@ -53,6 +53,7 @@ from litwatch.config import Config
 from litwatch.core import Grade, Paper, Status, Topic, deepread
 from litwatch.core.contracts import deep as contract
 from litwatch.core.outline import latex
+from litwatch.core.privacy import deep_failure
 from litwatch.gates.database import ReadUnit
 from litwatch.integrations import IntegrationError, enabled_using, required, required_secret
 from litwatch.store import taxonomy as taxonomy_store
@@ -101,7 +102,7 @@ def ended(job: contract.Job) -> Outcome:
         job.trace,
         job.stats.model_dump(),
         job.model or "",
-        job.error,
+        deep_failure(job.error) if job.error else job.error,
         job.failure,
         reviews=job.reviews,
     )

@@ -314,7 +314,7 @@ async def test_a_failed_find_fails_its_item_with_its_cost_and_the_next_nightly_f
 ):
     models = scripted()
     finder = Finder(
-        {"error": "the deep service broke", "failure": "service"},
+        {"error": "quota exceeded for private-canary", "failure": "service"},
         {"result": {"links": [found("https://github.com/o/probes", "public")]}},
     )
     client, _ = archive()
@@ -326,11 +326,11 @@ async def test_a_failed_find_fails_its_item_with_its_cost_and_the_next_nightly_f
         (failed,) = await finds(held)
         assert (failed["outcome"], failed["error"], failed["cost"]) == (
             "failed",
-            "FindError: the deep service broke",
+            "FindError: usage limit reached",
             Decimal("0.01"),  # its item's cost, as a find that answered has it
         )
         (kept,) = await in_read(held, queue.results, failed["id"])
-        assert kept[1]["failed"] == "the deep service broke"
+        assert kept[1]["failed"] == "usage limit reached"
         assert kept[1]["usage"]["list_cost"] == 0.01  # paid for, though it failed
         assert finder.started == 1  # ended for good: not asked again by its key
         # A Process chunk's analysis of other papers does not retry it; the nightly does.
