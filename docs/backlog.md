@@ -15,7 +15,7 @@ The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-ga
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
 built, deployed on 2026-12-07 and checked on the night of 2026-12-08 ([`plans/a3-lanes.md`](plans/a3-lanes.md)).
-[A4](specs/architecture/a4-telemetry.md) is shaped, blueprint next. "Live updates in the web app" follows the rework.
+The [A4 build plan](plans/a4-telemetry.md) is approved, implementation next. "Live updates in the web app" follows the rework.
 
 ## The rework
 
@@ -68,7 +68,7 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 ### A4. Telemetry and the activity log
 
-[Shape agreed](specs/architecture/a4-telemetry.md), blueprint then drive. Still to build or verify:
+[Spec](specs/architecture/a4-telemetry.md) and [approved build plan](plans/a4-telemetry.md). Still to build or verify:
 
 - Jobs as the log of all work, with gate events, normal and targeted debug capture, historical statistics,
   retention and step-by-step CLI diagnosis. Show connection queues, looping work and recovery, including

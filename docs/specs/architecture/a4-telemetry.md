@@ -1,6 +1,7 @@
 # A4. Telemetry and the activity log
 
-Status (2026-12-14) — **shape agreed, blueprint next.** A4 of the [architecture](../architecture.md).
+Status (2026-12-14) — **[build plan approved](../../plans/a4-telemetry.md), implementation next.**
+A4 of the [architecture](../architecture.md).
 The [operating conditions](../../agents/envelope.md) stand. The [two sketch rounds](a4-telemetry/sketches/index.html)
 show the alternatives we tried. The decisions below govern the build.
 
@@ -81,7 +82,7 @@ apparent. Never fetch again to fill a diagnostic gap.
 Enable debug for the whole service, one CLI invocation, the next nightly, or a specific paper across steps.
 Follow the requested scope through work executed by `serve`, including restarts and child work. Targeted debug
 needs no service restart. A shared batch must not turn on debug for unrelated papers. Make it clear which
-scopes are active and how to end them. Blueprint sets the lifetime of a paper's debug scope.
+scopes are active and how to end them. A paper's debug scope lasts 24 hours and can be renewed.
 
 **Privacy applies before logging, storing or displaying anything**, at either level. Exclude credentials,
 authentication headers, signed URLs and provider account metadata, including when embedded in an error or
@@ -147,8 +148,8 @@ to ask the model afresh. Debug capture alone changes neither writes nor reuse. N
 applicable, result (delivered, failed, waiting, skipped or ignored), attempts, last error and next retry. Filter
 by All, Failed, Waiting or Skipped. Link events and the delivery work items that handled them in both directions.
 Keep the outcome when the cursor moves on. Only the currently blocking event can be retried or skipped.
-Setup failure keeps Retry alone. No replay of past events. Blueprint chooses a compact representation for
-ignored events. Start history where reliable evidence begins for each integration, preserving existing
+Setup failure keeps Retry alone. No replay of past events. Keep ignored stretches with the identities of
+the events they cover. Start history where reliable evidence begins for each integration, preserving existing
 blockers. A cursor alone cannot say which older events were delivered, skipped, ignored or never considered.
 
 **Misses** keeps the report's diagnosis. Preserve the paper revision, relevant taxonomy and thresholds, the
@@ -187,13 +188,13 @@ The above and the [A4 backlog](../../backlog.md) are covered. In addition to the
 - A sandbox reproducing the November 30 pattern at realistic fan-out exposes the queue and flags the third
   failed attempt in Jobs and `/status` before digests are late. Restarting `serve` preserves the warning.
   Normal evidence explains the eventual recovery and cost.
-- Compare runtime and storage overhead at nightly volume with the baseline and budgets set in blueprint.
+- Compare runtime and storage overhead at nightly volume with the baseline and budgets in the build plan.
 - Check targeted debug, expiry, dry-run isolation and diagnostic loss under pressure. Verify redaction from
   refusal bodies, exception chains and older stored errors through to CLI output, Jobs, logs and `/status`.
 - After deployment, a **read-only** check of a real weekday nightly reconciles the activity log with actual
   steps, waits, outcomes and spend. Inject failures only in a sandbox.
 
-Blueprint settles storage and the relationship of the existing tables, aggregation and grouping boundaries,
-scope controls, capture limits, thresholds by kind, performance budgets, stages and rollback. General live
+The [build plan](../../plans/a4-telemetry.md) settles storage, how the existing tables relate, aggregation,
+grouping, scope controls, capture limits, thresholds, performance budgets, stages and rollback. General live
 updates follow the rework. Search relevance belongs to A7. Automated model quality regression checks are
 [separate work](../../backlog.md).

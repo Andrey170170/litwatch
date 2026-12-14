@@ -1,7 +1,7 @@
 # Architecture
 
 Status (2026-12-14) — **agreed, A0 through A3 built.** [A3](architecture/a3-lanes.md) deployed on 2026-12-07
-and checked on the night of 2026-12-08 (V7). [A4](architecture/a4-telemetry.md) shaped, blueprint next.
+and checked on the night of 2026-12-08 (V7). The [A4 build plan](../plans/a4-telemetry.md) is approved.
 
 This is the shape of litwatch's backend rework, the rules every part of
 the backend follows, and the milestones that bring the code to them. It fixes only what every milestone depends on.
@@ -150,7 +150,7 @@ merged; [`../backlog.md`](../backlog.md) lists them under each milestone.
 | **A1** | Database gate | one pool; short units, snapshot reads; locks named, ordered and owned by the gate; the runtime nesting check; settling a paper cheap and done once per paper | shape → blueprint → drive |
 | **A2** | Work gate | every loop is a Worker taking items from the Work gate; one work record per item; one Model gate per process, with the OpenAI adapter; deliveries are work items; work and request attribution in context, with its runtime check; the CLI submits and waits. Behaviour otherwise unchanged, but for one new kind of work, the release-link finder | shape → blueprint → drive |
 | **A3** | Lanes and the Orchestrator | no run lock; the nightly submits child work; the owner's work runs during it; taxonomy edits commit, then re-settle | shape → blueprint → drive |
-| **A4** | [Telemetry and the activity log](architecture/a4-telemetry.md) | Gate events on work records, normal and debug levels, Jobs as the log of all work | blueprint → drive |
+| **A4** | [Telemetry and the activity log](architecture/a4-telemetry.md) | Gate events on work records, normal and debug levels, Jobs as the log of all work | [build plan](../plans/a4-telemetry.md) → drive |
 | **A5** | Fetch, Compute and Files gates | all HTTP, blocking work and paper files behind their gates, HTTP telemetry complete; the Postgres limiter; the bypass checks with empty lists | blueprint each; shape for Files |
 | **A6** | The archive folded in | catalog and downloads in litwatch's Postgres on the ParadeDB image; the download worker a second process from the same image; search as good as today's; everything in compose; one cutover night | shape → blueprint → drive, with a switch plan |
 | **A7** | Search rebuilt | a benchmark and its goals set, then work until they are met | its own project |
