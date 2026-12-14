@@ -267,8 +267,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   withheld digests and waits distinctly. Keep inspection available even without an action.
 - **Model evidence** records role, provider, model, paper when applicable, timing, tokens, charge and the
   reason a call missed batching. Follow a reused answer to its original send. An unknown charge remains
-  unknown. If a role has only comparable batch history, convert its mean to normal prices with the applicable
-  provider discount. Keep the estimate distinct from a hard ceiling.
+  unknown. Count `ping` charges in actual spend and exclude them from role-cost estimates. If a role has
+  only comparable batch history, convert its mean to normal prices with the applicable provider discount.
+  Keep the estimate distinct from a hard ceiling.
 - **Evaluation files** retain usable default inputs and the labels shipped for Run replay. Keep historical
   runs separately readable. Point each run and report pair at the same untracked output location, including
   ladders. A fresh run must never inherit archived progress or spending.
@@ -321,9 +322,10 @@ states and action eligibility after a stale read.
 ### V6. Calls and charges reconcile
 
 Exercise normal and batched calls, retries, fallback, reuse, adoption, unknown charges and a billed
-OpenRouter completion with no choices. For `ping`, follow a billed failure with a successful retry and
-verify separate send IDs and charges. Compare journal, run, job spend across runs, ceiling and monthly
-totals. Check the actual batch discount in estimates. Make one real call per changed provider. Exercise
+OpenRouter completion with no choices. Run `ping` for a role with only batch history. Follow a billed
+failure with a successful retry and verify separate send IDs and charges. The estimate must still use
+the batch mean adjusted for the actual discount while spend rises by both charges. Compare journal, run,
+job spend across runs, ceiling and monthly totals. Make one real call per changed provider. Exercise
 changed HTTP clients with fakes and test targets, using a disposable archive for writes.
 
 ### V7. Preview is isolated
