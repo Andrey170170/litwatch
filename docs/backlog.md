@@ -15,7 +15,7 @@ The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-ga
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
 built, deployed on 2026-12-07 and checked on the night of 2026-12-08 ([`plans/a3-lanes.md`](plans/a3-lanes.md)).
-A4 is next; "Live updates in the web app", below, follows once the rework is done.
+[A4](specs/architecture/a4-telemetry.md) is shaped, blueprint next. "Live updates in the web app" follows the rework.
 
 ## The rework
 
@@ -68,33 +68,29 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 ### A4. Telemetry and the activity log
 
-Shape (with sketches), blueprint, drive.
+[Shape agreed](specs/architecture/a4-telemetry.md), blueprint then drive. Still to build or verify:
 
-- **The Jobs page as the log of all work,** replacing what the All jobs tab shows now.
-- **An integration's events:** the per-integration history (time, event, paper, result; all, failed or waiting)
-  with Retry and Skip (DESIGN.md, "Integrations"), as a view of its delivery work items. Placeholder:
-  `web/src/routes/settings/integrations.tsx`.
-- **Misses: Resolved, and a record that keeps its diagnosis.** "Resolved" on a miss needs a write (DESIGN.md,
-  "Misses"). The miss record keeps each stage's cells as they were at the report; today the trace is computed from
-  current data, so a re-grade or a taxonomy edit rewrites the diagnosis.
-- **The charge an error reports is journalled** (OpenRouter bills some completions with no choices): the month's
-  spend and a re-run's spend over its runs miss it today (docs/plans/jobs.md, P2's known limit).
-- **Estimates for roles whose history is all batched** (`field_grade`, `brief`): `store.calls.mean_cost` leaves
-  batch calls out, so a Field topic's re-run offer has no estimate. Twice the batch mean would do.
-- **Evals as checks** (review, project 6): maintained inputs in `evals/` apart from historical reports, then a
-  performance evaluation CI can run (API latency on the main pages and search, bundle size, render counts).
-- **The evaluation harnesses resume past a half-written last line** (review, project 8).
-- **A queue for connections and a looping item show.** The slow-unit warning times a unit once it has its
-  connection, so on 2026-11-30 a queue of ~1,100 units waiting for one showed nothing until `PoolTimeoutError`.
-  Log the pool's waiters and wait times (psycopg_pool's stats), and mark an item tried many times on the Jobs page
-  and in `/status`, so a night that keeps failing is seen before its digests are late.
-- **Release links' waits and host requests are logged:** a find's wait for the archive's text, and a re-check's host
-  request, log nothing today. They show only as `attempts` and the link's `checked_at`.
+- Jobs as the log of all work, with gate events, normal and targeted debug capture, historical statistics,
+  retention and step-by-step CLI diagnosis. Show connection queues, looping work and recovery, including
+  operational degradation in `/status`. Record release-link waits and host requests alongside the first HTTP clients.
+- Per-integration event history linked to delivery work, with Retry and Skip on the current blocker.
+- Misses with frozen diagnoses, a current comparison and the owner's independent Resolved mark.
+- Account for billed errors across retries, monthly spend and a job's runs. Verify A2's per-send accounting on
+  OpenRouter's no-choices case. Estimate normal prices when comparable history is all batched.
+- Separate maintained evaluation inputs and benchmarks from archived reports. Add the CI performance evaluation
+  and verify the existing interrupted-record recovery in the evaluation harnesses.
+- **OpenRouter's error text keeps the account's `user_id`.** `OpenRouterProvider._call` (`llm/openrouter.py`) words
+  an API error it does not read as a refusal `f"{type(exc).__name__}: {exc}"`, and the SDK's message carries
+  OpenRouter's response body, whose metadata names the account's `user_id`. That text is stored: a `ping classify`
+  failure kept it in its item's error, and a journalled call keeps it as `provider: …` in
+  `inference_calls.error` (`Gateway`, `journal.reject`). Keep the status and the error's message, and leave out the
+  body's identifying fields.
 
 ### A5. Fetch, Compute and Files gates
 
 Blueprint each; shape for Files.
 
+- **Complete HTTP telemetry** as clients move behind Fetch, using [A4's recording rules](specs/architecture/a4-telemetry.md#what-gets-recorded).
 - **A pass awaiting text the archive keeps failing for is asked again without end.** Full-text pass 841
   (2610.36449) has waited for its text since 2026-11-24 while the archive answers HTTP 500: its item had been tried
   15,857 times by 2026-11-30, every `TEXT_WAIT`. The Fetch gate's retries should back off on a failing source and
@@ -142,9 +138,10 @@ Its own project on top of A6: the labelled query set and goals first, then work 
   - two `serve`s on cloned databases sharing one deep can reuse each other's release-link find on deep where a paper
     and an item id coincide (the find's key, `links:<item>:<paper>`).
 
-- **N9, the release** ([milestones.md](specs/v1/milestones.md)): `v1.0.0`, install docs, repository clean-up,
-  `evals/` and homelab specifics out of the repository (the image ships `evals/labels/` for Run replay: they move
-  with the code that reads them, `quality.replay.LABELS`). After A6, which rewrites the install docs and `deploy/`.
+- **N9, the release** ([milestones.md](specs/v1/milestones.md)): `v1.0.0`, install docs, repository clean-up
+  and homelab specifics out of the repository. Keep A4's evaluation inputs, benchmarks and archived reports in
+  the repository. The image still ships the labels for Run replay. After A6, which rewrites the install docs and
+  `deploy/`.
 - **Backfill** of the archive's older papers (milestones.md): a local decision-style model over several nights, then
   the stronger graders on what it surfaces. Needs A3's lanes and A6's catalog in Postgres.
 
@@ -216,18 +213,16 @@ Built between milestones, on whatever structure exists then.
 
 - **Which roles move to OpenAI:** an evaluation, now that A2's OpenAI adapter is in, of which roles to run on the
   owner's OpenAI credit (A2's spec, "Not in A2").
+- **Automated model quality regression checks.** Compare pipeline versions on the same maintained evaluation
+  inputs, reporting quality, cost and latency by role. Decide how much variation between runs is acceptable,
+  when to run paid inference and what should block a change. A4 keeps the harnesses reproducible and checks
+  application performance. *Needs shaping.*
 
 - **`litwatch ping` fails on a decisions role.** `_ping` (`src/litwatch/jobs/commands.py`) asks every role through
   `ask`, OpenRouter's chat-completions endpoint, so `litwatch ping classify` fails: OpenRouter rejects the
   classifier's decisions model (`typesafe/jev-1.13`) there. Classification itself goes through `decide`
   (`OpenRouterProvider.decide`, `DECISIONS_URL`), so only the check is wrong. Found on P5's sandbox (2026-11-27);
   `main`'s `ping` built the same request before. Ping a role with `decisions` set through `decide`.
-- **OpenRouter's error text keeps the account's `user_id`.** `OpenRouterProvider._call` (`llm/openrouter.py`) words
-  an API error it does not read as a refusal `f"{type(exc).__name__}: {exc}"`, and the SDK's message carries
-  OpenRouter's response body, whose metadata names the account's `user_id`. That text is stored: the `ping classify`
-  failure above kept it in its item's error, and a journalled call keeps it as `provider: …` in
-  `inference_calls.error` (`Gateway`, `journal.reject`). Keep the status and the error's message, and leave out the
-  body's identifying fields.
 
 - **Deep reads back on**, once models write well enough without the agent's heavy tooling. The Deep read
   ([`specs/deep-read.md`](specs/deep-read.md)) is built (P1 to P6) and off since 2026-11-15: the owner's read of P6

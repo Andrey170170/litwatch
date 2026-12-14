@@ -95,9 +95,10 @@ limit used up is an `account` error too, and a request it declines for its conte
 `bio_policy` or `misalignment_policy_violation`) a refusal with that category.
 
 An invalid reply's error names where the validator failed it and what it said there, never the reply's text.
-Debug mode (`debug = true` in `litwatch.toml`, or `LITWATCH_DEBUG=1`; off by default) is for catching problems over a
-stretch of nights: a call whose reply could not be used (invalid, truncated or refused) also keeps the reply's text in
-`inference_calls.reply`. Either way only validated outputs are reused.
+From [A4](../architecture/a4-telemetry.md#what-gets-recorded), normal mode keeps a failed call's request and
+any raw reply separately for inspection, including invalid, truncated or refused answers. Debug adds successful
+captures. Enable it globally (`debug = true` in `litwatch.toml` or `LITWATCH_DEBUG=1`) or for selected work.
+Only validated outputs are reused.
 
 New: a second request shape for decision models. `Gateway.decide(role, decision_request, *, paper_id)` sends content
 plus a list of questions, each a predicate (yes/no) or a choice among given options, and returns per predicate the
@@ -227,9 +228,10 @@ overview, where an error costs little.
   would cost at API prices); litwatch records them with the card's attempt. Settings' Runs and cost shows the month to
   date as a subscription estimate beside the providers, with no budget and no amber, and says how many attempts' usage
   is unknown, so the estimate reads as a lower bound when any is.
-- Re-runs and backfills show their estimated cost (calls by role times the mean cost of the role's model and effort
-  over its last 200 calls billed at normal prices; a role with none has no estimate, and the offer says so) before
-  they start, and take a hard ceiling they cannot exceed; reaching it stops the job and records where.
+- Re-runs and backfills show their estimated cost before starting and stop at a hard ceiling, recording where
+  they stopped. Estimate each role's calls at the mean cost of its last 200 normally priced billed calls for
+  that provider, model and effort. From A4, when only comparable batch calls are available, adjust their mean
+  to normal prices. Without either, the offer says the estimate is missing.
 
 Anthropic credit (a monthly grant on the owner's account) pays for the Anthropic roles; whatever is left near the end
 of a month is the natural budget for one-off re-grades and, after v1, backfill.

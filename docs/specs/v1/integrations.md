@@ -12,6 +12,11 @@ its own cursor; it retries with
 backoff and exposes failures to the API, a failing setup's as well as a failing event's. Integrations deliver only events below the cluster's oldest open
 transaction, so litwatch's Postgres should not be shared with services that hold transactions open.
 
+From [A4](../architecture/a4-telemetry.md#two-histories-in-settings), each integration keeps its own event
+history as its cursor advances. Show time, event, paper where applicable, outcome (including ignored and skipped),
+attempts, last error and next retry. Link to and from the work items that tried delivery. Only the current
+blocker has Retry and Skip. A failing setup has Retry alone.
+
 Integrations are the extension system and the built-in ones get no private access: each is one module using only
 `events`, `store`, `core` and the Database gate, keeps its own state in its own table, and may emit events. The config names which to
 load, by short name or dotted Python path. An integration enabled for the first time starts reading the outbox from

@@ -291,7 +291,8 @@ taken.
 91. **A rejected writer answer is asked for once more in the same run**, of the model that gave it, with what was
     wrong added to the question, so a batch or the journal cannot hand back the same answer.
 92. **An invalid reply's error always says what the validator said**, not only where; the reply's text stays debug
-    mode's.
+    mode's. Amended 2026-12-14 by [A4](../architecture/a4-telemetry.md#what-gets-recorded). Normal mode
+    keeps the failed call's request and any reply separately from the error, for the owner's CLI.
 93. **A weekly's writer is given every paper its dailies covered**: those the week before's weekly took are named and
     marked like the week's own, never picked nor counted, and never offered as earlier papers.
 

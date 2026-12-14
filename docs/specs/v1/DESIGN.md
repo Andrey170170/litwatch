@@ -260,8 +260,8 @@ the spec's Quality page is two pages here, Overview and Needs you.
 
 **Around the pages.** On the desktop Settings takes the sidebar: the wordmark, "‹ Back to reading", "⚙ Settings", then
 the pages in three groups, Reading (Overview, Needs you, Calibrate, Misses), Following (Topics, Taxonomy) and System
-(Runs and cost, Integrations, Configuration), with a count beside a page that wants something. The gear opens
-Overview. A page inside a page (a topic's editor, Jobs, an integration's events, a past Calibrate session) has
+([Jobs](../architecture/a4-telemetry.md), Runs and cost, Integrations, Configuration), with a count beside a page that wants something. The gear opens
+Overview. A page inside a page (a topic's editor, a nightly, an integration's events, a past Calibrate session) has
 "‹ Back"; a paper opened from Settings keeps the Settings sidebar. On the phone the gear opens the list of pages in the
 same groups, each with a line under its name ("6 waiting", "Last session 6 Oct"), and every page is a deeper screen.
 Page heads stack on the phone, and wide tables drop columns rather than scroll sideways. Under the pages, in the
@@ -310,7 +310,9 @@ uncertain band, keywords, then one per grader the topic's depth asks (Focus: jud
 check; Field: field grade). A cell's top edge is cyan where the stage would have admitted it, red where it would have
 let it go, grey while the run is pending or the grader was not asked; grading always answers, since it runs for the
 reported topic whatever classification said, and "the stage that let it go" reads the Fit that stands by the depth's
-rule, which the API carries. Edit the topic, Edit the class, Resolved.
+rule, which the API carries. From A4, keep the [original diagnosis](feedback.md#misses) alongside what the
+pipeline would do now. Edit the topic, Edit the class, Resolved. The owner marks a miss resolved independently
+of the current comparison.
 
 **Topics and the topic editor.** Focus, Area and Field lists in the fixed order. A row drags by its ⋮⋮ grip to a new
 place within its depth, which becomes the order of the sidebar and the Digest; the rest of the row opens the topic's
@@ -335,17 +337,24 @@ hidden and long names are cut with "…".
 tick, amber when projected over. Under them, Deep cards' month to date as a subscription estimate, with no budget
 and never amber, and "at least" with the count of attempts whose usage is unknown when there are any. Then the nights as a table (night, papers, graded, digests, took, cost, and what
 failed, red-edged); a night's cost is the day's outside jobs, the run's and every other run's until the next night,
-the split on hover, then the latest three jobs and "All jobs ›". **Jobs** holds the work outside the nightly run in
-four groups: Not run (yellow; Run now, With tonight's run, Discard), Running and queued (cyan, with progress), Failed
-(red; Try again) and Done. A job that is also a Needs you item settles with it. A job its ceiling stopped waits under Not run with
-what is left. A job is a re-run, a replay, a paper processed by Process or a digest written again; Deep cards asked for show in the same groups, read from their passes
-([`docs/plans/jobs.md`](../../plans/jobs.md)).
+the split on hover, then the latest three jobs and "All jobs ›". From A4 each night opens its work in Jobs.
+
+**Jobs** (from [A4](../architecture/a4-telemetry.md#jobs)) has its own Settings entry with a red count for
+attention. Blockers, repeated failures, stalls and pending decisions first. A recovery moves to history
+automatically with a Recovered mark. Then All work, My jobs, Nights and Background. The nightly and long
+groups open on their own pages. Small groups expand in place. A group with failures opens on Failed, with
+All one tap away. Link the nightly's Text passes step to the separate full-text group.
+
+Keep the actions on work the owner requested, including Deep reads. An offer under Not run has Run now,
+With tonight's run and Discard. A job stopped at its ceiling shows what is left and takes a new ceiling to
+continue. Show progress while running and Try again where available on failure. A job that is also a Needs
+you item settles with it ([jobs plan](../../plans/jobs.md)).
 
 **Integrations.** A card per integration: its name, what it is connected to, what it does and its status (cyan up to
 date, red failed, grey not loaded); a failed event with Retry now and Skip this event; a failing setup with its error
 and Retry now (it holds every event back, so it is said first); All events. The outbox counts
-under the cards. **An integration's events**: time, event, paper and result, newest first, filtered by all, failed or
-waiting; a failed event has Retry and Skip.
+under the cards. **An integration's events** (A4) shows [delivery history](integrations.md#the-outbox),
+newest first, with All, Failed, Waiting and Skipped filters. Only the event blocking delivery has Retry and Skip.
 
 **Configuration.** The models per role and `litwatch.toml` as loaded, secrets masked, read-only.
 

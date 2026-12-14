@@ -118,7 +118,11 @@ _Avoid_: Vote, rating
 The owner's deliberate answer on a paper's Fit for a topic, or on its classes, given in Calibrate or on the paper page.
 
 **Miss**:
-A paper the owner found elsewhere that litwatch should have surfaced for a topic.
+A paper the owner found elsewhere that litwatch should have surfaced for a topic. A **resolved miss** is one the
+owner considers dealt with, whether or not the pipeline would now surface the paper.
+
+**Miss diagnosis**:
+What each stage concluded for the reported paper and topic, kept as evidence of where the pipeline let it go.
 
 **Calibrate**:
 A session in which litwatch asks the owner about a drawn sample of papers, the only place it asks.
@@ -177,10 +181,8 @@ One execution of litwatch's work from start to end, with what it did and spent: 
 full-text wave, an evaluation.
 
 **Work item**:
-One unit of work submitted to the Work gate, with a record of how it went; jobs, the nightly's steps, full-text
-passes, integration deliveries and downloads are all work items. Work items and their records arrive with the
-rework's A2 ([specs/architecture.md](docs/specs/architecture.md)); from A4 the Jobs page shows every work item, not
-only jobs.
+One unit of work submitted to the Work gate, such as a nightly step, a chunk of a job, a full-text pass or
+a delivery for an integration. Its **work record** says what it serves, how it went and what it cost.
 _Avoid_: task, background job
 
 **Step**:

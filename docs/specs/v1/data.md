@@ -120,7 +120,7 @@ awaits its text); the first v1's
 `memberships` (paper in a field) is replaced by the new one. `regression` and `eval_samples` went later (A0), never
 written: the labelled sets are files in `evals/labels/`.
 
-**Kept as they are:** `papers`, `intake_checkpoints`, `intake_snapshots`, `runs`, `inference_calls` (plus the batch a call went in, and the reply of a failed call, kept in debug mode), `labels` (plus
+**Kept as they are:** `papers`, `intake_checkpoints`, `intake_snapshots`, `runs`, `inference_calls` (plus the batch a call went in, with [A4 capture and retention](../architecture/a4-telemetry.md)), `labels` (plus
 class labels; the value is a Fit or unsure, and the grade column is gone: the grade follows from the Fit; `set_by` says
 whether the owner or a miss report wrote the value last, while `origin` keeps how the paper was first chosen), `reactions` (reason values changed: wrong_topic, overrated, not_interesting, already_knew, underrated, great_find), `appraisals`, `calibration_sessions`,
 `topic_visits`, `misses` (plus the per-stage record), `calibration_items` (plus the pipeline's frozen Fit and grade at
@@ -157,7 +157,7 @@ The first v1 had no reactions, misses or take ratings to map.
 `litwatch.toml` stays the source of truth and read-only in the web app (first v1, decision 11). Changed sections:
 
 ```toml
-debug = false              # true, or LITWATCH_DEBUG=1: keep failed calls' replies (models.md)
+debug = false              # true, or LITWATCH_DEBUG=1: enable extra captures service-wide (models.md)
 
 [models.classify]          # decision model, chosen in N1
 provider = "openrouter"
@@ -243,8 +243,9 @@ the provider keys, the archive's token; the archive's URL is `LITWATCH_ARCHIVE_U
 `LITWATCH_METRICS_PORT` (or `litwatch serve --metrics-port`) serves, without a token, `/metrics` in Prometheus' text
 format (the `homelab_job_*` family for the nightly and publications jobs, read from the run records, and litwatch's
 own gauges) and `/status` as a `homelab.status/v1` document (the nightly, the pipeline, digests, each integration,
-each model provider, the archive, deep, the budget, the MCP server), for a monitoring system on an internal network. A run records the
-database session of the process running it, so a run whose process died reads as failed rather than running.
+each model provider, the archive, deep, the budget, the MCP server), for a monitoring system on an internal network.
+From [A4](../architecture/a4-telemetry.md#health-and-history), report operational degradation from current
+work and database pressure too, before the night ends. Keep raw captures off this port.
 
 The status document says when litwatch cannot do its job; a paper's own failure is the app's (pipeline.md, section 9).
 All of these read the latest nightly run that has finished, unless said otherwise (one whose process died has no
