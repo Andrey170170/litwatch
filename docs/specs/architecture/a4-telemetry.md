@@ -86,8 +86,8 @@ scopes are active and how to end them. Blueprint sets the lifetime of a paper's 
 **Privacy applies before logging, storing or displaying anything**, at either level. Exclude credentials,
 authentication headers, signed URLs and provider account metadata, including when embedded in an error or
 body. This includes free-text messages, nested exceptions and raw refusals. Remove OpenRouter's account
-`user_id` from new and already stored errors, including work records, the call journal and provider
-observations. Apply the same display rules to older records. Keep the paper content, prompts and
+`user_id` from new and already stored errors and raw refusal bodies, including work records, the call
+journal and provider observations. Apply the same display rules to older records. Keep the paper content, prompts and
 replies needed for diagnosis subject to those exclusions. Only the owner can inspect diagnostics. No new
 access for research MCP, Deep's read token or exports. Logs, metrics and Vergil get safe operational information,
 never raw captures.

@@ -84,8 +84,8 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
   OpenRouter's response body, whose metadata names the account's `user_id`. That text is stored: a `ping classify`
   failure kept it in its item's error, and a journalled call keeps it as `provider: …` in
   `inference_calls.error` (`Gateway`, `journal.reject`). Keep the status and a safe explanation. Apply
-  [A4's privacy rules](specs/architecture/a4-telemetry.md#what-gets-recorded) to messages, raw refusals,
-  exception chains and already stored errors, including what reaches logs, Jobs and `/status`.
+  [A4's privacy rules](specs/architecture/a4-telemetry.md#what-gets-recorded) to messages, exception chains
+  and what reaches logs, Jobs and `/status`. Clean existing errors and raw refusals in `inference_calls.reply` too.
 
 ### A5. Fetch, Compute and Files gates
 
