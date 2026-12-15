@@ -78,6 +78,7 @@ class Attempt:
     waiting: bool = False  # no text yet: the archive is fetching it, or cannot be reached
     retry_asked: bool = False  # the archive was asked to retry the downloads it gave up on
     stopped: bool = False  # a re-run's ceiling kept the call from being sent: given back
+    archive_failed: bool = False
 
 
 def archive_for(config: Config) -> ArchiveClient | None:
@@ -102,7 +103,7 @@ async def read(archive: ArchiveClient, c: Claimed) -> Attempt:
             a.retry_asked = True
         a.text = await read_text(archive, c.paper, URGENT, pdf=c.use_pdf)
     except ArchiveUnavailable as exc:
-        a.waiting, a.error = True, f"the archive: {exc}"
+        a.waiting, a.archive_failed, a.error = True, True, f"the archive: {exc}"
     except ArchiveError as exc:  # TextUnavailable included: no text to be had
         a.error, a.counts = f"no text: {exc}", True
     else:
@@ -312,7 +313,8 @@ async def work(
             break
         tried.update(c.id for c in claimed)
         try:
-            counts += await wave(db, config, archive, claimed, run=run, models=models)
+            done = await wave(db, config, archive, claimed, run=run, models=models)
+            counts += done.counts
         except BaseException:
             if run is None:
                 await _let_go(db, claimed)
@@ -347,6 +349,14 @@ def _batched_reads(archive: ArchiveClient) -> asyncio.Semaphore:
     return _BATCHED_READS.setdefault(archive, asyncio.Semaphore(CONCURRENCY))
 
 
+@dataclass(frozen=True)
+class WaveResult:
+    """Outcome counts and whether a recorded pass waited after an unsuccessful archive check."""
+
+    counts: Counter[str]
+    archive_failed: bool
+
+
 async def wave(
     db: DatabaseGate,
     config: Config,
@@ -356,13 +366,14 @@ async def wave(
     run: ModelRun | None = None,
     models: ModelGate | None = None,
     batched: bool = False,
-) -> Counter[str]:
+) -> WaveResult:
     """Try the claimed passes once: settle each paper (`still_wanted`), read the texts, and
     write from them, `CONCURRENCY` at a time; `batched` (tries sent in a night's batches), the
     reads on `archive` across such waves too (`_batched_reads`). The calls go on `run`, or on a
     run of kind `fulltext` opened through `models` only when some text arrived. Returns how the
-    tries ended."""
+    tries ended, with archive failures distinguished for the pass Worker."""
     counts: Counter[str] = Counter()
+    archive_failed = False
     rules = word.rules(config)
     reads = _batched_reads(archive) if batched else asyncio.Semaphore(CONCURRENCY)
 
@@ -381,12 +392,13 @@ async def wave(
     attempts = await asyncio.gather(*(read_one(c) for c in wanted))
     for a in attempts:
         if a.text is None and await record_in_change(db, a, rules):
+            archive_failed |= a.archive_failed
             counts[_outcome(a)] += 1
             if run:
                 run.add(_outcome(a))
     texts = [a for a in attempts if a.text is not None]
     if not texts:
-        return counts
+        return WaveResult(counts, archive_failed)
     if run is not None:
         opened = contextlib.nullcontext(run)
     else:
@@ -397,7 +409,7 @@ async def wave(
             if await record_in_change(db, a, rules):
                 counts[_outcome(a)] += 1
                 r.add(_outcome(a))
-    return counts
+    return WaveResult(counts, archive_failed)
 
 
 async def work_waiting(

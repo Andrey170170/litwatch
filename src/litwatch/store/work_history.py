@@ -29,34 +29,12 @@ def _kind(kind: str) -> str:
     return kind if any(c.kind == kind for c in DECLARED) else "unknown"
 
 
-# The worker's own declared wait. A nightly's deadline alone says nothing about
-# whether the step waits for a batch. Require an open send, and allow its drain
-# (llm.batches.DRAIN). A Deep pass's lease includes its configured follow window
-# and margin. A find follows for FIND_WAIT. The CLI and worker share the Deep hold.
-_DEADLINE = """
-CASE WHEN w.state = 'running' THEN CASE
-    WHEN w.batch_until IS NOT NULL THEN w.batch_until
-    WHEN w.kind IN ('nightly:classify','nightly:analyse','nightly:grade','nightly:digests')
-        AND EXISTS (SELECT 1 FROM inference_calls c WHERE c.work_id = w.id
-            AND c.batch_id IS NOT NULL AND c.responded_at IS NULL
-            AND c.output IS NULL AND c.error IS NULL)
-        AND pg_input_is_valid(w.scope #>> '{night,deadline}', 'timestamptz')
-        THEN (w.scope #>> '{night,deadline}')::timestamptz
-    WHEN w.kind = 'links' THEN w.started_at + interval '30 minutes'
-    WHEN w.kind IN ('deep','command:deep') THEN (
-        SELECT max(f.lease_until) FROM fulltext_passes f
-        WHERE f.kind = 'deep' AND f.state = 'running'
-            AND (w.kind = 'command:deep' OR f.id::text = w.key)
-            AND EXISTS (SELECT 1 FROM deep_attempts d WHERE d.pass_id = f.id
-                AND d.job_id IS NOT NULL AND d.ended_at IS NULL))
-END END
-"""
-
-
 def _wait() -> LiteralString:
     return f"""
     CASE WHEN w.state = 'pending' THEN
         CASE WHEN w.not_before > now() THEN coalesce(w.wait_reason, 'schedule')
+        WHEN NOT EXISTS (SELECT FROM workers s WHERE w.kind = ANY(s.kinds)
+              AND (NOT s.keys ? w.kind OR (s.keys->w.kind) ? w.key)) THEN 'unserved'
         ELSE {work.admission()} END
     END
     """
@@ -68,17 +46,15 @@ def _incidents() -> LiteralString:
     return f"""
     WITH {work._WITH}, candidates AS MATERIALIZED (
         SELECT w.id, w.kind, w.state, w.failure_since, w.archive_since,
-               CASE WHEN w.consecutive_failures >= 3 THEN 'failures'
-                    WHEN w.consecutive_failures >= 2
-                        AND w.archive_since <= now() - interval '30 minutes' THEN 'archive'
+               CASE WHEN w.consecutive_failures >= 2 AND w.archive_since = w.failure_since THEN
+                        CASE WHEN w.archive_since <= now() - interval '30 minutes'
+                             THEN 'archive' END
+                    WHEN w.consecutive_failures >= 3 THEN 'failures'
                END AS failure,
                CASE WHEN w.state = 'pending' AND {_wait()} IS NULL THEN
                    greatest(w.submitted_at, w.queued_at, w.not_before, freed.at) END AS eligible,
-               CASE WHEN w.state = 'running' THEN
-                   greatest(least(w.active_since, w.started_at), w.progress_at,
-                       (SELECT r.at FROM work_results r WHERE r.work_id = w.id
-                        ORDER BY id DESC LIMIT 1)) END AS active,
-               {_DEADLINE} AS deadline
+               CASE WHEN work_stalled(w, now()) THEN
+                   greatest(least(w.active_since, w.started_at), w.progress_at) END AS stalled
         FROM work_items w {work.RELEASED}
         WHERE (w.state = 'pending' OR w.state = 'running')
           AND (w.consecutive_failures >= 2
@@ -90,13 +66,9 @@ def _incidents() -> LiteralString:
         SELECT id, kind, CASE
             WHEN failure IS NOT NULL THEN failure
             WHEN eligible <= now() - interval '5 minutes' THEN 'queued'
-            WHEN active <= now() - interval '15 minutes'
-                AND (deadline IS NULL OR now() >= deadline +
-                    CASE WHEN kind = 'fulltext' OR starts_with(kind, 'nightly:')
-                    THEN interval '30 minutes' ELSE interval '0' END)
-                THEN 'stalled'
+            WHEN stalled IS NOT NULL THEN 'stalled'
         END AS code, coalesce(CASE failure WHEN 'failures' THEN failure_since
-            WHEN 'archive' THEN archive_since END, eligible, active) AS since
+            WHEN 'archive' THEN archive_since END, eligible, stalled) AS since
         FROM candidates
     )
     SELECT id, kind, code, extract(epoch FROM now() - since)::float AS age
@@ -129,7 +101,8 @@ async def history(unit: ReadUnit, work_id: int) -> History | None:
                    coalesce(w.run_id, CASE WHEN starts_with(w.kind, 'nightly:') THEN
                        (SELECT p.run_id FROM work_items p WHERE p.id = w.parent_id) END) AS run_id,
                    w.not_before, w.started_at, w.ended_at, w.outcome, w.cost,
-                   w.progress, w.progress_at, {_wait()} AS wait_reason, {_DEADLINE} AS deadline,
+                   w.progress, w.progress_at, {_wait()} AS wait_reason,
+                   work_deadline(w) AS deadline,
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
                    w.failures, w.interruptions, w.queue_seconds, w.running_seconds,
                    w.recorded_attempts

@@ -140,7 +140,7 @@ class TextPassWorker:
                 await store_.release(unit, c, ready=True)  # it had its text; it goes on
                 await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: True})
             return Later(datetime.now(UTC), reason="lane")
-        return await _awaiting(self.db, c, done["awaiting_text"] > 0)
+        return _awaiting(done.counts["awaiting_text"] > 0, failed=done.archive_failed)
 
 
 def _wide(until: datetime) -> timedelta:
@@ -182,16 +182,14 @@ class DeepPassWorker:
                 reason="provider",
                 failed=True,
             )
-        return await _awaiting(self.db, c, why == "awaiting_text")
+        return _awaiting(why in ("awaiting_text", "archive_failed"), failed=why == "archive_failed")
 
 
-async def _awaiting(db: DatabaseGate, c: Claimed, waits: bool) -> Later | None:
+def _awaiting(waits: bool, *, failed: bool) -> Later | None:
     """A try that left its pass awaiting its text (`waits`) is tried again after
     `TEXT_WAIT`."""
     if not waits:
         return None
-    async with db.read("text pass: archive status") as unit:
-        failed = await store_.unavailable(unit, c.id)
     return Later(
         datetime.now(UTC) + TEXT_WAIT, reason="archive" if failed else "poll", failed=failed
     )

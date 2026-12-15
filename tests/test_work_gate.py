@@ -1095,7 +1095,7 @@ async def test_a_stopping_gate_returns_once_a_renewal_in_flight_has_ended(
     gate = WorkGate(db, lease=timedelta(seconds=3), poll=60)
     renewing, unwound = asyncio.Event(), asyncio.Event()
 
-    async def stuck(item: WorkItem) -> bool:
+    async def stuck(item: WorkItem, **kwargs) -> bool:
         # A renewal whose unit hangs, and takes a while to unwind once cancelled.
         try:
             async with gate._write("renew") as unit:

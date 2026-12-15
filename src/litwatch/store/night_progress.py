@@ -1,7 +1,8 @@
-"""Nightly progress and run counters committed with the result they describe."""
+"""Work progress and nightly counters committed with the results they describe."""
 
 from typing import LiteralString
 
+from litwatch.gates.context import current_work
 from litwatch.gates.database import WriteUnit
 from litwatch.store import runs
 
@@ -30,6 +31,21 @@ WHERE id = %(run)s AND EXISTS (SELECT 1 FROM progressed)
 
 _JUDGED_PROGRESS = f"WITH judgment AS ({_JUDGMENT}), progressed AS ({_INCREMENT}) {_RUN_INCREMENT}"
 _PROGRESS = f"WITH progressed AS ({_INCREMENT}) {_RUN_INCREMENT}"
+
+
+def record_progress(unit: WriteUnit) -> None:
+    """Mark a committed result on the current item, using the unit's existing lease fence."""
+    work = current_work()
+    if work is None:
+        return
+    item_id = work.item.id
+
+    async def write() -> None:
+        await unit.execute(
+            "UPDATE work_items SET progress_at = clock_timestamp() WHERE id = %s", (item_id,)
+        )
+
+    unit.at_commit(("work progress", item_id), write)
 
 
 def _increment(

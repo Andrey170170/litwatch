@@ -434,11 +434,14 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
 
     reason = None
     if f.incidents:
-        first = f.incidents[0]
-        reason = (
-            f"{len(f.incidents)} warnings, expected none. "
-            f"Item {first.work_id} ({first.kind}) has {first.code} for {first.age:.0f}s"
+        warnings = sorted(
+            f.incidents, key=lambda i: (not i.kind.startswith("nightly"), i.code != "failures")
         )
+        sample = ", ".join(
+            f"item {i.work_id} ({i.kind}) {i.code} for {i.age:.0f}s" for i in warnings[:3]
+        )
+        remaining = f", {len(warnings) - 3} more" if len(warnings) > 3 else ""
+        reason = f"{len(warnings)} warnings, expected none. {sample}{remaining}"
     out.append(_component("work", "degraded" if reason else "healthy", reason, now))
     out.append(_pipeline(f.night, now))
     failed = s["digests_failed"]
@@ -606,10 +609,36 @@ def create_monitor(app: FastAPI) -> FastAPI:
     monitor = FastAPI(title="litwatch monitoring", docs_url=None, redoc_url=None, openapi_url=None)
     monitor.add_middleware(Attributed, prefix="monitor")
 
+    # A driver can take longer to unwind a cancelled query than the monitor has
+    # to respond. Share at most one read, including while its connection unwinds.
+    reading_facts: asyncio.Task[Facts] | None = None
+
+    def finished(task: asyncio.Task[Facts]) -> None:
+        nonlocal reading_facts
+        reading_facts = None
+        if not task.cancelled():
+            task.exception()  # the request may already have returned local pressure
+
     async def read() -> Facts | None:
+        nonlocal reading_facts
         st = app.state
+        if reading_facts is None:
+            reading_facts = asyncio.create_task(
+                facts(st.db, st.config, st.integrations, st.archive)
+            )
+            reading_facts.add_done_callback(finished)
+        task = reading_facts
+        if task.cancelling():
+            return None
+        done, _ = await asyncio.wait({task}, timeout=DATABASE_SECONDS + PROBE_SECONDS)
+        if not done:
+            if not task.cancelling():
+                task.cancel()
+            return None
+        if task.cancelled():
+            return None
         try:
-            found = await facts(st.db, st.config, st.integrations, st.archive)
+            found = task.result()
         except (TimeoutError, PoolTimeoutError, psycopg.OperationalError):
             return None
         found.mcp = st.mcp_calls

@@ -13,6 +13,7 @@ from litwatch.api import create_app
 from litwatch.api.monitor import Facts, Job, Night, components, create_monitor, due_night, metrics
 from litwatch.config import Config, Models, RoleConfig, Schedule
 from litwatch.core import FAILED_RUNS
+from litwatch.core.work import Incident
 from litwatch.llm import CallError, Gateway, ProviderError, Reply, Request, Stop, Usage
 from litwatch.llm.gateway import KEYS
 from litwatch.store import failures, reading, runs
@@ -503,3 +504,12 @@ async def test_a_provider_a_role_uses_without_its_key_is_degraded(monitor, monke
     assert openrouter["reason"].startswith(
         "no key: OPENROUTER_API_KEY_FILE cannot be read (No such file or directory)"
     )
+
+
+def test_nightly_failure_stays_visible_among_older_archive_warnings():
+    f = facts(datetime.now(UTC), None)
+    f.incidents = [Incident(i, "fulltext", "archive", 1800) for i in range(10)]
+    f.incidents.append(Incident(22, "nightly:analyse", "failures", 61))
+    reason = next(x["reason"] for x in components(f, SCHEDULED) if x["id"] == "work")
+    assert "11 warnings" in reason and "22 (nightly:analyse)" in reason
+    assert "failures" in reason and "archive" in reason and "8 more" in reason

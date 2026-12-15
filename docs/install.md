@@ -388,8 +388,12 @@ excluding the end date. `litwatch work events` shows the latest 100 details by d
 `--gate`, `--work-id` or `--request-id`. For example, take the request ID from an API event
 to find related database events. Successful requests under a second normally contribute only to
 statistics. Events and completed attempts expire after 30 days, extra debug events after seven.
-History distinguishes expired attempts from missing ones. Check `litwatch work gaps` for dropped
-observations and interrupted sessions where the exact loss is unknown.
+History distinguishes expired attempts from missing ones. In `stats`, `details` counts recorded
+gate events and `expired` counts those removed by hourly cleanup. These counts remain available
+by operation after the event IDs are gone. Check `litwatch work gaps` for dropped observations,
+interrupted sessions and time between recordings (`previous_end` to `started_at`). An interval
+can include downtime or an older writer. The number of observations lost then is unknown.
+Batch waits appear at the next lease renewal, normally within one minute.
 
 Logs are one JSON object per line (`docker compose logs litwatch`); `LITWATCH_LOG_FORMAT=text` in the environment
 gives plain lines.

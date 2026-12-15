@@ -124,6 +124,11 @@ async def test_monitor_observes_a_journal_queue_even_without_database_facts(
         async with asyncio.TaskGroup() as tasks:
             holder = tasks.create_task(hold(True))
             await asyncio.sleep(0)
+            # Queue a real flush behind the same bound. It should keep its place
+            # even if the wait exceeds the writer's entire SQL retry budget.
+            recorder = app.state.recorder
+            recorder.observe("api", "GET /api/summary", 2, "ok", {})
+            recorder.wake.set()
             for number in range(1100):
                 tasks.create_task(journal.lookup([f"key-{number}"], None))
 
@@ -148,6 +153,7 @@ async def test_monitor_observes_a_journal_queue_even_without_database_facts(
             assert "unavailable" in status["components"][0]["reason"]
             assert "waiting for connections" in status["components"][0]["reason"]
             release.set()
+        assert recorder.dropped == 0
         assert any("waiting, oldest" in r.message for r in caplog.records)
         assert "litwatch_monitor_database_available 1" in (await c.get("/metrics")).text
         status = (await c.get("/status")).json()
@@ -174,6 +180,7 @@ async def test_a_full_queue_sheds_debug_first_and_records_loss(db: DatabaseGate,
 
 async def test_writer_deadline_and_unclean_restart(db: DatabaseGate, monkeypatch):
     first = Recorder(db)
+    cleanup = asyncio.Event()
     async with first.running():
 
         async def started():
@@ -184,7 +191,12 @@ async def test_writer_deadline_and_unclean_restart(db: DatabaseGate, monkeypatch
 
         async def hang(*args):
             blocked.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Driver cleanup after cancellation can itself wait.
+                async with asyncio.timeout(1):
+                    await cleanup.wait()
 
         monkeypatch.setattr(telemetry, "flush", hang)
         monkeypatch.setattr(recording, "DRAIN_SECONDS", 0.1)
@@ -194,7 +206,8 @@ async def test_writer_deadline_and_unclean_restart(db: DatabaseGate, monkeypatch
         async with db.read("requests still run") as unit:
             assert await (await unit.execute("SELECT 1 AS ready")).fetchone() == {"ready": 1}
         started_at = asyncio.get_running_loop().time()
-    assert asyncio.get_running_loop().time() - started_at < 2
+    cleanup.set()
+    assert asyncio.get_running_loop().time() - started_at < 0.6
     monkeypatch.undo()
     async with Recorder(db).running():
         pass
@@ -279,7 +292,12 @@ async def test_expiry_removes_only_old_detail_and_keeps_totals(db: DatabaseGate,
     async with db.read("inspect") as unit:
         [kept] = await telemetry.events(unit, gate="api")
         assert kept["outcome"] == "error"
-        assert sum(r["count"] for r in await telemetry.stats(unit, gate="api")) == 2
+        stats = await telemetry.stats(unit, gate="api")
+        assert sum(r["count"] for r in stats) == 2
+        assert {r["outcome"]: (r["details"], r["expired"]) for r in stats} == {
+            "ok": (1, 1),
+            "error": (1, 0),
+        }
 
 
 async def test_hourly_and_expiry_queries_use_their_indexes(db: DatabaseGate, monkeypatch):
@@ -306,3 +324,67 @@ async def test_hourly_and_expiry_queries_use_their_indexes(db: DatabaseGate, mon
         "telemetry_flushes_age",
     ):
         assert index in plan, plan
+
+
+async def test_monitor_answers_even_when_driver_cleanup_hangs(db: DatabaseGate, monkeypatch):
+    from litwatch.api import monitor
+
+    cleanup = asyncio.Event()
+    entered = asyncio.Event()
+    attempts = 0
+
+    async def blocked(*args):
+        nonlocal attempts
+        attempts += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            entered.set()
+            async with asyncio.timeout(2):
+                await cleanup.wait()
+
+    monkeypatch.setattr(monitor, "_read", blocked)
+    monkeypatch.setattr(monitor, "DATABASE_SECONDS", 0.1)
+    monkeypatch.setattr(monitor, "PROBE_SECONDS", 0.1)
+    async with (
+        served(db, Config()) as app,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_monitor(app)), base_url="http://monitor"
+        ) as c,
+    ):
+        try:
+            async with asyncio.timeout(1):
+                status = (await c.get("/status")).json()
+                assert "unavailable" in status["components"][0]["reason"]
+                await entered.wait()
+                assert "litwatch_monitor_database_available 0" in (await c.get("/metrics")).text
+                assert attempts == 1
+        finally:
+            cleanup.set()
+
+
+async def test_clean_gap_and_loss_before_first_batch_remain_visible(db: DatabaseGate, monkeypatch):
+    async with Recorder(db).running():
+        pass
+    async with db.write("simulate time on older writer") as unit:
+        await unit.execute(
+            "UPDATE telemetry_sessions SET started_at=started_at-interval '1 day', "
+            "ended_at=ended_at-interval '1 day'"
+        )
+    blocked = asyncio.Event()
+
+    async def stuck(*args):
+        blocked.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry, "flush", stuck)
+        patch.setattr(recording, "DRAIN_SECONDS", 0.1)
+        async with Recorder(db).running():
+            await asyncio.wait_for(blocked.wait(), 2)
+    async with Recorder(db).running():
+        pass
+    async with db.read("coverage gaps") as unit:
+        rows = await telemetry.gaps(unit, 10)
+        [gap] = [r for r in rows if r["interrupted"]]
+        assert (gap["started_at"] - gap["previous_end"]).days == 1

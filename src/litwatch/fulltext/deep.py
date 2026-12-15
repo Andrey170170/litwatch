@@ -110,7 +110,7 @@ async def work(
             await _let_go(db, c, left)
             raise
         if why != "lost":
-            counts[why] += 1
+            counts["awaiting_text" if why == "archive_failed" else why] += 1
     return counts
 
 
@@ -155,7 +155,7 @@ async def work_one(
 ) -> str:
     """Work one claimed Deep pass, `attempt` its open attempt if it has one: settled first
     unless its job was submitted (`still_wanted`), then worked (`_work_one`). Returns how the
-    try ended."""
+    try ended, distinguishing an unsuccessful archive check from a pending fetch."""
     why = None if attempt else await still_wanted(db, c, rules)
     return why or await _work_one(db, archive, deep, c, attempt, rules)
 
@@ -195,6 +195,8 @@ async def _work_one(
         a = await read(archive, c)
         if a.text is None:  # awaiting text, or none to be had
             await record_in_change(db, a, rules)
+            if a.archive_failed:
+                return "archive_failed"
             return "awaiting_text" if a.waiting else "card_failed"
         text = TextRead(a.text.version, a.text.source, a.text.sha256)
         async with word.change(

@@ -1404,7 +1404,7 @@ async def test_a_pass_finished_inline_as_its_item_decides_to_wait_leaves_it_no_w
         done = await fulltext.wave(
             gate, CONFIG, archive(fake), [c], run=None, models=writer.gate(CONFIG)
         )
-        assert done["briefs_written"] == 1
+        assert done.counts["briefs_written"] == 1
         finished.set()  # the Worker says Later, at the claim's end, half an hour away
 
         async def all_ended() -> bool:

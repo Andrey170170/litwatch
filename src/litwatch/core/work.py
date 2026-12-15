@@ -400,6 +400,7 @@ _REASONS = {
     "lease_expired",
     "multiple",
     "need",
+    "older_writer",
     "poll",
     "pool_timeout",
     "provider",

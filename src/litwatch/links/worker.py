@@ -104,7 +104,7 @@ class FindWorker:
             return Later(datetime.now(UTC) + PAUSE, reason="provider", failed=True)
         if found.unsettled:
             log.warning("find links %s: %s; followed again", paper_id, found.error)
-            return Later(datetime.now(UTC) + PAUSE, reason="poll")
+            return Later(datetime.now(UTC) + PAUSE, reason="provider", failed=True)
         paid = {"model": found.model, "usage": found.usage}
         if found.answer is None:
             result = {"failed": deep_failure(found.error or "the find gave no answer")} | paid

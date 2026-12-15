@@ -45,7 +45,7 @@ from pydantic import BaseModel, ValidationError
 from litwatch.config import Models, RoleConfig, secret
 from litwatch.core.budget import CallStart, Found
 from litwatch.core.privacy import diagnostic
-from litwatch.gates.context import current_work, journal_context
+from litwatch.gates.context import batch_wait, current_work, journal_context
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
 from litwatch.llm import ceiling as ceilings
@@ -256,7 +256,8 @@ class Flight:
     def waited_on(self) -> Generator[None]:
         self.callers += 1
         try:
-            yield
+            with batch_wait(lambda: self.at.deadline if isinstance(self.at, Batch) else None):
+                yield
         finally:
             self.callers -= 1
 
@@ -450,7 +451,8 @@ class ModelGate:
         """Wait until the batches of calls with `deadline` are read or given up on."""
         for (_, until), batcher in list(self._batchers.items()):
             if until == deadline:
-                await batcher.settle()
+                with batch_wait(lambda: deadline):
+                    await batcher.settle()
 
     async def close(self) -> None:
         """Cancel the flights still running, and wait for them (their callers' waits raise the
@@ -1028,7 +1030,8 @@ class Gateway:
             if flight is not None:
                 flight.move(batch)
             wanted = flight.wanted if flight is not None else None
-            reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
+            with batch_wait(lambda: batch.deadline):
+                reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
             if reply is None and deadline is None and flight is not None and flight.left:
                 # Its starter left during the look: no one pays for a normal call after it.
                 reply = await joined(batch, key, row["id"], once=False, wanted=wanted)
@@ -1038,7 +1041,8 @@ class Gateway:
         ):
             start = self._call(role_name, role, key, paper_id)
             if flight is None:
-                reply = await batcher.ask(key, role, request, start)
+                with batch_wait(lambda: until):
+                    reply = await batcher.ask(key, role, request, start)
                 return self._reply(reply, role, attached=False)
             reply = await batcher.ask(key, role, request, start, flight.move, flight.wanted)
             return self._reply(reply, role, attached=False)

@@ -51,6 +51,8 @@ CREATE TABLE gate_hourly (
     peak_depth integer NOT NULL,
     queued_count bigint NOT NULL DEFAULT 0,
     eligible_ms double precision NOT NULL DEFAULT 0,
+    details bigint NOT NULL DEFAULT 0,
+    expired bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (hour,gate,operation,outcome,bucket_ms)
 );
 

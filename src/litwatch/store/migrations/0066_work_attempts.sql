@@ -7,6 +7,7 @@ ALTER TABLE work_items
     ADD COLUMN queued_at timestamptz,
     ADD COLUMN eligible_at timestamptz,
     ADD COLUMN active_since timestamptz,
+    ADD COLUMN provider_until timestamptz,
     ADD COLUMN wait_reason text,
     ADD COLUMN attempt_outcome text,
     ADD COLUMN consecutive_failures integer NOT NULL DEFAULT 0,
@@ -42,8 +43,30 @@ CREATE INDEX work_attempts_freed ON work_attempts (freed_lane, ended_at DESC)
 ALTER TABLE work_holds ADD COLUMN released_at timestamptz;
 CREATE INDEX work_holds_released ON work_holds (resource, released_at DESC)
     WHERE released_at IS NOT NULL;
-CREATE INDEX inference_calls_work_batch ON inference_calls (work_id)
-    WHERE batch_id IS NOT NULL AND error IS NULL AND output IS NULL AND responded_at IS NULL;
+
+-- The worker reports an actual batch wait with its lease renewal. Eligibility
+-- for batching alone says nothing about whether the worker is making progress.
+CREATE FUNCTION work_deadline(w work_items) RETURNS timestamptz LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN w.state = 'running' THEN CASE
+        WHEN w.provider_until IS NOT NULL THEN w.provider_until
+        WHEN w.kind = 'links' THEN w.started_at + interval '30 minutes'
+        WHEN w.kind IN ('deep','command:deep') THEN (
+            SELECT max(f.lease_until) FROM fulltext_passes f
+            WHERE f.kind = 'deep' AND f.state = 'running'
+                AND (w.kind = 'command:deep' OR f.id::text = w.key)
+                AND EXISTS (SELECT 1 FROM deep_attempts d WHERE d.pass_id = f.id
+                    AND d.job_id IS NOT NULL AND d.ended_at IS NULL))
+    END END
+$$;
+
+-- Use the same rule when displaying an incident and recording its recovery.
+CREATE FUNCTION work_stalled(w work_items, observed timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN w.state = 'running' AND
+        greatest(least(w.active_since, w.started_at), w.progress_at) <= observed - interval '15 minutes'
+        THEN coalesce(work_deadline(w) + CASE WHEN w.provider_until IS NOT NULL
+            THEN interval '30 minutes' ELSE interval '0' END <= observed, true)
+        ELSE false END
+$$;
 
 -- Observe transitions under the queue's own claim checks. This also covers commands
 -- retired in bulk, progress committed by a step and a P1 writer during rollback.
@@ -65,6 +88,7 @@ BEGIN
                 greatest(0, extract(epoch FROM NEW.started_at - queued));
             NEW.active_since := coalesce(OLD.active_since, NEW.started_at);
         END IF;
+        NEW.provider_until := NULL;
         NEW.wait_reason := NULL;
         NEW.attempt_outcome := NULL;
         RETURN NEW;
@@ -72,6 +96,12 @@ BEGIN
 
     IF OLD.state = 'running' AND NEW.state <> 'running' THEN
         at_time := coalesce(NEW.ended_at, at_time);
+        -- Only a P1 writer releases a tracked claim without an outcome.
+        IF NEW.attempt_outcome IS NULL THEN
+            NEW.attempt_outcome := 'interrupted';
+            NEW.wait_reason := 'older_writer';
+        END IF;
+        NEW.provider_until := NULL;
         IF NEW.state = 'pending' THEN
             NEW.queued_at := at_time;
         END IF;
@@ -99,6 +129,8 @@ BEGIN
                 NEW.failure_since := coalesce(OLD.failure_since, at_time);
                 IF NEW.wait_reason = 'archive' THEN
                     NEW.archive_since := coalesce(OLD.archive_since, at_time);
+                ELSE
+                    NEW.archive_since := NULL;
                 END IF;
             END IF;
         END IF;
@@ -114,10 +146,7 @@ BEGIN
         IF OLD.consecutive_failures > 0
             OR (OLD.state = 'running' AND OLD.started_at >= OLD.eligible_at + interval '5 minutes'
                 AND (OLD.recovered_at IS NULL OR OLD.recovered_at < OLD.started_at))
-            OR (OLD.state = 'running' AND at_time >= greatest(
-                least(OLD.active_since, OLD.started_at), OLD.progress_at) + interval '15 minutes'
-                AND OLD.batch_until IS NULL AND OLD.kind NOT IN ('deep', 'command:deep', 'links')
-                AND OLD.scope #>> '{night,batch_until}' IS NULL) THEN
+            OR work_stalled(OLD, at_time) THEN
             NEW.recovered_at := at_time;
         END IF;
         NEW.consecutive_failures := 0;

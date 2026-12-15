@@ -331,13 +331,15 @@ class WorkGate:
         """Wait for the renewals cut off at their lease's end (`_heartbeat`) to unwind."""
         await asyncio.gather(*self._unwinding, return_exceptions=True)
 
-    async def renew(self, item: WorkItem) -> bool | None:
+    async def renew(self, item: WorkItem, *, provider_until: datetime | None = None) -> bool | None:
         """Renew the lease on `item`; False when it is lost, None when a unit holds its row for a
         change, to be tried again shortly."""
         assert item.lease_token is not None  # a taken item has its lease
         try:
             async with self._write("renew") as unit:
-                return await queue.renew(unit, item.id, item.lease_token, self.lease)
+                return await queue.renew(
+                    unit, item.id, item.lease_token, self.lease, provider_until=provider_until
+                )
         except psycopg.errors.LockNotAvailable:
             return None
 
@@ -471,8 +473,9 @@ class WorkGate:
         most, so its cleanup runs to its end under the claim: by the gate stopping, its lease
         lost, or (a command's) its owner's cancel, after which the item ends failed."""
         lost, cancelling = asyncio.Event(), asyncio.Event()
-        handler = asyncio.create_task(self._handle(item, worker))
-        beat = asyncio.create_task(self._heartbeat(item, handler, lost, since))
+        work = Work(item)
+        handler = asyncio.create_task(self._handle(work, worker))
+        beat = asyncio.create_task(self._heartbeat(work, handler, lost, since))
         stopper = None
         if queue.cancellable(item):  # only a command's owner cancels it; a parent's turn ends it
             stopper = asyncio.create_task(_stop_when(cancelling, handler))
@@ -518,10 +521,10 @@ class WorkGate:
                 await asyncio.wait({beat})
                 raise
 
-    async def _handle(self, item: WorkItem, worker: Worker) -> Result | None:
+    async def _handle(self, work: Work, worker: Worker) -> Result | None:
         """The Worker, in the item's own task, under its work context and attribution."""
-        with working(Work(item)), attributed(Attribution.work(item.id)):
-            return await worker(item)
+        with working(work), attributed(Attribution.work(work.item.id)):
+            return await worker(work.item)
 
     async def _settle(
         self, item: WorkItem, handler: asyncio.Task[Result | None], retries: int
@@ -611,7 +614,7 @@ class WorkGate:
         await _finished(asyncio.create_task(changing()))
 
     async def _heartbeat(
-        self, item: WorkItem, handler: asyncio.Task, lost: asyncio.Event, since: float
+        self, work: Work, handler: asyncio.Task, lost: asyncio.Event, since: float
     ) -> None:
         """Renew the item's lease every third of it. Each renewal, from asking the pool for a
         connection to its commit, must confirm the lease before the lease last confirmed lapses
@@ -620,6 +623,7 @@ class WorkGate:
         finds the lease lost, or the lease lapses first, set `lost` and cancel the handler at
         once."""
         clock = asyncio.get_running_loop().time
+        item = work.item
         lease = self.lease.total_seconds()
         busy = False
         while True:
@@ -627,7 +631,7 @@ class WorkGate:
             due = clock() + RETRY_SECONDS if busy else since + lease / 3
             await asyncio.sleep(max(0.0, min(due, lapses) - clock()))
             asked = clock()
-            renewal = asyncio.create_task(self.renew(item))
+            renewal = asyncio.create_task(self.renew(item, provider_until=work.batch_deadline()))
             try:
                 done, _ = await asyncio.wait({renewal}, timeout=lapses - asked)
             except asyncio.CancelledError:

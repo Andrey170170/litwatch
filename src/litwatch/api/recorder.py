@@ -38,6 +38,7 @@ class Recorder:
         self.wake = asyncio.Event()
         self.stopping = False
         self._saved_drops = 0
+        self.ready = asyncio.Event()
         self._started = False
         self.next_sample = self.started
 
@@ -137,7 +138,13 @@ class Recorder:
     async def _save(self, batch: Flush) -> None:
         for attempt in range(3):
             try:
-                async with asyncio.timeout(1.5), self.db.write("telemetry", bounded=True) as unit:
+                # Keep our place in bounded admission. Starting the write deadline
+                # there would send us to the back of a wide journal queue on every retry.
+                async with (
+                    asyncio.timeout(None) as deadline,
+                    self.db.write("telemetry", bounded=True) as unit,
+                ):
+                    deadline.reschedule(asyncio.get_running_loop().time() + 1.5)
                     await telemetry.flush(unit, batch)
                     now = datetime.now(UTC)
                     if now >= self.next_sample and not self.stopping:
@@ -158,6 +165,13 @@ class Recorder:
 
     async def _writer(self) -> None:
         with bookkeeping("telemetry"):
+            try:
+                async with asyncio.timeout(1), self.db.write("telemetry", bounded=True) as unit:
+                    await telemetry.start(unit, self.session, self.started)
+            except Exception:
+                log.warning("telemetry: could not mark startup, possible gap")
+            finally:
+                self.ready.set()
             while True:
                 self.wake.clear()
                 batch = self.batch()
@@ -179,6 +193,7 @@ class Recorder:
         """Keep watching even if the writer cannot get a connection."""
         alarm = False
         while True:
+            await asyncio.sleep(1)
             pressure = self.db.pressure()
             if pressure.waiters or alarm:
                 stalled = pressure.oldest_wait_ms >= PRESSURE_MS
@@ -202,14 +217,16 @@ class Recorder:
                     },
                 )
                 alarm = stalled
-            await asyncio.sleep(1)
 
     @asynccontextmanager
     async def running(self) -> AsyncGenerator[None]:
-        writer = asyncio.create_task(self._writer())
+        self._writing = writer = asyncio.create_task(self._writer())
         sampler = asyncio.create_task(self._sample())
         self.db.observe = self.observe
         try:
+            # Service startup can proceed even when the writer cannot get a connection.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.ready.wait(), timeout=1)
             yield
         finally:
             self.db.observe = None
@@ -220,4 +237,9 @@ class Recorder:
             if pending:
                 log.warning("telemetry: final drain timed out, possible gap")
                 writer.cancel()
-            await asyncio.gather(sampler, writer, return_exceptions=True)
+                # The cancelled driver may still be unwinding. Keep ownership
+                # without holding up service shutdown or starting another writer.
+                writer.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            else:
+                await asyncio.gather(writer, return_exceptions=True)
+            await asyncio.gather(sampler, return_exceptions=True)

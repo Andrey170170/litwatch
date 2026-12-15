@@ -935,7 +935,14 @@ def _settling(in_turn: bool) -> LiteralString:
     return "FOR NO KEY UPDATE" if in_turn else "FOR UPDATE"
 
 
-async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) -> bool:
+async def renew(
+    unit: WriteUnit,
+    item_id: int,
+    token: UUID,
+    lease: timedelta,
+    *,
+    provider_until: datetime | None = None,
+) -> bool:
     """Renew the lease `token` on the item for `lease` from now. False when it is no longer
     held: it expired or was taken back. Its lock, `FOR NO KEY UPDATE`, goes beside a unit fenced
     on the item (`FOR KEY SHARE`: its Worker's, which may wait on a lock of its own); a unit
@@ -945,8 +952,9 @@ async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) ->
     if held is None:
         return False
     await unit.execute(
-        "UPDATE work_items SET lease_until = %s::timestamptz + %s WHERE id = %s",
-        (held["at"], lease, item_id),
+        "UPDATE work_items SET lease_until = %s::timestamptz + %s, "
+        "provider_until = %s WHERE id = %s",
+        (held["at"], lease, provider_until, item_id),
     )
     return True
 
@@ -1303,7 +1311,14 @@ async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> N
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
     await unit.execute(
-        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(_result(body)))
+        """
+        WITH written AS (
+            INSERT INTO work_results (work_id, body) VALUES (%s, %s) RETURNING work_id
+        )
+        UPDATE work_items SET progress_at = clock_timestamp() FROM written
+         WHERE id = written.work_id
+        """,
+        (item.id, Jsonb(_result(body))),
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 

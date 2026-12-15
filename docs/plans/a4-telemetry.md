@@ -431,6 +431,22 @@ and for re-upgrade. They add columns, tables, indexes and a trigger on Work tran
 writer can resume unfinished work with the same keys, leases and saved charges. It can leave hourly
 expiry pending until P2 resumes. Check open work, batches, costs and delivery cursors on each switch.
 
+After a hard stop, P1 cannot take back a running P2 expiry item. With both images stopped,
+wait for that lease to expire. Run the following on the service database before starting P1.
+The final query must return no rows. Otherwise keep both images stopped until the lease
+expires and repeat. P1 can recover its own supported classes normally.
+
+```sql
+UPDATE work_items SET state='pending', lease_token=NULL, lease_until=NULL,
+    attempt_outcome='interrupted', wait_reason='lease_expired'
+WHERE kind='telemetry' AND state='running' AND lease_until <= now();
+SELECT id, lease_until FROM work_items WHERE kind='telemetry' AND state='running';
+```
+
+A P1 writer releasing a recorded P2 claim without classifying it leaves an interruption marked
+`older_writer`. Use `work gaps` to see the time between recording sessions. An interval can
+include a clean shutdown, a service outage or a period of P1 operation.
+
 Use `litwatch work history ID` after re-upgrade. Claims by an older writer count as missing.
 Expired details count separately. A claim recovered after a hard stop is interrupted at the time
 the service detected it. Its cause and the exact extent of any gap in buffered detail can be unknown.

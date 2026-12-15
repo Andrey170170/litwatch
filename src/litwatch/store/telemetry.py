@@ -8,6 +8,14 @@ from litwatch.core.telemetry import BUCKETS, Flush
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
+async def start(unit: WriteUnit, session: UUID, started: datetime) -> None:
+    """Leave a durable marker before the first observation batch can be lost."""
+    await unit.execute(
+        "INSERT INTO telemetry_sessions(id,started_at) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+        (session, started),
+    )
+
+
 async def flush(unit: WriteUnit, batch: Flush) -> None:
     claimed = await unit.execute(
         "INSERT INTO telemetry_flushes(id) VALUES (%s) ON CONFLICT DO NOTHING RETURNING id",
@@ -66,7 +74,7 @@ async def flush(unit: WriteUnit, batch: Flush) -> None:
                coalesce(sum((detail->>'share_ms')::float8),0),
                coalesce(sum((detail->>'checkout_ms')::float8),0),
                coalesce(sum((detail->>'lock_ms')::float8),0),0,
-               coalesce(max((detail->>'depth')::int),0)
+               coalesce(max((detail->>'depth')::int),0),0,0,count(*) FILTER (WHERE keep_days>0)
           FROM samples GROUP BY 1,2,3,4,5
         ON CONFLICT (hour,gate,operation,outcome,bucket_ms) DO UPDATE SET
             n=h.n+excluded.n, total_ms=h.total_ms+excluded.total_ms,
@@ -75,7 +83,8 @@ async def flush(unit: WriteUnit, batch: Flush) -> None:
             share_ms=h.share_ms+excluded.share_ms,
             checkout_ms=h.checkout_ms+excluded.checkout_ms,
             lock_ms=h.lock_ms+excluded.lock_ms,
-            peak_depth=greatest(h.peak_depth,excluded.peak_depth)
+            peak_depth=greatest(h.peak_depth,excluded.peak_depth),
+            details=h.details+excluded.details
         """,
         ("[" + b",".join(batch.observations).decode() + "]", list(BUCKETS), list(BUCKETS)),
     )
@@ -132,7 +141,8 @@ async def stats(
                    sum(bounded_ms) AS bounded_ms, sum(share_ms) AS share_ms,
                    sum(checkout_ms) AS checkout_ms, sum(lock_ms) AS lock_ms,
                    sum(queue_ms) AS queue_ms, max(peak_depth) AS peak_depth,
-                   sum(queued_count)::bigint AS queued_count, sum(eligible_ms) AS eligible_ms
+                   sum(queued_count)::bigint AS queued_count, sum(eligible_ms) AS eligible_ms,
+                   sum(details) AS details, sum(expired) AS expired
               FROM gate_hourly
              WHERE (%(gate)s::text IS NULL OR gate=%(gate)s)
                AND (%(since)s::timestamptz IS NULL OR hour>=%(since)s)
@@ -144,7 +154,8 @@ async def stats(
                sum(bounded_ms) AS bounded_ms, sum(share_ms) AS share_ms,
                sum(checkout_ms) AS checkout_ms, sum(lock_ms) AS lock_ms,
                sum(queue_ms) AS queue_ms, max(peak_depth) AS peak_depth,
-                   sum(queued_count)::bigint AS queued_count, sum(eligible_ms) AS eligible_ms,
+               sum(queued_count)::bigint AS queued_count, sum(eligible_ms) AS eligible_ms,
+               sum(details)::bigint AS details, sum(expired)::bigint AS expired,
                jsonb_object_agg(bucket_ms,n) AS buckets_ms
           FROM totals GROUP BY 1,2,3,4 ORDER BY 1 DESC,2,3,4
         """,
@@ -156,8 +167,16 @@ async def stats(
 async def gaps(unit: ReadUnit, limit: int) -> list[dict[str, Any]]:
     return await (
         await unit.execute(
-            "SELECT started_at, ended_at, dropped, interrupted FROM telemetry_sessions "
-            "WHERE interrupted OR dropped>0 ORDER BY started_at DESC LIMIT %s",
+            """
+            WITH coverage AS (
+                SELECT started_at, ended_at, dropped, interrupted,
+                       lag(ended_at) OVER (ORDER BY started_at) AS previous_end
+                FROM telemetry_sessions
+            )
+            SELECT * FROM coverage
+            WHERE interrupted OR dropped>0 OR previous_end < started_at
+            ORDER BY started_at DESC LIMIT %s
+            """,
             (limit,),
         )
     ).fetchall()
@@ -166,16 +185,33 @@ async def gaps(unit: ReadUnit, limit: int) -> list[dict[str, Any]]:
 async def expire(unit: WriteUnit, limit: int = 500) -> int:
     """Delete bounded chunks. Flush identities outlive any possible retry."""
     events = await unit.execute(
-        "DELETE FROM gate_events WHERE id IN (SELECT id FROM gate_events "
-        "WHERE expires_at<=now() ORDER BY expires_at LIMIT %s)",
-        (limit,),
+        """
+        WITH removed AS (
+            DELETE FROM gate_events WHERE id IN (SELECT id FROM gate_events
+                WHERE expires_at<=now() ORDER BY expires_at LIMIT %s)
+            RETURNING at,gate,operation,outcome,duration_ms
+        ), counts AS (
+            SELECT date_trunc('hour',at,'UTC') AS hour,gate,operation,outcome,
+                coalesce((%s::int[])[width_bucket(duration_ms, %s::float8[])+1],-1) AS bucket_ms,
+                count(*) AS n
+            FROM removed GROUP BY 1,2,3,4,5
+        ), counted AS (
+            UPDATE gate_hourly h SET expired=h.expired+c.n FROM counts c
+            WHERE (h.hour,h.gate,h.operation,h.outcome,h.bucket_ms) =
+                  (c.hour,c.gate,c.operation,c.outcome,c.bucket_ms)
+        )
+        SELECT count(*) AS n FROM removed
+        """,
+        (limit, list(BUCKETS), list(BUCKETS)),
     )
+    row = await events.fetchone()
+    assert row is not None
     flushes = await unit.execute(
         "DELETE FROM telemetry_flushes WHERE id IN (SELECT id FROM telemetry_flushes "
         "WHERE written_at<now()-interval '1 day' ORDER BY written_at LIMIT %s)",
         (limit,),
     )
-    return max(events.rowcount, flushes.rowcount)
+    return max(row["n"], flushes.rowcount)
 
 
 async def summarize_work(unit: WriteUnit, limit: int = 256) -> int:

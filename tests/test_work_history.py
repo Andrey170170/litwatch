@@ -79,7 +79,7 @@ async def failures(conn: Session, item: WorkItem) -> None:
 async def test_archive_failures_and_ordinary_polls_are_distinct(conn: Session, db):
     async def check(claim: WorkItem) -> Later:
         at = datetime.now(UTC)
-        if claim.attempts >= 2:
+        if claim.attempts >= 4:
             at += timedelta(hours=1)
         if claim.key == "error":
             return Later(at, reason="archive", failed=True)
@@ -91,17 +91,18 @@ async def test_archive_failures_and_ordinary_polls_are_distinct(conn: Session, d
     async def waiting() -> bool:
         row = await (
             await conn.execute(
-                "SELECT bool_and(state = 'pending' AND attempts = 2) AS waiting FROM work_items"
+                "SELECT bool_and(state = 'pending' AND attempts = 4) AS waiting FROM work_items"
             )
         ).fetchone()
         return row["waiting"]
 
     async with serving(WorkGate(db), {"fulltext": check}):
-        await until(waiting, "both checks tried twice")
+        await until(waiting, "four consecutive checks")
     assert await in_read(conn, records.incidents) == []
     await conn.execute("""
         UPDATE work_items SET submitted_at = now() - interval '2 hours',
-            archive_since = archive_since - interval '30 minutes'
+            archive_since = archive_since - interval '30 minutes',
+            failure_since = failure_since - interval '30 minutes'
     """)
     (issue,) = await in_read(conn, records.incidents)
     assert issue.code == "archive" and issue.age >= 1800
@@ -138,6 +139,13 @@ async def test_parent_turn_waits_for_child_then_finishes(conn: Session, db):
 
 async def test_eligible_time_excludes_holds_lane_capacity_and_future_schedules(conn: Session, db):
     gate = WorkGate(db)
+    await in_write(
+        conn,
+        queue.register,
+        "test",
+        ["deep", "link check", "fulltext", "deliver"],
+        {"deliver": ["enabled"]},
+    )
     await in_write(conn, queue.submit, work.DEEP_REQUEST, "request")
     running = await take(gate, ["deep"])
     assert running is not None
@@ -167,37 +175,70 @@ async def test_eligible_time_excludes_holds_lane_capacity_and_future_schedules(c
         assert (history.recovered_at is not None) == (item == queued)
 
 
-async def test_batch_wait_requires_unanswered_send_and_expires_after_drain(conn: Session, db):
-    deadline = datetime.now(UTC) - timedelta(minutes=20)
-    item = await in_write(
-        conn,
-        queue.submit,
-        work.step("analyse"),
-        "night",
-        scope={"night": {"deadline": deadline.isoformat()}},
-    )
+async def test_unserved_queue_is_quiet_without_hiding_operational_failures(conn: Session):
+    await in_write(conn, queue.register, "test", ["deliver"], {"deliver": ["enabled"]})
+    for kind, key in [(work.DELIVERY, "disabled"), (work.RECHECK, "future")]:
+        await in_write(conn, queue.submit, kind, key)
+    await conn.execute("""
+        UPDATE work_items SET submitted_at = now() - interval '1 hour',
+            not_before = now() - interval '30 minutes'
+    """)
+    assert await in_read(conn, records.incidents) == []
+    await conn.execute("UPDATE work_items SET consecutive_failures=3, failure_since=now()")
+    assert len(await in_read(conn, records.incidents)) == 2
+
+
+async def test_batch_eligibility_is_not_a_wait_and_recovery_matches_the_alarm(conn: Session, db):
+    item = await in_write(conn, queue.submit, work.TEXT_REQUEST, "example")
     claim = await take(WorkGate(db), [item.kind])
-    assert claim is not None
-    await conn.execute("UPDATE work_items SET started_at = now() - interval '1 hour'")
+    assert claim
+    await conn.execute("""UPDATE work_items SET started_at=now()-interval '1 hour',
+        batch_until=now()+interval '5 hours'""")
     (issue,) = await in_read(conn, records.incidents)
     assert issue.code == "stalled" and issue.age >= 3600
-    await conn.execute(
-        """
-        WITH r AS (INSERT INTO runs (kind) VALUES ('nightly') RETURNING id)
-        INSERT INTO inference_calls (run_id, operation, usage, work_id, batch_id)
-        SELECT id, 'analysis', '{}', %s, 'batch' FROM r
-    """,
-        (item.id,),
-    )
+    await conn.execute("UPDATE work_items SET progress_at=now()")
     assert await in_read(conn, records.incidents) == []
-    await conn.execute("""
-        UPDATE work_items SET scope = jsonb_build_object('night', jsonb_build_object(
-            'deadline', now() - interval '31 minutes'))
-    """)
-    (issue,) = await in_read(conn, records.incidents)
-    assert issue.code == "stalled"
-    await conn.execute("UPDATE work_items SET progress_at = now()")
-    assert await in_read(conn, records.incidents) == []
+    summary = await in_read(conn, records.history, item.id)
+    assert summary and summary.recovered_at
+
+
+async def test_batch_settlement_is_visible_through_renewal_and_drain(conn: Session, db):
+    from tests.test_batches import ask, batching
+
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    gw, provider, _, _ = batching(hold=True, deadline=deadline)
+    send = asyncio.create_task(gw.ask("brief", ask(1)))
+
+    async def submitted():
+        return bool(provider.submitted)
+
+    await until(submitted, "another worker's batch opens")
+    item = await in_write(conn, queue.submit, work.step("digests"), "night")
+
+    async def settle(claim):
+        await gw.settle()
+
+    async def observed():
+        row = await in_read(conn, records.history, item.id)
+        return row and row.deadline == deadline
+
+    try:
+        async with serving(WorkGate(db, lease=timedelta(seconds=3)), {item.kind: settle}):
+            await asyncio.wait_for(until(observed, "batch wait reported"), 4)
+            await conn.execute(
+                "UPDATE work_items SET started_at=now()-interval '1 hour', "
+                "provider_until=now()-interval '20 minutes'"
+            )
+            assert await in_read(conn, records.incidents) == []
+            await conn.execute("UPDATE work_items SET provider_until=now()-interval '31 minutes'")
+            (issue,) = await in_read(conn, records.incidents)
+            assert issue.code == "stalled"
+            provider.end("msgbatch_1")
+            await until(ended(db, item.id), "digest finishes")
+    finally:
+        provider.end("msgbatch_1")
+        await send
+        await gw.close()
 
 
 async def test_upgrade_keeps_the_old_writers_open_lease_and_claim_count(conn: Session, monkeypatch):
@@ -269,13 +310,6 @@ async def test_legacy_gaps_and_expired_claims_leave_the_summary(conn: Session, d
 
 async def test_history_reads_only_current_work_and_indexed_attempts(conn: Session):
     await conn.execute("""
-        WITH r AS (INSERT INTO runs (kind) VALUES ('nightly') RETURNING id)
-        INSERT INTO inference_calls (run_id, operation, usage, request_key, batch_id, error)
-        SELECT id, 'analysis', '{}', n::text, 'old', CASE WHEN n < 2000 THEN 'refused' END
-        FROM r, generate_series(1, 2020) n
-    """)
-    await conn.execute("ANALYZE inference_calls")
-    await conn.execute("""
         WITH old AS (
             INSERT INTO work_items (kind, key, state, outcome, ended_at)
             SELECT 'links', n::text, 'ended', 'done', now() FROM generate_series(1, 10000) n
@@ -301,7 +335,6 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
                 "work_items_lane_running",
                 "work_holds_released",
                 "work_attempts_freed",
-                "inference_calls_work_batch",
             ),
         ),
         (records._RETAINED, (1,), ("work_attempts_pkey",)),

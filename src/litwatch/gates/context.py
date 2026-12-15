@@ -16,10 +16,11 @@ for many items (`bookkeeping`) runs outside both."""
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -31,6 +32,25 @@ class Work:
     """The work item a task runs under its lease (`item.lease_token`)."""
 
     item: WorkItem
+    # Each caller of a shared flight can be waiting on a different claim.
+    waits: set[Callable[[], datetime | None]] = field(default_factory=set, compare=False)
+
+    def batch_deadline(self) -> datetime | None:
+        return max((at for wait in self.waits if (at := wait()) is not None), default=None)
+
+
+@contextmanager
+def batch_wait(deadline: Callable[[], datetime | None]) -> Generator[None]:
+    """Expose actual batch waits to this claim's next renewal, including a shared flight."""
+    work = current_work()
+    if work is None:
+        yield
+        return
+    work.waits.add(deadline)
+    try:
+        yield
+    finally:
+        work.waits.remove(deadline)
 
 
 @dataclass(frozen=True)

@@ -557,7 +557,7 @@ def work_stats(
 
 @work_app.command("gaps")
 def work_gaps(limit: Annotated[int, typer.Option(min=1, max=1000)] = 100) -> None:
-    """Show dropped events and sessions that could have lost detail on shutdown."""
+    """Show dropped events, interrupted sessions and time between recordings."""
     _inspect("work gaps", lambda unit: telemetry.gaps(unit, limit))
 
 
