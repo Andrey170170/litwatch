@@ -62,3 +62,45 @@ async def test_pass_observes_archive_result_without_rereading_it(
     assert (waited.reason, waited.failed) == ("archive" if failed else "poll", failed)
     assert before + TEXT_WAIT <= waited.at <= datetime.now(UTC) + TEXT_WAIT
     assert writer.asked == deep.requests == []
+
+
+@pytest.mark.parametrize("paper_failure", [False, True])
+async def test_healthy_long_deep_wait_is_not_a_recovery(
+    conn: Session, db: DatabaseGate, monkeypatch, paper_failure
+):
+    from litwatch.core.work import Outcome
+    from litwatch.store import work, work_history
+    from tests.sessions import in_read
+
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers.upsert, [briefs.P])
+    await seed.classify(conn, briefs.P, INTERP.slug)
+    await briefs.graded(conn, "central")
+    item = await take(WorkGate(db), ["deep"])
+    assert item is not None
+    fake = FakeArchive()
+    fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
+    archive = ArchiveClient("http://archive.test", "archive-token", http=mock(fake.handle))
+    outcome = (
+        {"error": "no valid card", "failure": "paper", "stats": DONE["stats"], "trace": []}
+        if paper_failure
+        else DONE
+    )
+    deep = make(FakeDeep(outcome))
+    follow = deep.client.follow
+
+    async def long_wait(*args, **kwargs):
+        await conn.execute(
+            "UPDATE work_items SET started_at=now()-interval '20 minutes', "
+            "active_since=now()-interval '20 minutes' WHERE id=%s",
+            (item.id,),
+        )
+        assert not await in_read(conn, work_history.incidents)
+        return await follow(*args, **kwargs)
+
+    monkeypatch.setattr(deep.client, "follow", long_wait)
+    with working(Work(item)):
+        assert await DeepPassWorker(db, briefs.CONFIG, archive, deep)(item) is None
+    assert await in_write(conn, work.end, item, Outcome.DONE)
+    history = await in_read(conn, work_history.history, item.id)
+    assert history and history.recovered_at is None and history.running_seconds >= 1200

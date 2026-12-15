@@ -33,19 +33,18 @@ _JUDGED_PROGRESS = f"WITH judgment AS ({_JUDGMENT}), progressed AS ({_INCREMENT}
 _PROGRESS = f"WITH progressed AS ({_INCREMENT}) {_RUN_INCREMENT}"
 
 
-def record_progress(unit: WriteUnit) -> None:
-    """Mark a committed result on the current item, using the unit's existing lease fence."""
-    work = current_work()
-    if work is None:
-        return
-    item_id = work.item.id
-
-    async def write() -> None:
+async def progress(unit: WriteUnit) -> None:
+    """Advance the current item's progress under its lease fence."""
+    if work := current_work():
         await unit.execute(
-            "UPDATE work_items SET progress_at = clock_timestamp() WHERE id = %s", (item_id,)
+            "UPDATE work_items SET progress_at = clock_timestamp() WHERE id = %s", (work.item.id,)
         )
 
-    unit.at_commit(("work progress", item_id), write)
+
+def record_progress(unit: WriteUnit) -> None:
+    """Coalesce several independent results in the same write unit."""
+    if work := current_work():
+        unit.at_commit(("work progress", work.item.id), lambda: progress(unit))
 
 
 def _increment(

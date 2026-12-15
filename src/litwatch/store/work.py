@@ -952,9 +952,15 @@ async def renew(
     if held is None:
         return False
     await unit.execute(
-        "UPDATE work_items SET lease_until = %s::timestamptz + %s, "
-        "provider_until = %s WHERE id = %s",
-        (held["at"], lease, provider_until, item_id),
+        """
+        UPDATE work_items SET lease_until = %(now)s::timestamptz + %(lease)s,
+            active_since = CASE WHEN %(until)s::timestamptz IS NULL
+                AND provider_until + interval '30 minutes' > %(now)s
+                THEN %(now)s ELSE active_since END,
+            provider_until = %(until)s
+        WHERE id = %(item)s
+        """,
+        {"now": held["at"], "lease": lease, "until": provider_until, "item": item_id},
     )
     return True
 

@@ -300,7 +300,7 @@ async def test_an_unpublished_check_clears_a_running_publications_alarm(db: Sess
         async with asyncio.timeout(10):
             await checking.wait()
             await db.execute(
-                "UPDATE work_items SET started_at = now() - interval '16 minutes' WHERE id = %s",
+                "UPDATE work_items SET active_since = now() - interval '16 minutes' WHERE id = %s",
                 (item.id,),
             )
             (alarm,) = await in_read(db, work_history.incidents)

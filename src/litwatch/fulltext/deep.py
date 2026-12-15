@@ -50,7 +50,7 @@ from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.integrations.deep import Deep, RejectedError
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
-from litwatch.store import outbox
+from litwatch.store import night_progress, outbox
 from litwatch.store.fulltext import Claimed
 
 log = logging.getLogger(__name__)
@@ -258,6 +258,8 @@ async def _work_one(
             return "lost"
         revision, text = await store_.read_of(unit, c.id)
         assert text is not None  # recorded before the job was submitted
+        # Count completion while the open attempt still explains the elapsed wait.
+        await night_progress.progress(unit)
         await cards.attempt_ended(
             unit, attempt["id"], outcome.usage, None, trace=outcome.trace, reviews=outcome.reviews
         )
@@ -318,6 +320,8 @@ async def _ended(
         db, c.paper.id, cause=Cause.VERDICT, rules=rules, name="record deep failure"
     ) as done:
         unit = done.unit
+        if failure == "paper":
+            await night_progress.progress(unit)
         await cards.attempt_ended(unit, attempt_id, usage, error, failure, trace, reviews)
         if not await store_.held(unit, c):
             return "lost"

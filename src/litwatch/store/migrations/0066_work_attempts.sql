@@ -62,7 +62,7 @@ $$;
 -- Use the same rule when displaying an incident and recording its recovery.
 CREATE FUNCTION work_stalled(w work_items, observed timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT CASE WHEN w.state = 'running' AND
-        greatest(least(w.active_since, w.started_at), w.progress_at) <= observed - interval '15 minutes'
+        greatest(coalesce(w.active_since, w.started_at), w.progress_at) <= observed - interval '15 minutes'
         THEN coalesce(work_deadline(w) + CASE WHEN w.provider_until IS NOT NULL
             THEN interval '30 minutes' ELSE interval '0' END <= observed, true)
         ELSE false END

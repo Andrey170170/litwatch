@@ -26,7 +26,7 @@ from litwatch.config import ROLES, Config, secret
 from litwatch.core import FAILED_RUNS
 from litwatch.core.budget import Spend
 from litwatch.core.privacy import diagnostic
-from litwatch.core.work import Incident
+from litwatch.core.work import NIGHTLIES, Incident
 from litwatch.events import Integration
 from litwatch.gates.database import DatabaseGate, PoolTimeoutError, ReadUnit
 from litwatch.gates.pressure import DatabasePressure
@@ -435,7 +435,11 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     reason = None
     if f.incidents:
         warnings = sorted(
-            f.incidents, key=lambda i: (not i.kind.startswith("nightly"), i.code != "failures")
+            f.incidents,
+            key=lambda i: (
+                i.kind not in NIGHTLIES and not i.kind.startswith("nightly:"),
+                i.code != "failures",
+            ),
         )
         sample = ", ".join(
             f"item {i.work_id} ({i.kind}) {i.code} for {i.age:.0f}s" for i in warnings[:3]

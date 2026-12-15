@@ -54,13 +54,14 @@ def _incidents() -> LiteralString:
                CASE WHEN w.state = 'pending' AND {_wait()} IS NULL THEN
                    greatest(w.submitted_at, w.queued_at, w.not_before, freed.at) END AS eligible,
                CASE WHEN work_stalled(w, now()) THEN
-                   greatest(least(w.active_since, w.started_at), w.progress_at) END AS stalled
+                   greatest(coalesce(w.active_since, w.started_at), w.progress_at) END AS stalled
         FROM work_items w {work.RELEASED}
         WHERE (w.state = 'pending' OR w.state = 'running')
           AND (w.consecutive_failures >= 2
             OR (w.state = 'pending' AND greatest(w.submitted_at, w.queued_at, w.not_before)
                 <= now() - interval '5 minutes')
-            OR (w.state = 'running' AND greatest(least(w.active_since, w.started_at), w.progress_at)
+            OR (w.state = 'running'
+                AND greatest(coalesce(w.active_since, w.started_at), w.progress_at)
                 <= now() - interval '15 minutes'))
     ), warnings AS (
         SELECT id, kind, CASE

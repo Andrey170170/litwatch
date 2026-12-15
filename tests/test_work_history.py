@@ -192,7 +192,7 @@ async def test_batch_eligibility_is_not_a_wait_and_recovery_matches_the_alarm(co
     item = await in_write(conn, queue.submit, work.TEXT_REQUEST, "example")
     claim = await take(WorkGate(db), [item.kind])
     assert claim
-    await conn.execute("""UPDATE work_items SET started_at=now()-interval '1 hour',
+    await conn.execute("""UPDATE work_items SET active_since=now()-interval '1 hour',
         batch_until=now()+interval '5 hours'""")
     (issue,) = await in_read(conn, records.incidents)
     assert issue.code == "stalled" and issue.age >= 3600
@@ -226,7 +226,7 @@ async def test_batch_settlement_is_visible_through_renewal_and_drain(conn: Sessi
         async with serving(WorkGate(db, lease=timedelta(seconds=3)), {item.kind: settle}):
             await asyncio.wait_for(until(observed, "batch wait reported"), 4)
             await conn.execute(
-                "UPDATE work_items SET started_at=now()-interval '1 hour', "
+                "UPDATE work_items SET active_since=now()-interval '1 hour', "
                 "provider_until=now()-interval '20 minutes'"
             )
             assert await in_read(conn, records.incidents) == []
@@ -348,3 +348,22 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
             assert "work_items_line" in plan or "work_items_pending" in plan, plan
         for name in indexes:
             assert name in plan, plan
+
+
+async def test_only_ending_a_valid_wait_restarts_the_stall_clock(conn: Session, db):
+    gate = WorkGate(db)
+    step = work.step("analyse")
+    await in_write(conn, queue.submit, step, "example")
+    claim = await take(gate, [step.kind])
+    assert claim
+    for minutes, stalled in [(20, False), (31, True), (None, True)]:
+        await conn.execute(
+            """UPDATE work_items SET started_at=now()-interval '1 hour',
+                   active_since=now()-interval '1 hour', consecutive_failures=2,
+                   provider_until=now() - %s::integer * interval '1 minute'""",
+            (minutes,),
+        )
+        assert await gate.renew(claim)
+        assert bool(await in_read(conn, records.incidents)) == stalled
+        history = await in_read(conn, records.history, claim.id)
+        assert history and not history.recovered_at and history.consecutive_failures == 2
