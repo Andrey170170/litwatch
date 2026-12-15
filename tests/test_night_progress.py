@@ -11,6 +11,7 @@ import pytest
 from litwatch import analysis, classification, digests, grading
 from litwatch.core.digests import DigestPeriod, DigestState
 from litwatch.core.work import NIGHTLY_COMMAND, command
+from litwatch.core.work import step as step_class
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import TryAgain, WorkGate
@@ -356,3 +357,35 @@ async def test_catch_up_records_committed_progress(conn: Session, db: DatabaseGa
             assert info["complete"]
     observed = await row(conn, "SELECT progress_at FROM work_items WHERE id=%s", item.id)
     assert observed["progress_at"] is not None
+
+
+async def test_catalog_recheck_of_a_split_day_preserves_an_intake_alarm(
+    conn: Session,
+    db: DatabaseGate,
+):
+    day = TODAY - timedelta(days=3)
+    run_id = await started(conn, "nightly")
+    item = await in_write(conn, queue.submit, step_class("intake"), "catch-up")
+    claim = await take(WorkGate(db), [item.kind])
+    assert claim
+    await conn.execute(
+        "UPDATE work_items SET consecutive_failures=3, failure_since=now() WHERE id=%s",
+        (item.id,),
+    )
+    await in_write(conn, checkpoints.start, oai.ALL, day)
+    await in_write(conn, checkpoints.advance, oai.ALL, day, run_id)
+    # The first closed window replays the checkpoint, the next day is unavailable.
+    source = Arxiv(budget=1, unresolved={day + timedelta(days=1)})
+    with working(Work(claim)), XmlClient() as client:
+        info = await catalog.run(
+            db,
+            lambda: archive(FakeArchive()),
+            [],
+            day,
+            run_id,
+            client,
+            source=source,
+        )
+    assert info["windows"] == 1 and info["through"] == day.isoformat()
+    current = await row(conn, "SELECT * FROM work_items WHERE id=%s", item.id)
+    assert current["consecutive_failures"] == 3 and current["recovered_at"] is None

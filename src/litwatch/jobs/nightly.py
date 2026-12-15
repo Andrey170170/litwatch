@@ -129,6 +129,7 @@ async def _inputs(
     # batch it asks again is cancelled at once and waited for (`batches.DRAIN`).
     deadline = night[1] if night else until
     batching = night is not None and models.can_batch and deadline > until
+    passes = batching and models.role_batches(BRIEF)
     return {
         "since": since.isoformat(),
         "until": until.isoformat(),
@@ -136,9 +137,8 @@ async def _inputs(
         "deadline": deadline.isoformat(),
         "night_deadline": night[1].isoformat() if night else None,
         "batch_until": deadline.isoformat() if batching else None,
-        "passes_batch_until": (
-            deadline.isoformat() if batching and models.role_batches(BRIEF) else None
-        ),
+        "passes_batch_until": deadline.isoformat() if passes else None,
+        "passes_eligible": await queue.passes_eligible(turn.unit, until) if passes else None,
         "limit": o.get("limit"),
         "fetch": o.get("fetch", True),
         "digests": o.get("digests", True),

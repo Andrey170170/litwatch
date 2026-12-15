@@ -61,7 +61,7 @@ async def run(
     item is tried again: `lower` keeps the checkpoint, so it goes on from there."""
     skip = set(categories)
     async with db.write("catalog pass: start") as unit:
-        start = await checkpoints.start(unit, oai.ALL, since)
+        start, covered = await checkpoints.start(unit, oai.ALL, since)
     info: dict[str, Any] = {
         "from": start.isoformat(),
         "complete": False,
@@ -106,8 +106,9 @@ async def run(
             through = until or harvest.checkpoint.date()
             async with db.write("catalog pass: advance") as unit:
                 await checkpoints.advance(unit, oai.ALL, through, run_id)
-                if until is not None or through > start:
+                if covered is None or through > covered:
                     night_progress.record_progress(unit)
+            covered = through
             info["windows"] += 1
             info["records"] += len(harvest.papers)
             info["registered"] += len(outside)

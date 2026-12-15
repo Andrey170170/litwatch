@@ -340,6 +340,11 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
                 "work_attempts_freed",
             ),
         ),
+        (
+            queue._PASSES_ELIGIBLE,
+            (datetime.now(UTC),),
+            ("work_items_lane_running", "work_attempts_freed"),
+        ),
         (records._RETAINED, (1, 10, 100), ("work_attempts_pkey",)),
         (records._EXPIRE, (500,), ("work_attempts_ended",)),
     ]:
@@ -458,11 +463,17 @@ async def test_a_new_batch_window_only_releases_a_lane_blocked_pass(conn: Sessio
     assert bool(await in_read(conn, records.incidents)) == (not full)
     now = datetime.now(UTC)
     inputs = {
-        "until": now.isoformat(),
+        "passes_eligible": await in_read(conn, queue.passes_eligible, now),
         "passes_batch_until": (now + timedelta(hours=1)).isoformat(),
     }
     await in_write(conn, queue.submit, work.NIGHTLY, "night", scope={"inputs": inputs}, turns=True)
     assert await take(gate, ["nightly"])
+    if not full:
+        await in_write(conn, queue.submit, work.TEXT_REQUEST, "owner")
+        extra = await take(gate, ["fulltext"])
+        assert extra and extra.key == "owner"
+        assert await in_read(conn, records.incidents)
+        assert await in_write(conn, queue.end, extra, Outcome.DONE)
     assert bool(await in_read(conn, records.incidents)) == (not full)
     claim = await take(gate, ["fulltext"])
     assert claim and claim.id == due.id

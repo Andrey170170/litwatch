@@ -168,7 +168,7 @@ _ACTIVE: LiteralString = (
 # whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
 _WITH: LiteralString = (
     f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'passes_batch_until')"
-    "::timestamptz AS until, (n.scope -> 'inputs' ->> 'until')::timestamptz AS opened "
+    "::timestamptz AS until, (n.scope -> 'inputs' ->> 'passes_eligible')::timestamptz AS eligible "
     f"FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
     "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > clock_timestamp())"
 )
@@ -211,15 +211,30 @@ def _holds_clear() -> LiteralString:
     )
 
 
-_LANE_ROOM = (
-    "w.lane IN (SELECT l.name FROM lanes l "
+_FREE_LANES = (
+    "SELECT l.name FROM lanes l "
     "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
-    "AND r.state = 'running' AND r.batch_until IS NULL))"
+    "AND r.state = 'running' AND r.batch_until IS NULL)"
 )
 
 
 def _room() -> LiteralString:
-    return f"({_batched('w')} IS NOT NULL OR {_LANE_ROOM})"
+    return f"({_batched('w')} IS NOT NULL OR w.lane IN ({_FREE_LANES}))"
+
+
+_PASSES_ELIGIBLE = f"""
+    SELECT CASE WHEN 'passes' IN ({_FREE_LANES}) THEN (
+        SELECT ended_at FROM work_attempts WHERE freed_lane='passes'
+        ORDER BY ended_at DESC LIMIT 1)
+    ELSE %s::timestamptz END AS eligible
+"""
+
+
+async def passes_eligible(unit: ReadUnit, opened: datetime) -> str | None:
+    """Freeze the lane's last release as batching starts. Later claims cannot block a batch."""
+    row = await (await unit.execute(_PASSES_ELIGIBLE, (opened,))).fetchone()
+    assert row is not None
+    return row["eligible"].isoformat() if row["eligible"] is not None else None
 
 
 def _admitted() -> LiteralString:
@@ -252,14 +267,9 @@ LEFT JOIN LATERAL (
     SELECT CASE WHEN held >= room OR room IS NULL THEN 'hold' ELSE 'lane' END AS reason,
            greatest(held, room) AS at
     FROM (SELECT
-        -- Batching releases a full lane at the first nightly turn. If there
-        -- was room earlier, preserve that eligibility. A retained batch
-        -- deadline on a recovered claim already bypassed lane capacity.
         CASE WHEN w.batch_until IS NOT NULL THEN NULL
-             WHEN {_batched("w")} IS NOT NULL AND NOT ({_LANE_ROOM}) THEN (SELECT opened FROM night)
-             ELSE (SELECT least(a.ended_at, CASE WHEN {_batched("w")} IS NOT NULL
-                                                  THEN (SELECT opened FROM night) END)
-                   FROM work_attempts a WHERE a.freed_lane = w.lane
+             WHEN {_batched("w")} IS NOT NULL THEN (SELECT eligible FROM night)
+             ELSE (SELECT a.ended_at FROM work_attempts a WHERE a.freed_lane = w.lane
                    ORDER BY a.ended_at DESC LIMIT 1) END AS room,
         CASE WHEN NOT (w.turns AND w.attempts > 0) THEN (
             SELECT max((SELECT h.released_at FROM work_holds h
