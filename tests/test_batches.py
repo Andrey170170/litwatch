@@ -1496,6 +1496,38 @@ async def test_openai_batch_lines_that_failed_are_asked_again_refused_or_fail_on
         assert isinstance(error, ProviderError) and error.account
 
 
+@pytest.mark.parametrize(
+    ("body", "category"),
+    [
+        (
+            openai_body(status="failed", error={"code": "invalid_prompt"}) | {"usage": {}},
+            "invalid_prompt",
+        ),
+        (openai_body(refusal="declined") | {"usage": {"input_tokens": "bad"}}, "unspecified"),
+        (
+            openai_body(status="incomplete", incomplete="content_filter") | {"usage": []},
+            "content_filter",
+        ),
+    ],
+)
+async def test_unknown_usage_never_resends_a_batch_refusal(conn: Session, db, body, category):
+    client = OpenAIBatches(lambda request: body)
+    normal = SdkClient(openai_response(GOOD))
+    client.responses = normal.responses
+    gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
+    try:
+        asked = asyncio.create_task(gw.ask("brief", ask(1)))
+        await until(lambda: len(client.made) == 1)
+        client.end("batch_1")
+        with pytest.raises(CallError, match=f"refused: {category}"):
+            await asked
+        assert not normal.sent
+        [row] = await calls(conn)
+        assert row["error"] == f"refused: {category}" and row["cost"] is None
+    finally:
+        await gw.close()
+
+
 def lost() -> Exception:
     return openai.APIConnectionError(request=httpx2.Request("POST", "https://x.org"))
 

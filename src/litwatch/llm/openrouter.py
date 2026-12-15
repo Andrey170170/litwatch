@@ -184,6 +184,39 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
 def reply_of(completion: Any, role: RoleConfig) -> Reply:
     """Keep provider-reported billing and cache details, including missing values."""
     raw = _sdk.fields(completion)
+    choices = raw.get("choices")
+    choice = _sdk.metadata(choices[0]) if isinstance(choices, list) and choices else {}
+    message = _sdk.metadata(choice.get("message"))
+    finish = choice.get("finish_reason")
+    said = message.get("refusal")
+    refused = isinstance(said, str) and bool(said)
+    filtered = finish == "content_filter"
+    try:
+        usage = _chat_usage(raw, role)
+    except ProviderError as exc:
+        if not (refused or filtered):
+            raise
+        usage = exc.usage or _usage(raw, {}, role)
+    if not choices:
+        raise ProviderError("the completion has no choices", transient=True, usage=usage)
+    text = message.get("content")
+    if text is None:
+        text = ""
+    if refused or filtered:
+        safe = diagnostic(text) if isinstance(text, str) else ""
+        if refused:
+            raw_text = "\n\n".join(filter(None, (safe, said)))
+            return Reply(safe, Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(raw_text))
+        return Reply(safe, Stop.REFUSED, usage, refusal="content_filter")
+    if not isinstance(choices, list):
+        raise _sdk.unreadable(usage)
+    _sdk.fields(choice.get("message"), usage)
+    if not isinstance(text, str) or (said is not None and not isinstance(said, str)):
+        raise _sdk.unreadable(usage)
+    return Reply(text, Stop.TRUNCATED if finish == "length" else Stop.COMPLETE, usage)
+
+
+def _chat_usage(raw: dict[str, Any], role: RoleConfig) -> Usage:
     values = _sdk.optional_fields(raw.get("usage"))
     values = {**_mapping(values.get("model_extra")), **values}
     usage = _usage(raw, values, role)
@@ -200,28 +233,7 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
     usage.service_tier = service_tier(raw.get("service_tier"))
     usage.cached_tokens, usage.cache_write_tokens = cached, written
     usage.reasoning_tokens = reasoning
-    choices = raw.get("choices")
-    if not choices:
-        raise ProviderError("the completion has no choices", transient=True, usage=usage)
-    if not isinstance(choices, list):
-        raise _sdk.unreadable(usage)
-    choice = _sdk.fields(choices[0], usage)
-    message = _sdk.fields(choice.get("message"), usage)
-    text = message.get("content")
-    if text is None:
-        text = ""
-    said = message.get("refusal")
-    if not isinstance(text, str) or (said is not None and not isinstance(said, str)):
-        raise _sdk.unreadable(usage)
-    if said:
-        said = "\n\n".join(filter(None, (text, said)))
-        return Reply(
-            diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
-        )
-    finish = choice.get("finish_reason")
-    if finish == "content_filter":
-        return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
-    return Reply(text, Stop.TRUNCATED if finish == "length" else Stop.COMPLETE, usage)
+    return usage
 
 
 def declined(body: object) -> str | None:

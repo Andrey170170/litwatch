@@ -36,6 +36,16 @@ _PRIVATE = re.compile(
 )
 
 
+# Model notes can quote a redirect. Only the link is diagnostic, never the rest
+# of the sentence. Keep this expression in sync with 0065's safe_notes.
+_LINK = re.compile(r"""(?i)https?(?:://|%(?:25)*3a%(?:25)*2f)[^\s<>"]+(?<![.,;!?)\]'])""")
+
+
+def note_links(text: str) -> str:
+    """Keep public links and prose, including ordinary discussion of credentials."""
+    return _LINK.sub(lambda m: WITHHELD if _PRIVATE.search(m[0]) else m[0], text)
+
+
 def deep_failure(text: str) -> str:
     """Deep forwards provider exceptions as plain text. Keep only known causes and limits."""
     subscription = "not running on the ChatGPT subscription"

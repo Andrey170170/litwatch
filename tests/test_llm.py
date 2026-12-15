@@ -1209,3 +1209,27 @@ async def test_explicit_refusal_without_prose_still_falls_back(conn: Session, jo
     refused, answered = await calls(conn)
     assert refused["error"] == "refused: unspecified" and refused["usage"]["cost"] > 0
     assert answered["error"] is None
+
+
+@pytest.mark.parametrize("role", [HAIKU, MUSE, SOL], ids=lambda role: role.provider)
+async def test_refusal_survives_unreadable_accounting_and_prose(conn: Session, journal, role):
+    if role == HAIKU:
+        body = anthropic_message(["private"], stop_reason="refusal", category="bio", output="bad")
+        category, cost = "bio", None
+    elif role == MUSE:
+        body = openrouter_completion(["private"], finish_reason="content_filter", cost=0.0021)
+        body.usage.completion_tokens = "bad"
+        category, cost = "content_filter", 0.0021
+    else:
+        body = openai_body(refusal="declined")
+        body["output"][-1]["content"].append({"type": "output_text", "text": ["private"]})
+        body["usage"]["output_tokens_details"]["reasoning_tokens"] = "bad"
+        category, cost = "unspecified", 0.0043
+    client = SdkClient(body)
+    gw = gateway(Models(writer=role), journal=journal, debug=True, **{role.provider: client})
+    with pytest.raises(CallError, match=f"refused: {category}"):
+        await gw.ask("writer", REQUEST)
+    [row] = await calls(conn)
+    assert row["error"] == f"refused: {category}"
+    assert row["usage"]["cost"] == cost
+    assert len(client.sent) == 1 and "private" not in (row["reply"] or "")

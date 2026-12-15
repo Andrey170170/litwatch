@@ -124,6 +124,7 @@ LANGUAGE plpgsql STRICT AS $$
 DECLARE
     n jsonb;
     message text;
+    link text;
     revision constant text := ' It is a revision: the reviews on record are of the drafts before it.';
     stopped constant text := 'The revision that should have followed was not made';
     kept jsonb := '[]';
@@ -142,6 +143,16 @@ BEGIN
             IF pg_temp.private_detail(n->>'note') THEN
                 n := jsonb_set(n, '{note}', to_jsonb(pg_temp.safe_detail(n->>'note')));
             END IF;
+        ELSIF n->>'source' = 'model' AND pg_temp.private_detail(n->>'note') THEN
+            -- Match core.privacy.note_links. Replace longer links first when one is
+            -- a prefix of another, so a repeated query cannot leave a private tail.
+            message := n->>'note';
+            FOR link IN SELECT m[1] FROM regexp_matches(message,
+                    $re$https?(?:://|%(?:25)*3a%(?:25)*2f)[^\s<>"]+(?<![.,;!?)\]'])$re$, 'gi') AS m
+                    WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP
+                message := replace(message, link, '[private detail withheld]');
+            END LOOP;
+            n := jsonb_set(n, '{note}', to_jsonb(message));
         END IF;
         IF pg_temp.private_detail(n->>'url') THEN n := n - 'url'; END IF;
         kept := kept || jsonb_build_array(n);

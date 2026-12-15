@@ -111,70 +111,103 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     served = _model(body.get("model") or (role.model if role else ""))
     model = role.model if role else openai_model(served)
     tier = "batch" if batch else service_tier(body.get("service_tier"))
-    u = body.get("usage")
-    cost = None
-    cache_read = cache_write = None
-    prompt = completion = 0
-    if u is not None:
-        u = _sdk.fields(u)
-        prompt = _sdk.tokens(u.get("input_tokens"))
-        completion = _sdk.tokens(u.get("output_tokens"))
-        details = _sdk.optional_fields(u.get("input_tokens_details"))
-        cache_read = _sdk.tokens(details.get("cached_tokens", 0))
-        cache_write = _sdk.tokens(details.get("cache_write_tokens", 0))
-        if batch or tier == TIER:
-            cost = openai_cost(served, prompt, cache_read, cache_write, completion, batch=batch)
-        else:
-            log.warning("%s served at the %s tier, its cost is not recorded", model, tier)
     usage = Usage(
         model=model,
         via="openai",
         effort=role.effort if role else None,
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        cost=cost,
         generation_id=label(body.get("id"), r"resp_[a-zA-Z0-9_-]+"),
         provider="openai",
         service_tier=tier,
-        cached_tokens=cache_read,
-        cache_write_tokens=cache_write,
     )
-    if u is not None:
-        output = _sdk.optional_fields(u.get("output_tokens_details"), usage)
-        usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
     status = body.get("status")
+    error = body.get("error")
+    declined = _refusal(error, usage) if status == "failed" else None
+    filtered = (
+        status == "incomplete"
+        and _sdk.metadata(body.get("incomplete_details")).get("reason") == "content_filter"
+    )
+    parts, malformed = _parts(body.get("output"))
+    refusals = [p.get("refusal") for p in parts if p.get("type") == "refusal"]
+    try:
+        _account(usage, body.get("usage"), served, batch)
+    except ProviderError:
+        if not (declined or filtered or refusals):
+            raise
+    if declined:
+        return declined
+    texts = [p.get("text") for p in parts if p.get("type") == "output_text"]
+    if refusals or filtered:
+        text = "".join(t for t in texts if isinstance(t, str))
+        if refusals:
+            said = "\n\n".join(s for s in (text, *refusals) if isinstance(s, str) and s)
+            return Reply(
+                diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
+            )
+        return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
     if status == "failed":
-        error = _sdk.optional_fields(body.get("error"), usage)
-        if refused := _refusal(error, usage):
-            return refused
+        error = _sdk.optional_fields(error, usage)
         code = error.get("code")
         transient = code in ("server_error", "rate_limit_exceeded")
         detail = failure_reason(error) or "unknown error"
         raise ProviderError(f"response failed: {detail}", transient=transient, usage=usage)
-    parts = [
-        part
-        for item in _sdk.objects(body.get("output") or [], usage)
-        if item.get("type") == "message"
-        for part in _sdk.objects(item.get("content"), usage)
-    ]
-    text = "".join(
-        _sdk.string(p.get("text"), usage) for p in parts if p.get("type") == "output_text"
-    )
-    # The part type establishes refusal even if the explanatory text is absent.
-    if refusals := [p.get("refusal") for p in parts if p.get("type") == "refusal"]:
-        said = "\n\n".join(s for s in (text, *refusals) if isinstance(s, str) and s)
-        return Reply(
-            diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
-        )
+    if malformed:
+        raise _sdk.unreadable(usage)
+    text = "".join(_sdk.string(t, usage) for t in texts)
     if status == "incomplete":
-        reason = _sdk.optional_fields(body.get("incomplete_details"), usage).get("reason")
-        if reason == "content_filter":
-            return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
+        _sdk.optional_fields(body.get("incomplete_details"), usage)
         return Reply(text, Stop.TRUNCATED, usage)
     if status != "completed":
         state = status if status in ("cancelled", "queued", "in_progress") else "unknown"
         raise ProviderError(f"the response is {state}", transient=True, usage=usage)
     return Reply(text, Stop.COMPLETE, usage)
+
+
+def _parts(output: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Keep explicit refusals even among broken siblings. Reject malformed answers."""
+    if output is None:
+        return [], False
+    if not isinstance(output, list):
+        return [], True
+    parts = []
+    malformed = False
+    for item in output:
+        if not isinstance(item, dict):
+            malformed = True
+            continue
+        if item.get("type") != "message":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            malformed = True
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(part)
+            else:
+                malformed = True
+    return parts, malformed
+
+
+def _account(usage: Usage, value: Any, served: str, batch: bool) -> None:
+    """Publish counts together. Reasoning tokens are optional and do not affect price."""
+    if value is None or value == {}:
+        return
+    u = _sdk.fields(value)
+    prompt = _sdk.tokens(u.get("input_tokens"))
+    completion = _sdk.tokens(u.get("output_tokens"))
+    details = _sdk.optional_fields(u.get("input_tokens_details"))
+    cache_read = _sdk.tokens(details.get("cached_tokens", 0))
+    cache_write = _sdk.tokens(details.get("cache_write_tokens", 0))
+    usage.prompt_tokens, usage.completion_tokens = prompt, completion
+    usage.cached_tokens, usage.cache_write_tokens = cache_read, cache_write
+    if batch or usage.service_tier == TIER:
+        usage.cost = openai_cost(served, prompt, cache_read, cache_write, completion, batch=batch)
+    else:
+        log.warning(
+            "%s served at the %s tier, its cost is not recorded", usage.model, usage.service_tier
+        )
+    output = _sdk.optional_fields(u.get("output_tokens_details"), usage)
+    usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
 
 
 def _refusal(error: Any, usage: Usage) -> Reply | None:

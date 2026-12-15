@@ -473,7 +473,10 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
     url = "https://host.example/to?url=https%3A%2F%2Fstore.example%2Ffile%3Fsig%3D" + SECRET
     note = NOTE | {"note": "The gated dataset needs an access token: not checked.", "url": url}
-    original = {"process_notes": [note]}
+    private = NOTE | {
+        "note": f"Could not download https://host/a'b?sig={SECRET} or {url}. Checked {PUBLIC}"
+    }
+    original = {"process_notes": [note, private]}
     await in_write(
         conn,
         integrations.put_card,
@@ -496,3 +499,7 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     assert SECRET not in str(after)
     assert after["process_notes"][0]["note"] == note["note"]
     assert "url" not in after["process_notes"][0]
+    assert after["process_notes"][1]["note"] == (
+        "Could not download [private detail withheld] or [private detail withheld]. "
+        f"Checked {PUBLIC}"
+    )

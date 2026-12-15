@@ -56,29 +56,37 @@ def reply_of(message: Any, role: RoleConfig | None, *, batch: bool = False) -> R
     role (an answer of a batch no call awaits) the model is the message's and the effort unknown."""
     body = _sdk.fields(message)
     model = role.model if role else label(body.get("model"), r"claude-[a-z0-9.-]+") or "unknown"
-    u = _sdk.fields(body.get("usage"))
-    fresh = _sdk.tokens(u.get("input_tokens"))
-    output = _sdk.tokens(u.get("output_tokens"))
-    cache_read = _sdk.optional_tokens(u.get("cache_read_input_tokens")) or 0
-    cache_write = _sdk.optional_tokens(u.get("cache_creation_input_tokens")) or 0
+    refused = body.get("stop_reason") == "refusal"
     usage = Usage(
         model=model,
         via="anthropic",
         effort=role.effort if role else None,
-        prompt_tokens=fresh + cache_read + cache_write,
-        completion_tokens=output,
-        cost=anthropic_cost(model, fresh, cache_read, cache_write, output, batch=batch),
         generation_id=label(body.get("id"), r"msg_[a-zA-Z0-9_-]+"),
         provider="anthropic",
-        service_tier="batch" if batch else service_tier(u.get("service_tier")),
-        cached_tokens=cache_read,
-        cache_write_tokens=cache_write,
+        service_tier="batch" if batch else None,
     )
-    content = _sdk.objects(body.get("content"), usage)
-    text = "".join(_sdk.string(b.get("text"), usage) for b in content if b.get("type") == "text")
-    if body.get("stop_reason") == "refusal":
-        details = _sdk.optional_fields(body.get("stop_details"), usage)
-        category = details.get("category")
+    text = ""
+    try:
+        u = _sdk.fields(body.get("usage"))
+        fresh = _sdk.tokens(u.get("input_tokens"))
+        output = _sdk.tokens(u.get("output_tokens"))
+        cache_read = _sdk.optional_tokens(u.get("cache_read_input_tokens")) or 0
+        cache_write = _sdk.optional_tokens(u.get("cache_creation_input_tokens")) or 0
+        usage.prompt_tokens = fresh + cache_read + cache_write
+        usage.completion_tokens = output
+        usage.cached_tokens, usage.cache_write_tokens = cache_read, cache_write
+        usage.cost = anthropic_cost(model, fresh, cache_read, cache_write, output, batch=batch)
+        if not batch:
+            usage.service_tier = service_tier(u.get("service_tier"))
+        content = _sdk.objects(body.get("content"), usage)
+        text = "".join(
+            _sdk.string(b.get("text"), usage) for b in content if b.get("type") == "text"
+        )
+    except ProviderError:
+        if not refused:
+            raise
+    if refused:
+        category = _sdk.metadata(body.get("stop_details")).get("category")
         if isinstance(category, str):
             category = category.replace("\x00", "")
         refusal = category if category in REFUSALS else "unspecified"
