@@ -420,3 +420,21 @@ async def test_scanning_the_same_passes_before_retry_does_not_clear_failures(con
     assert await in_write(conn, queue.end, claim, Outcome.DONE)
     record = await in_read(conn, records.history, step.id)
     assert record and record.recovered_at and not record.consecutive_failures
+
+
+async def test_pass_scan_can_clear_a_stall_without_clearing_a_retry(conn: Session, db):
+    step = await in_write(conn, queue.submit, work.step("passes"), "slow sweep")
+    gate = WorkGate(db)
+    claim = await take(gate, [step.kind])
+    assert claim and await in_write(conn, queue.again, claim, reason="database_lost", failed=True)
+    claim = await take(gate, [step.kind])
+    assert claim
+    await conn.execute("UPDATE work_items SET active_since=now()-interval '16 minutes'")
+    [alarm] = await in_read(conn, records.incidents)
+    assert alarm.code == "stalled"
+    with working(Work(claim)):
+        async with db.write("reconcile") as unit:
+            night_progress.record_progress(unit)
+    record = await in_read(conn, records.history, step.id)
+    assert record and record.consecutive_failures == 1 and record.recovered_at
+    assert not await in_read(conn, records.incidents)

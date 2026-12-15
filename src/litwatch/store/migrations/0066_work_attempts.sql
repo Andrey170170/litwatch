@@ -85,6 +85,7 @@ DECLARE
     at_time timestamptz := clock_timestamp();
     queued timestamptz;
     freed text;
+    scan_only boolean;
 BEGIN
     IF NEW.state = 'ended' THEN
         NEW.harvested := NULL;
@@ -152,22 +153,27 @@ BEGIN
         END IF;
     END IF;
 
-    -- A repeated passes scan is active, but may keep failing at the same
-    -- retry sweep. Only a new tally or completion clears that failure streak.
-    IF (NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
-        AND (NEW.kind <> 'nightly:passes' OR NEW.progress IS DISTINCT FROM OLD.progress
-             OR OLD.consecutive_failures = 0))
+    IF NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
         OR NEW.outcome = 'done' OR NEW.attempt_outcome = 'turn'
         OR (NEW.attempt_outcome = 'wait' AND NEW.wait_reason IN ('turn', 'poll', 'schedule')) THEN
-        IF work_failure(OLD, at_time) IS NOT NULL
-            OR (OLD.state = 'running' AND OLD.started_at >= OLD.eligible_at + interval '5 minutes'
+        -- A repeated scan ends a stall, but does not prove that the retry sweep
+        -- succeeded. Only a new tally or completion resolves its failure streak.
+        scan_only := NEW.kind = 'nightly:passes' AND NEW.state = 'running'
+                     AND NEW.progress IS NOT DISTINCT FROM OLD.progress;
+        IF work_failure(OLD, at_time) IS NOT NULL THEN
+            IF NOT scan_only THEN
+                NEW.recovered_at := at_time;
+            END IF;
+        ELSIF (OLD.state = 'running' AND OLD.started_at >= OLD.eligible_at + interval '5 minutes'
                 AND (OLD.recovered_at IS NULL OR OLD.recovered_at < OLD.started_at))
             OR work_stalled(OLD, at_time) THEN
             NEW.recovered_at := at_time;
         END IF;
-        NEW.consecutive_failures := 0;
-        NEW.failure_since := NULL;
-        NEW.archive_since := NULL;
+        IF NOT scan_only THEN
+            NEW.consecutive_failures := 0;
+            NEW.failure_since := NULL;
+            NEW.archive_since := NULL;
+        END IF;
     END IF;
     RETURN NEW;
 END $$;
