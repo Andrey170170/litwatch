@@ -10,6 +10,12 @@ from litwatch.gates.database import ReadUnit, WriteUnit
 
 async def start(unit: WriteUnit, session: UUID, started: datetime) -> None:
     """Leave a durable marker before the first observation batch can be lost."""
+    # D4: only one serve runs at a time. A missing final flush makes the size of a gap unknown.
+    await unit.execute(
+        "UPDATE telemetry_sessions SET interrupted=true, ended_at=now() "
+        "WHERE ended_at IS NULL AND id<>%s",
+        (session,),
+    )
     await unit.execute(
         "INSERT INTO telemetry_sessions(id,started_at) VALUES (%s,%s) ON CONFLICT DO NOTHING",
         (session, started),
@@ -23,12 +29,6 @@ async def flush(unit: WriteUnit, batch: Flush) -> None:
     )
     if not await claimed.fetchone():
         return
-    # D4: only one serve runs at a time. A missing final flush makes the size of a gap unknown.
-    await unit.execute(
-        "UPDATE telemetry_sessions SET interrupted=true, ended_at=now() "
-        "WHERE ended_at IS NULL AND id<>%s",
-        (batch.session,),
-    )
     if batch.dropped:
         # Count only the newly reported losses. A retried commit must not add them twice.
         await unit.execute(

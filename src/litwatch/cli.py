@@ -562,11 +562,17 @@ def work_gaps(limit: Annotated[int, typer.Option(min=1, max=1000)] = 100) -> Non
 
 
 @work_app.command("history")
-def work_history(item_id: int) -> None:
-    """Inspect one work item's summary and attempts, including expired and missing detail."""
+def work_history(
+    item_id: int,
+    before_attempt: Annotated[int | None, typer.Option(min=1)] = None,
+    limit: Annotated[int, typer.Option(min=1, max=1000)] = 100,
+) -> None:
+    """Inspect an item's summary and latest claims. Use --before-attempt N for earlier claims."""
 
     async def read(unit: ReadUnit) -> dict[str, Any]:
-        found = await history_store.history(unit, item_id)
+        found = await history_store.history(
+            unit, item_id, before_attempt=before_attempt, limit=limit
+        )
         if found is None:
             raise SystemExit(f"no work item {item_id}")
         return asdict(found)

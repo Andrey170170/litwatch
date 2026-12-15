@@ -474,6 +474,8 @@ class History:
     interruptions: int
     queue_seconds: float
     running_seconds: float
+    run_ids: tuple[int, ...]
     expired: int
+    omitted: int
     missing: int
     details: tuple[Attempt, ...]

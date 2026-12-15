@@ -39,7 +39,7 @@ from litwatch.fulltext import worker as worker_module
 from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate, Query, ReadUnit, WriteUnit
-from litwatch.gates.work import WorkGate
+from litwatch.gates.work import TryAgain, WorkGate
 from litwatch.intake.collect import missed
 from litwatch.jobs import commands, nightly, scheduler, steps, worker
 from litwatch.jobs.context import model_run
@@ -678,29 +678,75 @@ async def test_the_worker_sends_a_batched_try_to_its_deadline_on_a_run_of_its_ow
 
 
 async def test_the_passes_step_counts_its_reconcile_and_retries_once_across_replay(
-    conn: Session, db
+    conn: Session, db: DatabaseGate, monkeypatch: pytest.MonkeyPatch
 ):
-    """The passes step tried again after its sweep committed: it reconciles again, which
-    changes nothing, but neither the papers it reconciled nor the passes it retried are counted
-    again, both on the night's run as the sweep commits, and a pass the night failed since is
-    not retried (review round 2, item 9)."""
+    """The passes step shows progress during its sweeps, then counts them once on the step
+    and the run. A replay reconciles again and leaves a pass the night has since failed."""
     parent, run_id = await open_night(conn, db)
     pid = await queued_brief(conn)
+    for candidate in (OLDER, ALONE, OWNERS):
+        await central(conn, candidate)
     await conn.execute(
         "UPDATE fulltext_passes SET state = 'failed', failed_runs = 1 WHERE id = %s", (pid,)
     )
-    added: list[tuple[Any, ...]] = []
-    run = cast(Any, SimpleNamespace(run_id=run_id, add=lambda *a: added.append(a)))
-    await steps.text_passes(db, CONFIG, run, night=parent.id)
-    (first,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
-    await conn.execute("UPDATE fulltext_passes SET state = 'failed' WHERE id = %s", (pid,))
-    await steps.text_passes(db, CONFIG, run, night=parent.id)
+    kind = night_step("passes")
+    item = await submit(
+        db, kind, f"{parent.id}:passes", parent=parent.id, lasting=True,
+        scope={"run_id": run_id, "night": {"deadline": None, "limit": None}},
+    )  # fmt: skip
+    worker = nightly.StepWorker(db, CONFIG, Scripted().gate(CONFIG), "passes", archived=False)
+    write = db.write
+    observed: list[tuple[str, datetime | None]] = []
+    first: dict[str, Any] = {}
+
+    @contextlib.asynccontextmanager
+    async def observe(name: str, *args: Any, **kwargs: Any):
+        async with write(name, *args, **kwargs) as unit:
+            yield unit
+        if name in {"settle papers", "text passes: items"}:
+            (progress,) = await rows(
+                conn, "SELECT progress_at FROM work_items WHERE id = %s", item.id
+            )
+            observed.append((name, progress["progress_at"]))
+
+    async def attempt(taken: WorkItem):
+        result = await worker(taken)
+        if not first:
+            (record,) = await rows(
+                conn, "SELECT progress, progress_at FROM work_items WHERE id = %s", item.id
+            )
+            (counted,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
+            first.update(record, **counted)
+            await conn.execute("UPDATE fulltext_passes SET state = 'failed' WHERE id = %s", (pid,))
+            raise TryAgain("test: retry after the sweep committed")
+        return result
+
+    monkeypatch.setattr(db, "write", observe)
+    monkeypatch.setattr(steps.word, "CHUNK", 2)
+    monkeypatch.setattr(steps, "_PASS_PROGRESS_CHUNK", 2)
+    async with serving(WorkGate(db), {kind.kind: attempt}):
+        await until(ended(db, item.id), "the passes step finishes after replay")
+
+    (finished,) = await rows(
+        conn, "SELECT progress, attempts, outcome, result FROM work_items WHERE id = %s", item.id
+    )
     (second,) = await rows(conn, "SELECT counts FROM runs WHERE id = %s", run_id)
     (found,) = await rows(conn, "SELECT state FROM fulltext_passes WHERE id = %s", pid)
-    assert first["counts"]["fulltext_retried"] == 1
-    assert first["counts"]["fulltext_reconciled"] >= 1
+    counts = {"fulltext_reconciled": 4, "fulltext_retried": 1}
+    assert first["progress"] == finished["progress"] == counts
+    assert first["counts"] == counts
     assert second["counts"] == first["counts"] and found["state"] == "failed"
-    assert not [a for a in added if a[0] in ("fulltext_reconciled", "fulltext_retried")]
+    assert (finished["outcome"], finished["attempts"], finished["result"]["counts"]) == (
+        "done", 2, {},
+    )  # fmt: skip
+    names, stamps = zip(*observed[:5], strict=True)
+    assert names == ("settle papers",) * 2 + ("text passes: items",) * 3
+    reconciled_first, reconciled_last, submitted_one, submitted_chunk, submitted_last = stamps
+    assert reconciled_last == submitted_one
+    assert reconciled_first is not None and reconciled_last is not None
+    assert submitted_chunk is not None and submitted_last is not None
+    assert reconciled_first < reconciled_last < submitted_chunk < submitted_last
+    assert submitted_last < first["progress_at"]
 
 
 async def test_the_passes_step_counts_its_retries_once_they_commit(conn: Session, db, monkeypatch):

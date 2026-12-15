@@ -209,8 +209,10 @@ async def test_analysis_and_its_progress_rollback_together(conn: Session, db: Da
     assert run is not None and "analysed" not in run["counts"]
 
 
+@pytest.mark.parametrize("same_page", [True, False], ids=["same-page", "changed-overlap"])
 async def test_intake_recovers_a_page_committed_before_its_checkpoint(
     conn: Session, db: DatabaseGate, monkeypatch: pytest.MonkeyPatch,
+    same_page: bool,
 ):  # fmt: skip
     rewritten = canonical().model_copy(update={"title": "Completely replaced paper title"})
     added = canonical("2609.11935")
@@ -241,20 +243,26 @@ async def test_intake_recovers_a_page_committed_before_its_checkpoint(
             assert await row(conn, "SELECT title FROM papers WHERE id = %s", rewritten.id) == {
                 "title": rewritten.title,
             }
+    if not same_page:
+        received = oai.OaiBatch([rewritten, canonical("2609.11936")], received.checkpoint)
     await expire(conn, partial["id"])
     async with serving(WorkGate(db), nightly_workers(db, cfg, models)):
-        await until(ended(db, parent), "the night harvests the same pages again")
+        await until(ended(db, parent), "the night finishes its harvest after restart")
 
+    fetched, inserted = (2, 1) if same_page else (3, 2)
     run = await in_read(conn, runs.get, partial["scope"]["run_id"])
     assert run is not None and run["error"] is None
     assert (run["fetched"], run["inserted"], run["updated"], run["counts"]["rewritten"]) == (
-        2, 1, 1, 1,
+        fetched, inserted, 1, 1,
     )  # fmt: skip
     assert run["intake"]["status"] == "complete"
     finished = await child(conn, parent, "intake")
-    assert finished["progress"] == partial["progress"] == {
+    assert partial["progress"] == {
         "fetched": 2, "inserted": 1, "updated": 1, "rewritten": 1,
     }  # fmt: skip
+    assert finished["progress"] == {**partial["progress"], "fetched": fetched, "inserted": inserted}
+    assert set(partial["harvested"] or ()) == {rewritten.id, added.id}
+    assert finished["harvested"] is None
     assert finished["attempts"] == 2
 
 

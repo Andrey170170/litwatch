@@ -46,11 +46,7 @@ def _incidents() -> LiteralString:
     return f"""
     WITH {work._WITH}, candidates AS MATERIALIZED (
         SELECT w.id, w.kind, w.state, w.failure_since, w.archive_since,
-               CASE WHEN w.consecutive_failures >= 2 AND w.archive_since = w.failure_since THEN
-                        CASE WHEN w.archive_since <= now() - interval '30 minutes'
-                             THEN 'archive' END
-                    WHEN w.consecutive_failures >= 3 THEN 'failures'
-               END AS failure,
+               work_failure(w,now()) AS failure,
                CASE WHEN w.state = 'pending' AND {_wait()} IS NULL THEN
                    greatest(w.submitted_at, w.queued_at, w.not_before, freed.at) END AS eligible,
                CASE WHEN work_stalled(w, now()) THEN
@@ -88,11 +84,14 @@ SELECT attempt, queued_at, due_at, eligible_at, admitted_after, started_at, batc
        ended_at, outcome, reason, next_at
 FROM work_attempts WHERE work_id = %s
 AND (ended_at IS NULL OR ended_at > now() - interval '30 days')
-ORDER BY attempt
+AND attempt < %s
+ORDER BY attempt DESC LIMIT %s
 """
 
 
-async def history(unit: ReadUnit, work_id: int) -> History | None:
+async def history(
+    unit: ReadUnit, work_id: int, *, before_attempt: int | None = None, limit: int = 100
+) -> History | None:
     """Summary and unexpired attempts from one snapshot, including collection gaps."""
     row = await (
         await unit.execute(
@@ -106,7 +105,10 @@ async def history(unit: ReadUnit, work_id: int) -> History | None:
                    work_deadline(w) AS deadline,
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
                    w.failures, w.interruptions, w.queue_seconds, w.running_seconds,
-                   w.recorded_attempts
+                   w.recorded_attempts,
+                   ARRAY(SELECT r.id FROM runs r WHERE r.work_id=w.id ORDER BY r.id) AS run_ids,
+                   (SELECT count(*) FROM work_attempts a WHERE a.work_id=w.id
+                     AND (a.ended_at IS NULL OR a.ended_at>now()-interval '30 days')) AS available
             FROM work_items w WHERE w.id = %s
             """,
             (work_id,),
@@ -114,9 +116,15 @@ async def history(unit: ReadUnit, work_id: int) -> History | None:
     ).fetchone()
     if row is None:
         return None
-    rows = await (await unit.execute(_RETAINED, (work_id,))).fetchall()
+    before = row["attempts"] + 1 if before_attempt is None else before_attempt
+    rows = await (await unit.execute(_RETAINED, (work_id, before, limit))).fetchall()
+    if row["run_id"] is None and row["run_ids"]:
+        row["run_id"] = row["run_ids"][-1]
+    if row["run_id"] is not None and row["run_id"] not in row["run_ids"]:
+        row["run_ids"].append(row["run_id"])
+    row["run_ids"] = tuple(row["run_ids"])
     details = []
-    for detail in rows:
+    for detail in reversed(rows):
         for key in ("reason", "admitted_after"):
             detail[key] = reason_code(detail[key])
         details.append(Attempt(**detail))
@@ -130,10 +138,12 @@ async def history(unit: ReadUnit, work_id: int) -> History | None:
         if name in _COUNTS and type(value) is int
     }
     recorded = row.pop("recorded_attempts")
+    available = row.pop("available")
     return History(
         **row,
         details=tuple(details),
-        expired=recorded - len(details),
+        expired=recorded - available,
+        omitted=available - len(details),
         missing=row["attempts"] - recorded,
     )
 

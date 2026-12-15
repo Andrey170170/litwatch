@@ -631,7 +631,7 @@ class WorkGate:
             due = clock() + RETRY_SECONDS if busy else since + lease / 3
             await asyncio.sleep(max(0.0, min(due, lapses) - clock()))
             asked = clock()
-            renewal = asyncio.create_task(self.renew(item, provider_until=work.batch_deadline()))
+            renewal = asyncio.create_task(self.renew(item, provider_until=work.provider_deadline()))
             try:
                 done, _ = await asyncio.wait({renewal}, timeout=lapses - asked)
             except asyncio.CancelledError:

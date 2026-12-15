@@ -378,8 +378,12 @@ its key is missing.
 
 The `database` component warns after five seconds waiting for a connection. If its three-second
 database read times out, the monitor still reports local pressure and marks database facts unavailable.
-The `work` component warns about queue delays, repeated failures and work that has stopped progressing.
-Use the item ID in the warning with `litwatch work history ID` to see its attempts and recovery.
+The `nightly-work` and `work` components warn about queue delays, repeated failures and work that
+has stopped progressing. They report nightly items separately so a background incident cannot
+mask a new nightly problem. Use the item ID with `litwatch work history ID` to see its runs,
+recovery and latest 100 attempts. Use `--before-attempt N` with the earliest attempt number
+on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitted` count covers
+all retained attempts outside the page.
 
 Use `litwatch work stats` for counts and timings. Select a series with `--gate` (`work`, `queue`,
 `database`, `pressure`, `api` or `telemetry`). Add `--hourly` for UTC hours. Both `stats` and
@@ -393,7 +397,7 @@ gate events and `expired` counts those removed by hourly cleanup. These counts r
 by operation after the event IDs are gone. Check `litwatch work gaps` for dropped observations,
 interrupted sessions and time between recordings (`previous_end` to `started_at`). An interval
 can include downtime or an older writer. The number of observations lost then is unknown.
-Batch waits appear at the next lease renewal, normally within one minute.
+Provider waits appear at the next lease renewal, normally within one minute.
 
 Logs are one JSON object per line (`docker compose logs litwatch`); `LITWATCH_LOG_FORMAT=text` in the environment
 gives plain lines.

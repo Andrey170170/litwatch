@@ -106,9 +106,8 @@ async def collect(
 
     def progress(unit: WriteUnit, page: list[Paper], stored: Upserted) -> None:
         assert night_step is not None
-        seen.update(p.id for p in page)
         night_progress.harvested_page(
-            unit, night_step, run_id, fetched=len(seen), inserted=stored.inserted,
+            unit, night_step, run_id, paper_ids=[p.id for p in page], inserted=stored.inserted,
             updated=stored.updated, rewritten=len(stored.rewritten),
         )  # fmt: skip
 

@@ -382,9 +382,21 @@ async def test_clean_gap_and_loss_before_first_batch_remain_visible(db: Database
         patch.setattr(recording, "DRAIN_SECONDS", 0.1)
         async with Recorder(db).running():
             await asyncio.wait_for(blocked.wait(), 2)
-    async with Recorder(db).running():
-        pass
+    async with Recorder(db).running(), db.read("check interruption before further flushes") as unit:
+        assert any(row["interrupted"] for row in await telemetry.gaps(unit, 10))
     async with db.read("coverage gaps") as unit:
         rows = await telemetry.gaps(unit, 10)
         [gap] = [r for r in rows if r["interrupted"]]
         assert (gap["started_at"] - gap["previous_end"]).days == 1
+
+
+async def test_work_gate_operations_remain_distinct(db: DatabaseGate):
+    async with db.write("submit") as unit:
+        item = await work.submit(unit, classes.RECHECK, "test")
+    async with Recorder(db).running():
+        gate = WorkGate(db)
+        claim = await take(gate, [item.kind])
+        assert claim and await gate.renew(claim)
+    async with db.read("operations") as unit:
+        names = {r["operation"] for r in await telemetry.stats(unit, gate="database")}
+        assert {"work: take", "work: renew"} <= names

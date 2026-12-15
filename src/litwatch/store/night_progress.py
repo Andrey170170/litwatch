@@ -101,47 +101,56 @@ def harvested_page(
     item_id: int,
     run_id: int,
     *,
-    fetched: int,
+    paper_ids: list[str],
     inserted: int,
     updated: int,
     rewritten: int,
 ) -> None:
     """Count a page of nightly intake in the transaction that stores it.
 
-    Fetching the window again reports a high-water mark of distinct papers, while actual
-    inserts, updates and rewrites are added as they commit.
+    Keep the distinct fetched IDs across attempts until the step ends, and add the inserts,
+    updates and rewrites as they commit. A prior writer may have raised the run's fetched
+    count without recording IDs, so keep that count as a floor.
     """
 
     async def write() -> None:
         await unit.execute(
             """
             WITH progressed AS (
-                UPDATE work_items
-                SET progress = progress || jsonb_build_object(
-                        'fetched', greatest(
-                            coalesce((progress->>'fetched')::bigint, 0), %(fetched)s),
-                        'inserted', coalesce((progress->>'inserted')::bigint, 0) + %(inserted)s,
-                        'updated', coalesce((progress->>'updated')::bigint, 0) + %(updated)s,
-                        'rewritten', coalesce((progress->>'rewritten')::bigint, 0) + %(rewritten)s),
+                UPDATE work_items w
+                SET (harvested, progress) = (
+                        SELECT ids, w.progress || jsonb_build_object(
+                            'fetched', cardinality(ids),
+                            'inserted', coalesce((w.progress->>'inserted')::bigint, 0)
+                                + %(inserted)s,
+                            'updated', coalesce((w.progress->>'updated')::bigint, 0)
+                                + %(updated)s,
+                            'rewritten', coalesce((w.progress->>'rewritten')::bigint, 0)
+                                + %(rewritten)s)
+                        FROM (SELECT ARRAY(
+                            SELECT unnest(w.harvested) UNION SELECT unnest(%(ids)s::text[])
+                        ) AS ids) AS tally
+                    ),
                     progress_at = clock_timestamp()
-                WHERE id = %(item)s AND (
-                    %(fetched)s > coalesce((progress->>'fetched')::bigint, 0)
+                WHERE w.id = %(item)s AND (
+                    NOT coalesce(w.harvested @> %(ids)s::text[], false)
                     OR %(inserted)s > 0 OR %(updated)s > 0
                 )
-                RETURNING id
+                RETURNING cardinality(harvested) AS fetched
             )
-            UPDATE runs
-            SET fetched = greatest(coalesce(fetched, 0), %(fetched)s),
+            UPDATE runs r
+            SET fetched = greatest(r.fetched, progressed.fetched),
                 inserted = coalesce(inserted, 0) + %(inserted)s,
                 updated = coalesce(updated, 0) + %(updated)s,
                 counts = counts || jsonb_build_object(
                     'rewritten', coalesce((counts->>'rewritten')::bigint, 0) + %(rewritten)s)
-            WHERE id = %(run)s AND EXISTS (SELECT 1 FROM progressed)
+            FROM progressed
+            WHERE r.id = %(run)s
             """,
             {
                 "item": item_id,
                 "run": run_id,
-                "fetched": fetched,
+                "ids": paper_ids,
                 "inserted": inserted,
                 "updated": updated,
                 "rewritten": rewritten,

@@ -84,8 +84,8 @@ type Named = str | tuple[str, str | int]
 type Observer = Callable[[str, str, float, str, dict[str, int | float | str]], None]
 
 _TELEMETRY = Attribution.system("telemetry")
-# The journal constructs these labels in shared helpers from its own vocabulary.
-_JOURNAL_OPERATIONS = frozenset(
+# The gates construct these labels in shared helpers from its own vocabulary.
+_GATE_OPERATIONS = frozenset(
     (
         "journal: accept",
         "journal: account error",
@@ -96,6 +96,7 @@ _JOURNAL_OPERATIONS = frozenset(
         "journal: lookup",
         "journal: open batches",
         "journal: record",
+        "journal: retally",
         "journal: refused",
         "journal: reject",
         "journal: settle batch",
@@ -103,13 +104,25 @@ _JOURNAL_OPERATIONS = frozenset(
         "journal: start",
         "journal: unsent",
         "journal: unsent: runs",
+        "work: take",
+        "work: renew",
+        "work: take back",
+        "work: retire",
+        "work: register",
+        "work: beat",
+        "work: cancel",
+        "work: fail",
+        "work: try again",
+        "work: wait",
+        "work: end",
+        "work: give back",
     )
 )
 
 
 def _operation(name: str, site: CodeType) -> str:
     """Keep labels defined in code. For a dynamic name, use the calling function's identity."""
-    if name in _JOURNAL_OPERATIONS or name in site.co_consts:
+    if name in _GATE_OPERATIONS or name in site.co_consts:
         return name
     module = site.co_filename.rsplit("/", 1)[-1].removesuffix(".py")
     return f"{module}.{site.co_qualname}"

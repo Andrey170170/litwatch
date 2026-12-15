@@ -210,6 +210,7 @@ def test_every_unhealthy_component_says_why():
     assert {i: c["status"] for i, c in found.items()} == {
         "nightly": "degraded",
         "work": "healthy",
+        "nightly-work": "healthy",
         "pipeline": "degraded",
         "digests": "degraded",
         "provider-anthropic": "healthy",
@@ -510,6 +511,8 @@ def test_nightly_failure_stays_visible_among_older_archive_warnings():
     f = facts(datetime.now(UTC), None)
     f.incidents = [Incident(i, "fulltext", "archive", 1800) for i in range(10)]
     f.incidents.append(Incident(22, "nightly:analyse", "failures", 61))
-    reason = next(x["reason"] for x in components(f, SCHEDULED) if x["id"] == "work")
-    assert "11 warnings" in reason and "22 (nightly:analyse)" in reason
-    assert "failures" in reason and "archive" in reason and "8 more" in reason
+    warnings = {x["id"]: x["reason"] for x in components(f, SCHEDULED) if "reason" in x}
+    assert "10 warnings" in warnings["work"] and "7 more" in warnings["work"]
+    assert "archive" in warnings["work"]
+    assert "22 (nightly:analyse)" in warnings["nightly-work"]
+    assert "failures" in warnings["nightly-work"]

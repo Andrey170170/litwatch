@@ -4,6 +4,7 @@
 ALTER TABLE work_items
     ADD COLUMN progress jsonb NOT NULL DEFAULT '{}',
     ADD COLUMN progress_at timestamptz,
+    ADD COLUMN harvested text[],  -- distinct paper IDs while an intake step can resume
     ADD COLUMN queued_at timestamptz,
     ADD COLUMN eligible_at timestamptz,
     ADD COLUMN active_since timestamptz,
@@ -49,7 +50,6 @@ CREATE INDEX work_holds_released ON work_holds (resource, released_at DESC)
 CREATE FUNCTION work_deadline(w work_items) RETURNS timestamptz LANGUAGE sql STABLE AS $$
     SELECT CASE WHEN w.state = 'running' THEN CASE
         WHEN w.provider_until IS NOT NULL THEN w.provider_until
-        WHEN w.kind = 'links' THEN w.started_at + interval '30 minutes'
         WHEN w.kind IN ('deep','command:deep') THEN (
             SELECT max(f.lease_until) FROM fulltext_passes f
             WHERE f.kind = 'deep' AND f.state = 'running'
@@ -63,9 +63,18 @@ $$;
 CREATE FUNCTION work_stalled(w work_items, observed timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT CASE WHEN w.state = 'running' AND
         greatest(coalesce(w.active_since, w.started_at), w.progress_at) <= observed - interval '15 minutes'
-        THEN coalesce(work_deadline(w) + CASE WHEN w.provider_until IS NOT NULL
+        THEN coalesce(work_deadline(w) + CASE WHEN w.provider_until IS NOT NULL AND w.kind <> 'links'
             THEN interval '30 minutes' ELSE interval '0' END <= observed, true)
         ELSE false END
+$$;
+
+CREATE INDEX runs_work ON runs(work_id,id) WHERE work_id IS NOT NULL;
+
+-- An archive-only streak has a separate grace period for repeated checks.
+CREATE FUNCTION work_failure(w work_items, observed timestamptz) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN w.consecutive_failures >= 2 AND w.archive_since = w.failure_since THEN
+                CASE WHEN w.archive_since <= observed - interval '30 minutes' THEN 'archive' END
+           WHEN w.consecutive_failures >= 3 THEN 'failures' END
 $$;
 
 -- Observe transitions under the queue's own claim checks. This also covers commands
@@ -77,6 +86,9 @@ DECLARE
     queued timestamptz;
     freed text;
 BEGIN
+    IF NEW.state = 'ended' THEN
+        NEW.harvested := NULL;
+    END IF;
     IF NEW.state = 'running' AND OLD.state = 'pending' THEN
         IF NEW.recorded_attempts > OLD.recorded_attempts THEN
             queued := CASE WHEN OLD.attempts = 0 THEN OLD.submitted_at ELSE OLD.queued_at END;
@@ -143,7 +155,7 @@ BEGIN
     IF NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
         OR NEW.outcome = 'done' OR NEW.attempt_outcome = 'turn'
         OR (NEW.attempt_outcome = 'wait' AND NEW.wait_reason IN ('turn', 'poll', 'schedule')) THEN
-        IF OLD.consecutive_failures > 0
+        IF work_failure(OLD, at_time) IS NOT NULL
             OR (OLD.state = 'running' AND OLD.started_at >= OLD.eligible_at + interval '5 minutes'
                 AND (OLD.recovered_at IS NULL OR OLD.recovered_at < OLD.started_at))
             OR work_stalled(OLD, at_time) THEN

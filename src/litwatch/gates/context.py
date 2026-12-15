@@ -35,13 +35,13 @@ class Work:
     # Each caller of a shared flight can be waiting on a different claim.
     waits: set[Callable[[], datetime | None]] = field(default_factory=set, compare=False)
 
-    def batch_deadline(self) -> datetime | None:
+    def provider_deadline(self) -> datetime | None:
         return max((at for wait in self.waits if (at := wait()) is not None), default=None)
 
 
 @contextmanager
-def batch_wait(deadline: Callable[[], datetime | None]) -> Generator[None]:
-    """Expose actual batch waits to this claim's next renewal, including a shared flight."""
+def provider_wait(deadline: Callable[[], datetime | None]) -> Generator[None]:
+    """Expose actual provider waits to this claim's next renewal, including a shared flight."""
     work = current_work()
     if work is None:
         yield

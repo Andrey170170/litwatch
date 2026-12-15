@@ -955,7 +955,8 @@ async def renew(
         """
         UPDATE work_items SET lease_until = %(now)s::timestamptz + %(lease)s,
             active_since = CASE WHEN %(until)s::timestamptz IS NULL
-                AND provider_until + interval '30 minutes' > %(now)s
+                AND provider_until + CASE WHEN kind='links' THEN interval '0'
+                    ELSE interval '30 minutes' END > %(now)s
                 THEN %(now)s ELSE active_since END,
             provider_until = %(until)s
         WHERE id = %(item)s
@@ -1322,9 +1323,9 @@ async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> N
             INSERT INTO work_results (work_id, body) VALUES (%s, %s) RETURNING work_id
         )
         UPDATE work_items SET progress_at = clock_timestamp() FROM written
-         WHERE id = written.work_id
+         WHERE id = written.work_id AND %s
         """,
-        (item.id, Jsonb(_result(body))),
+        (item.id, Jsonb(_result(body)), "failed" not in body),
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 

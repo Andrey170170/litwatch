@@ -30,6 +30,7 @@ from litwatch.core.classification import Thresholds, rules_version
 from litwatch.core.fulltext import LEASE, RECONCILE_LOOKBACK
 from litwatch.core.taxonomy import judging_version
 from litwatch.feedback import word
+from litwatch.gates.context import current_work
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.intake.collect import missed
 from litwatch.integrations import archive as archive_integration
@@ -45,6 +46,7 @@ from litwatch.store import verdicts as verdicts_store
 from litwatch.store import work as queue
 
 log = logging.getLogger(__name__)
+_PASS_PROGRESS_CHUNK = 100  # open pass items checked between progress writes
 
 
 async def timed(run: ModelRun, service: Awaitable[dict[str, Any] | None]) -> dict[str, Any]:
@@ -525,26 +527,36 @@ async def text_passes(
     revision), so a trigger missed costs at most a night (pipeline.md, sections 6 and 8), and
     every open pass given an item; then, once for the night, the failed passes with fewer than
     `FAILED_RUNS` failed runs made ready, and how many papers were reconciled and passes retried
-    counted on the night's run as that commits (`store.fulltext.night_swept`). The passes
-    themselves are the passes lane's queue work, worked by their items (`fulltext.worker`);
-    with no archive (`archived`) none is, and they wait. Its other counts are on `run`."""
+    counted on the night's run and the step as that commits (`store.fulltext.night_swept`).
+    The passes themselves are the passes lane's queue work, worked by their items
+    (`fulltext.worker`); with no archive (`archived`) none is, and they wait.
+    Its other counts are on `run`."""
     if job is not None:
         if archive is None:
             return Counter()
         return await fulltext.work(db, config, archive, run=run, job=job, limit=limit)
     assert night is not None  # a step's scope is a night or a re-run
+    work = current_work()
+    step_id = work.item.id if work is not None and work.item.parent == night else None
     async with db.write("take back text passes", taxonomy="shared") as unit:
         await fulltext_store.take_back(unit, LEASE, run.run_id)
     async with db.read("reconcile text passes") as unit:
         reconciled = await fulltext_store.candidates(unit, RECONCILE_LOOKBACK)
-    await word.settle_all(db, reconciled, cause=Cause.VERDICT, rules=word.rules(config))
+    await word.settle_all(
+        db, reconciled, cause=Cause.VERDICT, rules=word.rules(config),
+        on_chunk=night_progress.record_progress,
+    )  # fmt: skip
     async with db.read("text passes: open") as unit:
         found = await fulltext_store.open_ids(unit)
-    for pass_id in found:  # each in a unit of its own, as a sweep does
+    for checked, pass_id in enumerate(found, 1):  # each in a unit of its own
         async with db.write("text passes: items") as unit:
             await fulltext_store.submit_open(unit, pass_id)
+            if checked % _PASS_PROGRESS_CHUNK == 0 or checked == len(found):
+                night_progress.record_progress(unit)
     async with db.write("text passes: retry", taxonomy="shared") as unit:
-        await fulltext_store.night_swept(unit, night, reconciled=len(reconciled), runs=FAILED_RUNS)
+        await fulltext_store.night_swept(
+            unit, night, reconciled=len(reconciled), runs=FAILED_RUNS, step_id=step_id
+        )
     if not archived:
         log.warning("no archive configured: full-text passes wait")
     return Counter()

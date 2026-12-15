@@ -244,13 +244,14 @@ the provider keys, the archive's token; the archive's URL is `LITWATCH_ARCHIVE_U
 format (the `homelab_job_*` family for the nightly and publications jobs, read from the run records, and litwatch's
 own gauges) and `/status` as a `homelab.status/v1` document (the nightly, the pipeline, digests, each integration,
 each model provider, the archive, deep, the budget, the MCP server), for a monitoring system on an internal network.
-The [A4](../architecture/a4-telemetry.md#health-and-history) components `work` and `database`
+The [A4](../architecture/a4-telemetry.md#health-and-history) components `work`, `nightly-work` and `database`
 report operational degradation before the night ends. Keep raw captures off this port.
 
 - `litwatch_work_incidents` counts open items by reason. Warn on the third consecutive operational
   failure, 30 minutes of unsuccessful archive checks, five minutes waiting while eligible or 15 minutes
   running without evidence of progress or a justified wait. Scheduled waits, holds and normal polls
-  stay quiet. A heartbeat alone cannot clear an incident.
+  stay quiet. A heartbeat alone cannot clear an incident. The nightly parent and steps have their
+  own `nightly-work` status, separate from other work.
 - `litwatch_database_waiters` and `litwatch_database_stage_oldest_seconds` separate bounded admission,
   share and checkout. `litwatch_database_oldest_wait_seconds` tracks continuous wait across stages.
   A five-second wait degrades the component. A separate slow unit warning starts after checkout.

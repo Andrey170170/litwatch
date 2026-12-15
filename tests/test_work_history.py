@@ -289,7 +289,7 @@ async def test_legacy_gaps_and_expired_claims_leave_the_summary(conn: Session, d
     original = await in_read(conn, records.history, item.id)
     assert original is not None and "secret" not in repr(original)
     assert original.missing == 1 and original.expired == 0 and original.attempts == 4
-    assert original.failures == 2 and original.recovered_at is not None
+    assert original.failures == 2 and original.recovered_at is None
     await conn.execute("""
         UPDATE work_attempts SET ended_at = now() - interval '30 days' WHERE attempt < 4
     """)
@@ -337,7 +337,7 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
                 "work_attempts_freed",
             ),
         ),
-        (records._RETAINED, (1,), ("work_attempts_pkey",)),
+        (records._RETAINED, (1, 10, 100), ("work_attempts_pkey",)),
         (records._EXPIRE, (500,), ("work_attempts_ended",)),
     ]:
         rows = await (
@@ -367,3 +367,37 @@ async def test_only_ending_a_valid_wait_restarts_the_stall_clock(conn: Session, 
         assert bool(await in_read(conn, records.incidents)) == stalled
         history = await in_read(conn, records.history, claim.id)
         assert history and not history.recovered_at and history.consecutive_failures == 2
+
+
+async def test_recording_a_terminal_failure_is_not_a_recovery(conn: Session, db):
+    item = await in_write(conn, queue.submit, work.RECHECK, "test")
+    gate = WorkGate(db)
+    for _ in range(3):
+        claim = await take(gate, [item.kind])
+        assert claim and await in_write(conn, queue.again, claim, reason="provider", failed=True)
+    claim = await take(gate, [item.kind])
+    assert claim
+    await in_write(conn, queue.put_result, claim, {"failed": "Deep job failed"})
+    await failures(conn, item)
+    assert await in_write(conn, queue.end, claim, Outcome.FAILED)
+    record = await in_read(conn, records.history, item.id)
+    assert record and record.recovered_at is None and record.failures == 4
+
+
+async def test_item_history_links_all_runs_and_pages_only_retained_attempts(conn: Session, db):
+    item = await in_write(conn, queue.submit, work.RECHECK, "example")
+    gate = WorkGate(db)
+    for _ in range(4):
+        claim = await take(gate, [item.kind])
+        assert claim
+        await in_write(conn, queue.again, claim, reason="poll")
+    await conn.execute(
+        "INSERT INTO runs(kind,work_id) VALUES ('publications',%s),('publications',%s)",
+        (item.id, item.id),
+    )
+    record = await in_read(conn, records.history, item.id, limit=2)
+    assert record and len(record.run_ids) == 2 and record.run_id == record.run_ids[-1]
+    assert [a.attempt for a in record.details] == [3, 4] and record.omitted == 2
+    earlier = await in_read(conn, records.history, item.id, limit=2, before_attempt=3)
+    assert earlier and earlier.missing == earlier.expired == 0
+    assert [a.attempt for a in earlier.details] == [1, 2]

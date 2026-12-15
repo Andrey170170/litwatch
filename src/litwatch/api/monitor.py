@@ -432,21 +432,22 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     else:
         out.append(_component("nightly", "healthy", None, now))
 
-    reason = None
-    if f.incidents:
-        warnings = sorted(
-            f.incidents,
-            key=lambda i: (
-                i.kind not in NIGHTLIES and not i.kind.startswith("nightly:"),
-                i.code != "failures",
-            ),
-        )
-        sample = ", ".join(
-            f"item {i.work_id} ({i.kind}) {i.code} for {i.age:.0f}s" for i in warnings[:3]
-        )
-        remaining = f", {len(warnings) - 3} more" if len(warnings) > 3 else ""
-        reason = f"{len(warnings)} warnings, expected none. {sample}{remaining}"
-    out.append(_component("work", "degraded" if reason else "healthy", reason, now))
+    # Vergil detects newly failing component IDs. A chronic archive failure
+    # must not hide the start of a nightly incident.
+    groups: dict[str, list[Incident]] = {"work": [], "nightly-work": []}
+    for i in f.incidents:
+        night = i.kind in NIGHTLIES or i.kind.startswith("nightly:")
+        groups["nightly-work" if night else "work"].append(i)
+    for name, warnings in groups.items():
+        reason = None
+        if warnings:
+            warnings.sort(key=lambda i: i.code != "failures")
+            sample = ", ".join(
+                f"item {i.work_id} ({i.kind}) {i.code} for {i.age:.0f}s" for i in warnings[:3]
+            )
+            remaining = f", {len(warnings) - 3} more" if len(warnings) > 3 else ""
+            reason = f"{len(warnings)} warnings, expected none. {sample}{remaining}"
+        out.append(_component(name, "degraded" if reason else "healthy", reason, now))
     out.append(_pipeline(f.night, now))
     failed = s["digests_failed"]
     out.append(

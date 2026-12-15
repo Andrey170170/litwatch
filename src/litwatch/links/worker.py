@@ -43,9 +43,10 @@ from litwatch.core.fulltext import TEXT_WAIT
 from litwatch.core.links import RECHECK_EVERY, ReleaseLink, rechecked_again
 from litwatch.core.privacy import deep_failure
 from litwatch.core.work import WorkItem
+from litwatch.gates.context import provider_wait
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Done, Later, TerminalError
-from litwatch.integrations.deep import Deep, Found, RejectedError, find_input
+from litwatch.integrations.deep import FIND_WAIT, Deep, Found, RejectedError, find_input
 from litwatch.links import adapter
 from litwatch.store import links as store
 from litwatch.store import papers as papers_store
@@ -97,7 +98,9 @@ class FindWorker:
             if isinstance(started, Done | Later):
                 return started
             if isinstance(started, str):
-                started = await self.deep.client.follow_find(started)
+                until = datetime.now(UTC) + FIND_WAIT
+                with provider_wait(lambda: until):
+                    started = await self.deep.client.follow_find(started)
             found = started
         except httpx.HTTPError as exc:  # asked again by its key, it is the same find
             log.warning("find links %s: the deep service: %s", paper_id, exc)
