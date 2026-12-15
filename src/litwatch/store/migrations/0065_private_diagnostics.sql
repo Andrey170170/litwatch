@@ -150,7 +150,7 @@ BEGIN
             FOR link IN SELECT m[1] FROM regexp_matches(message,
                     $re$(?x)
                     (?: https?(?:://|%(?:25)*3a%(?:25)*2f) | //
-                      | (?<![^\s<>"'(])[^\s<>"]*(?:[?&]|%(?:25)*(?:3f|26)) )
+                      | (?:(?<![^\s<>"'(])[^\s<>"(]*)?(?:[?&]|%(?:25)*(?:3f|26)) )
                     [^\s<>"]+(?<![.,;!?)\]'])
                     $re$, 'gi') AS m
                     WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP

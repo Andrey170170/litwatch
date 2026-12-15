@@ -478,7 +478,10 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     }
     relative = NOTE | {"note": f"See //cdn.example/file?sig={SECRET} or ../file?key={SECRET} now."}
     credentials = NOTE | {"note": f"Access via //user:{SECRET}@cdn.example/file was denied."}
-    original = {"process_notes": [note, private, relative, credentials]}
+    labelled = NOTE | {
+        "note": f"Could not verify [OpenWebText](https://cdn.example/f?sig={SECRET}) for overlap."
+    }
+    original = {"process_notes": [note, private, relative, credentials, labelled]}
     await in_write(
         conn,
         integrations.put_card,
@@ -509,3 +512,6 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
         "See [private detail withheld] or [private detail withheld] now."
     )
     assert after["process_notes"][3]["note"] == "Access via [private detail withheld] was denied."
+    assert after["process_notes"][4]["note"] == (
+        "Could not verify [OpenWebText]([private detail withheld]) for overlap."
+    )
