@@ -30,6 +30,8 @@ CREATE TABLE work_attempts (
     admitted_after text,
     started_at timestamptz NOT NULL,
     batch_until timestamptz,
+    provider_until timestamptz,  -- last deadline observed by a renewal
+    run_id bigint,              -- the run linked during this claim
     ended_at timestamptz,
     outcome text,
     reason text,
@@ -85,7 +87,7 @@ DECLARE
     at_time timestamptz := clock_timestamp();
     queued timestamptz;
     freed text;
-    scan_only boolean;
+    resolves boolean;
 BEGIN
     IF NEW.state = 'ended' THEN
         NEW.harvested := NULL;
@@ -105,6 +107,12 @@ BEGIN
         NEW.wait_reason := NULL;
         NEW.attempt_outcome := NULL;
         RETURN NEW;
+    END IF;
+
+    IF NEW.state = 'running' AND NEW.provider_until IS NOT NULL
+       AND NEW.provider_until IS DISTINCT FROM OLD.provider_until THEN
+        UPDATE work_attempts SET provider_until = NEW.provider_until
+        WHERE work_id = NEW.id AND attempt = NEW.attempts AND ended_at IS NULL;
     END IF;
 
     IF OLD.state = 'running' AND NEW.state <> 'running' THEN
@@ -128,7 +136,7 @@ BEGIN
             UPDATE work_holds SET released_at = at_time WHERE item_id = NEW.id;
         END IF;
         UPDATE work_attempts SET ended_at = at_time, outcome = NEW.attempt_outcome,
-            reason = NEW.wait_reason, freed_lane = freed,
+            reason = NEW.wait_reason, freed_lane = freed, run_id = OLD.run_id,
             next_at = CASE WHEN NEW.state = 'pending' THEN NEW.not_before END
         WHERE work_id = NEW.id AND attempt = OLD.attempts AND ended_at IS NULL;
         IF FOUND THEN
@@ -156,20 +164,21 @@ BEGIN
     IF NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
         OR NEW.outcome = 'done' OR NEW.attempt_outcome = 'turn'
         OR (NEW.attempt_outcome = 'wait' AND NEW.wait_reason IN ('turn', 'poll', 'schedule')) THEN
-        -- A repeated scan ends a stall, but does not prove that the retry sweep
-        -- succeeded. Only a new tally or completion resolves its failure streak.
-        scan_only := NEW.kind = 'nightly:passes' AND NEW.state = 'running'
-                     AND NEW.progress IS NOT DISTINCT FROM OLD.progress;
+        -- A result proves activity, but the attempt can still fail. Count
+        -- consecutive failed attempts until success or a live alarm is
+        -- resolved by fresh results. A repeated pass scan only ends a stall.
+        resolves := NEW.state <> 'running';
         IF work_failure(OLD, at_time) IS NOT NULL THEN
-            IF NOT scan_only THEN
+            IF resolves OR NEW.kind <> 'nightly:passes' OR NEW.progress IS DISTINCT FROM OLD.progress THEN
                 NEW.recovered_at := at_time;
+                resolves := true;
             END IF;
         ELSIF (OLD.state = 'running' AND OLD.started_at >= OLD.eligible_at + interval '5 minutes'
                 AND (OLD.recovered_at IS NULL OR OLD.recovered_at < OLD.started_at))
             OR work_stalled(OLD, at_time) THEN
             NEW.recovered_at := at_time;
         END IF;
-        IF NOT scan_only THEN
+        IF resolves THEN
             NEW.consecutive_failures := 0;
             NEW.failure_since := NULL;
             NEW.archive_since := NULL;
@@ -178,5 +187,5 @@ BEGIN
     RETURN NEW;
 END $$;
 
-CREATE TRIGGER work_transition BEFORE UPDATE OF state, progress_at ON work_items
+CREATE TRIGGER work_transition BEFORE UPDATE OF state, progress_at, provider_until ON work_items
     FOR EACH ROW EXECUTE FUNCTION work_transition();

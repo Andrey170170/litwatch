@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -154,16 +154,26 @@ async def facts(
 ) -> Facts:
     """What the monitor reports: the database's facts in one read unit, then the archive's and
     the Deep service's answers to their probes, asked with no unit open."""
+    found = await _snapshot(db, config, integrations)
+    return await _probed(found, integrations, archive)
+
+
+async def _snapshot(db: DatabaseGate, config: Config, integrations: list[Integration]) -> Facts:
     now = datetime.now(UTC)
     async with asyncio.timeout(DATABASE_SECONDS), db.read("monitor") as conn:
-        found = await _read(conn, now, config, integrations)
+        return await _read(conn, now, config, integrations)
+
+
+async def _probed(
+    found: Facts, integrations: list[Integration], archive: ArchiveClient | None
+) -> Facts:
     probes = {}
     if archive is not None:
         probes["archive"] = archive.indexed()
     for deep in (i for i in integrations if isinstance(i, Deep)):
         probes["deep"] = deep.client.health()
     answers = dict(zip(probes, await asyncio.gather(*map(_probe, probes.values())), strict=True))
-    found.probes = {name: error for name, (error, _) in answers.items()}
+    found = replace(found, probes={name: error for name, (error, _) in answers.items()})
     if "deep" in answers and answers["deep"][0] is None:
         found.signin = (answers["deep"][1] or {}).get("auth") or {}
     return found
@@ -628,14 +638,12 @@ def create_monitor(app: FastAPI) -> FastAPI:
         nonlocal reading_facts
         st = app.state
         if reading_facts is None:
-            reading_facts = asyncio.create_task(
-                facts(st.db, st.config, st.integrations, st.archive)
-            )
+            reading_facts = asyncio.create_task(_snapshot(st.db, st.config, st.integrations))
             reading_facts.add_done_callback(finished)
         task = reading_facts
         if task.cancelling():
             return None
-        done, _ = await asyncio.wait({task}, timeout=DATABASE_SECONDS + PROBE_SECONDS)
+        done, _ = await asyncio.wait({task}, timeout=DATABASE_SECONDS)
         if not done:
             if not task.cancelling():
                 task.cancel()
@@ -646,6 +654,7 @@ def create_monitor(app: FastAPI) -> FastAPI:
             found = task.result()
         except (TimeoutError, PoolTimeoutError, psycopg.OperationalError):
             return None
+        found = await _probed(found, st.integrations, st.archive)
         found.mcp = st.mcp_calls
         return found
 

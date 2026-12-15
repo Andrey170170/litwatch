@@ -387,6 +387,8 @@ async def test_two_processes_claiming_for_one_admission_get_one(conn: Session, d
     gate = WorkGate(db)
     await submit(db, "deliver", "webhook:1", holds="deliver:webhook")
     await submit(db, "deliver", "webhook:2", holds="deliver:webhook")
+    waits = []
+    db.observe = lambda gate, op, duration, outcome, detail: waits.append(detail["lock_ms"])
     async with other.transaction():
         # Another process's claim, made and not yet committed.
         mine = await queue.take(staged(other), ["deliver"], LONG)
@@ -395,6 +397,7 @@ async def test_two_processes_claiming_for_one_admission_get_one(conn: Session, d
         await until(lambda: waiting_on_a_lock(conn, CLAIM_LOCK), "the peer waits")
     async with asyncio.timeout(WAIT):
         assert await peer is None
+    assert waits and max(waits) > 0
     running = await (
         await conn.execute("SELECT key FROM work_items WHERE state = 'running'")
     ).fetchall()

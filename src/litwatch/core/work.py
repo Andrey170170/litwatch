@@ -441,6 +441,7 @@ class Attempt:
     admitted_after: str | None
     started_at: datetime
     batch_until: datetime | None
+    provider_until: datetime | None
     ended_at: datetime | None
     outcome: str | None
     reason: str | None

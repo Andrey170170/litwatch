@@ -206,7 +206,7 @@ failure). Put only safe summaries and capture IDs in `work_results.body` and `wo
 
 For the rest of A4, fix realistic credential exposures, external disclosures, data corruption and
 billing errors in the stage that finds them. Record narrow redaction edge cases for the
-[post-rework security review](../backlog.md#after-the-rework). The owner accepted the two logging
+[post-rework security review](../backlog.md#privacy-and-security-audit). The owner accepted the two logging
 limitations recorded there when P1 shipped.
 
 ### R4. A preview changes production
@@ -272,6 +272,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   failures and pending decisions first, then recent activity. Keep polling visible active work every ten
   seconds. Recheck eligibility in the owning service before Retry, Cancel or Run now. Show omitted steps,
   withheld digests and waits distinctly. Keep inspection available even without an action.
+  In P3, reconcile Process job counts across interrupted chunks. A classification or analysis can
+  commit before the chunk reports totals. Check that a restart counts it once even when the
+  resumed chunk skips that paper's completed steps.
 - **Model evidence** records role, provider, model, paper when applicable, timing, tokens, charge and the
   reason a call missed batching. Follow a reused answer to its original send. An unknown charge remains
   unknown. Count `ping` charges in actual spend and exclude them from role-cost estimates. If a role has
@@ -453,7 +456,9 @@ A P1 writer releasing a recorded P2 claim without classifying it leaves an inter
 include a clean shutdown, a service outage or a period of P1 operation.
 
 Use `litwatch work history ID` after re-upgrade. Claims by an older writer count as missing.
-Expired details count separately. A claim recovered after a hard stop is interrupted at the time
+Expired details count separately. A P1 claim has no attempt record to date a lane release.
+A queue warning immediately after re-upgrade can include time spent waiting for that lane.
+A claim recovered after a hard stop is interrupted at the time
 the service detected it. Its cause and the exact extent of any gap in buffered detail can be unknown.
 For an interrupted P1 nightly, P2 can recover at least the judging successes proved by stored
 judgments. P1 left insufficient evidence to restore every lost failure, harvest or digest count.

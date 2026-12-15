@@ -81,7 +81,7 @@ async def incidents(unit: ReadUnit) -> list[Incident]:
 
 _RETAINED = """
 SELECT attempt, queued_at, due_at, eligible_at, admitted_after, started_at, batch_until,
-       ended_at, outcome, reason, next_at
+       provider_until, ended_at, outcome, reason, next_at
 FROM work_attempts WHERE work_id = %s
 AND (ended_at IS NULL OR ended_at > now() - interval '30 days')
 AND attempt < %s
@@ -106,7 +106,10 @@ async def history(
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
                    w.failures, w.interruptions, w.queue_seconds, w.running_seconds,
                    w.recorded_attempts,
-                   ARRAY(SELECT r.id FROM runs r WHERE r.work_id=w.id ORDER BY r.id) AS run_ids,
+                   ARRAY(SELECT r.id FROM runs r WHERE r.work_id=w.id
+                         UNION SELECT a.run_id FROM work_attempts a
+                         WHERE a.work_id=w.id AND a.run_id IS NOT NULL
+                         ORDER BY 1) AS run_ids,
                    (SELECT count(*) FROM work_attempts a WHERE a.work_id=w.id
                      AND (a.ended_at IS NULL OR a.ended_at>now()-interval '30 days')) AS available
             FROM work_items w WHERE w.id = %s

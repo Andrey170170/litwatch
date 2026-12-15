@@ -876,7 +876,7 @@ async def take(
     (`_batched`, D2), which its lease carries (`batch_until`): decided once, as it is admitted, and
     read by its Worker; an item taken back once its lease lapsed keeps it."""
     params = {**_serving(kinds, keys), "lease": lease}
-    await unit.execute("SELECT 1 FROM work_claims FOR UPDATE")
+    await unit.lock_row("SELECT 1 FROM work_claims FOR UPDATE")
     passed: list[int] = []
     while True:
         found = await (
@@ -938,7 +938,7 @@ async def _held(
     `live`: when it does, the clock's reading (`at`), whether the item was resubmitted and as
     which class (`wanted_class`), its parent and whether it runs in turns; None when it does
     not."""
-    await unit.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
+    await unit.lock_row(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
     row = await (
         await unit.execute(
             "SELECT c.at, w.resubmitted, w.wanted_class, w.cancel_asked, w.parent_id, w.turns, "

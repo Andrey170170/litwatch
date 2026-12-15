@@ -369,6 +369,10 @@ class WriteUnit(ReadUnit):
         finally:
             timing.lock_ms += (monotonic() - started) * 1000
 
+    async def lock_row(self, query: Query, params: Params | None = None) -> None:
+        """Time a statement whose only purpose is to acquire a row lock."""
+        await self._locking(self.execute(query, params))
+
     def at_commit(self, key: Hashable, write: Callable[[], Awaitable[None]]) -> None:
         """Make `write` the unit's last, run as the block ends without error, just before the
         commit: once for `key`, however often it is asked for. For a write to a row many units

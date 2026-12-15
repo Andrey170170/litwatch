@@ -48,7 +48,7 @@ from litwatch.jobs.context import ModelRun, model_run
 from litwatch.llm import CallError, Gateway, ModelGate
 from litwatch.llm.batches import DRAIN
 from litwatch.store import fulltext as store_
-from litwatch.store import outbox
+from litwatch.store import night_progress, outbox
 from litwatch.store import papers as papers_store
 from litwatch.store import settle as settle_store
 from litwatch.store.fulltext import Claimed
@@ -188,6 +188,7 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
         )
     else:
         await _add(unit, c, a, read)
+        night_progress.record_progress(unit)
     return True
 
 

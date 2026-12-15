@@ -1632,3 +1632,24 @@ def test_a_pass_sends_latex_without_its_bibliography_and_pdf_text_as_read():
 def test_a_text_without_a_bibliography_is_sent_as_read():
     for source in ("latex", "pdf"):
         assert trim.without_references(BODY, source) == BODY
+
+
+async def test_fulltext_command_advances_on_a_saved_brief_before_the_round_report(
+    db: Session, gate
+):
+    from litwatch.core.work import command
+    from litwatch.gates.context import Work, working
+    from litwatch.store import work_history
+    from tests.working import take
+
+    await graded(db, "related")
+    item = await in_write(db, work_store.submit, command("fulltext"), "cli")
+    claim = await take(WorkGate(gate), [item.kind])
+    assert claim
+    with working(Work(claim)):
+        counts = await fulltext.work(
+            gate, CONFIG, archive(ready(FakeArchive())), models=Writer().gate(CONFIG)
+        )
+    assert counts["briefs_written"] == 1
+    record = await in_read(db, work_history.history, item.id)
+    assert record and record.progress_at

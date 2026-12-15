@@ -399,7 +399,12 @@ interrupted sessions and time between recordings (`previous_end` to `started_at`
 can include downtime or an older writer. The number of observations lost then is unknown.
 A dropped observation also leaves the hourly totals incomplete. When the buffer fills, debug
 successes go first, so the apparent failure rate can be high. Check for gaps before comparing rates.
-Provider waits appear at the next lease renewal, normally within one minute.
+Hourly losses use the UTC hour when the recorder reports them. A database outage can delay
+this report past the hour in which observations were dropped.
+Provider waits appear at the next lease renewal, normally within one minute. An attempt retains
+the last observed provider deadline in `provider_until` even after the wait ends. The deadline
+does not measure time spent waiting. A shared run linked by an earlier attempt stays in
+`run_ids` while that attempt is retained.
 
 Logs are one JSON object per line (`docker compose logs litwatch`); `LITWATCH_LOG_FORMAT=text` in the environment
 gives plain lines.

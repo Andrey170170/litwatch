@@ -421,3 +421,40 @@ async def test_first_flush_repairs_a_missed_session_marker(db: DatabaseGate, mon
         pass
     async with db.read("gaps") as unit:
         assert failed and any(g["interrupted"] for g in await telemetry.gaps(unit, 10))
+
+
+async def test_status_reads_new_failures_while_an_earlier_probe_is_pending(db: DatabaseGate):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Archive:
+        async def indexed(self):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+
+    async with (
+        served(db, Config()) as app,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_monitor(app)), base_url="http://monitor"
+        ) as c,
+    ):
+        app.state.archive = Archive()
+        first = asyncio.create_task(c.get("/metrics"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            async with db.write("test: a new failure") as unit:
+                item = await work.submit(
+                    unit, classes.RECHECK, "during probe", not_before=classes.NEVER
+                )
+                await unit.execute(
+                    "UPDATE work_items SET consecutive_failures=3, failure_since=now() WHERE id=%s",
+                    (item.id,),
+                )
+            status = (await c.get("/status")).json()
+            assert any(
+                x["id"] == "work" and x["status"] == "degraded" for x in status["components"]
+            )
+        finally:
+            release.set()
+            await first
+            app.state.archive = None

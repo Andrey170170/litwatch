@@ -510,3 +510,47 @@ async def test_a_new_batch_window_only_releases_a_lane_blocked_pass(conn: Sessio
     history = await in_read(conn, records.history, due.id)
     assert history and (history.recovered_at is None) == full
     assert (history.details[0].eligible_at == now) == full
+
+
+async def test_three_failed_attempts_still_warn_after_partial_results(conn: Session, db):
+    gate = WorkGate(db)
+    item = await in_write(conn, queue.submit, work.step("analyse"), "partial")
+    for count in range(1, 4):
+        claim = await take(gate, [item.kind])
+        assert claim
+        await conn.execute(
+            "UPDATE work_items SET progress_at=clock_timestamp(), "
+            "progress=jsonb_build_object('analysed',%s::int) WHERE id=%s",
+            (count, item.id),
+        )
+        assert await in_write(conn, queue.again, claim, reason="pool_timeout", failed=True)
+    await failures(conn, item)
+    record = await in_read(conn, records.history, item.id)
+    assert record and record.progress == {"analysed": 3}
+
+
+async def test_restarted_chunk_keeps_shared_run_and_observed_wait(conn: Session, db):
+    from litwatch.store import runs
+
+    gate = WorkGate(db)
+    item = await in_write(conn, queue.submit, work.job("rerun"), "42")
+    previous = await in_write(conn, runs.start, "job")
+    claim = await take(gate, [item.kind])
+    assert claim
+    await in_write(conn, queue.link_run, claim, previous)
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    assert await gate.renew(claim, provider_until=deadline)
+    assert await gate.renew(claim)
+    await conn.execute("UPDATE work_items SET lease_until=now()-interval '1 second'")
+    await gate.take_back([item.kind])
+    retried = await take(gate, [item.kind])
+    assert retried
+    with working(Work(retried)):
+        async with db.write("open replacement run") as unit:
+            current = await runs.start(unit, "job")
+            await queue.link_run(unit, retried, current)
+    assert await in_write(conn, queue.end, retried, Outcome.DONE)
+    record = await in_read(conn, records.history, item.id)
+    assert record and record.run_id == current and record.run_ids == (previous, current)
+    assert record.deadline is None and record.details[0].provider_until == deadline
+    assert record.details[1].provider_until is None
