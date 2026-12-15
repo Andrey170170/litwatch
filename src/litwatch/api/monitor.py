@@ -13,22 +13,26 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import psycopg
 from croniter import croniter
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
 from litwatch import events
 from litwatch.api.deps import Attributed, budget_lines
+from litwatch.api.recorder import PRESSURE_MS
 from litwatch.archive import ArchiveClient
 from litwatch.config import ROLES, Config, secret
 from litwatch.core import FAILED_RUNS
 from litwatch.core.budget import Spend
 from litwatch.core.privacy import diagnostic
+from litwatch.core.work import Incident
 from litwatch.events import Integration
-from litwatch.gates.database import DatabaseGate, ReadUnit
+from litwatch.gates.database import DatabaseGate, PoolTimeoutError, ReadUnit
+from litwatch.gates.pressure import DatabasePressure
 from litwatch.integrations.deep import Deep
 from litwatch.llm.gateway import KEYS
-from litwatch.store import calls, failures, fulltext, outbox, reading, runs
+from litwatch.store import calls, failures, fulltext, outbox, reading, runs, work_history
 from litwatch.store import integrations as integrations_store
 from litwatch.store.outbox import Cursor
 
@@ -39,6 +43,7 @@ JOBS = {"nightly": "classified", "publications": "looked_up"}
 READY_AFTER_DEADLINE = timedelta(minutes=90)
 # Probes run together, inside the ten seconds Prometheus and Vergil wait for an answer.
 PROBE_SECONDS = 3.0
+DATABASE_SECONDS = 3.0
 # A lag past this many events, on an integration that is not failing, is worth a look.
 LAG_DEGRADED = 500
 # Many papers stopped at once: at one step in one night, more than this many, or this share of
@@ -137,6 +142,7 @@ class Facts:
     signin: dict[str, Any] | None = None  # the Deep service's, as its health check reported it
     deep_failure: dict[str, Any] | None = None  # `integrations.service_failure`
     unkeyed: dict[str, str] = field(default_factory=dict)  # provider: why it has no key
+    incidents: list[Incident] = field(default_factory=list)
     mcp: McpCalls | None = None  # while /mcp is served
 
 
@@ -149,7 +155,7 @@ async def facts(
     """What the monitor reports: the database's facts in one read unit, then the archive's and
     the Deep service's answers to their probes, asked with no unit open."""
     now = datetime.now(UTC)
-    async with db.read("monitor") as conn:
+    async with asyncio.timeout(DATABASE_SECONDS), db.read("monitor") as conn:
         found = await _read(conn, now, config, integrations)
     probes = {}
     if archive is not None:
@@ -182,6 +188,7 @@ async def _read(
         observed=await calls.observations(conn),
         deep_failure=await integrations_store.service_failure(conn),
         unkeyed=_unkeyed(),
+        incidents=await work_history.incidents(conn),
     )
 
 
@@ -343,6 +350,12 @@ def metrics(f: Facts) -> str:
     )
     if f.mcp is not None:
         out.extend(_mcp_metrics(f.mcp))
+    by_reason = Counter(i.code for i in f.incidents)
+    gauge(
+        "litwatch_work_incidents",
+        "Current work warnings by reason.",
+        [({"reason": key}, by_reason[key]) for key in ("archive", "failures", "queued", "stalled")],
+    )
     return "\n".join(out) + "\n"
 
 
@@ -419,6 +432,14 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     else:
         out.append(_component("nightly", "healthy", None, now))
 
+    reason = None
+    if f.incidents:
+        first = f.incidents[0]
+        reason = (
+            f"{len(f.incidents)} warnings, expected none. "
+            f"Item {first.work_id} ({first.kind}) has {first.code} for {first.age:.0f}s"
+        )
+    out.append(_component("work", "degraded" if reason else "healthy", reason, now))
     out.append(_pipeline(f.night, now))
     failed = s["digests_failed"]
     out.append(
@@ -543,6 +564,41 @@ def status_document(f: Facts, config: Config) -> dict[str, Any]:
     }
 
 
+def _pressure(p: DatabasePressure, available: bool, now: datetime) -> dict[str, Any]:
+    reasons = []
+    if not available:
+        reasons.append("Database facts unavailable within the monitor deadline")
+    if p.oldest_wait_ms >= PRESSURE_MS:
+        reasons.append(
+            f"{p.waiters} waiting for connections, oldest {p.oldest_wait_ms / 1000:.1f}s, "
+            "expected under 5s"
+        )
+    return _component(
+        "database", "degraded" if reasons else "healthy", ". ".join(reasons) or None, now
+    )
+
+
+def _local_metrics(p: DatabasePressure, available: bool, dropped: int, queued: int) -> str:
+    lines = [
+        f"litwatch_monitor_database_available {int(available)}",
+        f"litwatch_telemetry_dropped_total {dropped}",
+        f"litwatch_telemetry_queued {queued}",
+        f"litwatch_database_oldest_wait_seconds {p.oldest_wait_ms / 1000}",
+    ]
+    for stage, queues in (
+        ("bounded", {"workers": p.bounded}),
+        ("share", p.share),
+        ("checkout", p.checkout),
+    ):
+        for share, queue in queues.items():
+            labels = f'{{stage="{stage}",share="{share}"}}'
+            lines.append(f"litwatch_database_waiters{labels} {queue.waiters}")
+            lines.append(
+                f"litwatch_database_stage_oldest_seconds{labels} {queue.oldest_stage_ms / 1000}"
+            )
+    return "\n".join(lines) + "\n"
+
+
 def create_monitor(app: FastAPI) -> FastAPI:
     """The monitoring app beside `app`, reading its database (through the app's gate, which
     the app's lifespan opens: the monitor runs without one of its own), configuration,
@@ -550,18 +606,39 @@ def create_monitor(app: FastAPI) -> FastAPI:
     monitor = FastAPI(title="litwatch monitoring", docs_url=None, redoc_url=None, openapi_url=None)
     monitor.add_middleware(Attributed, prefix="monitor")
 
-    async def read() -> Facts:
+    async def read() -> Facts | None:
         st = app.state
-        found = await facts(st.db, st.config, st.integrations, st.archive)
+        try:
+            found = await facts(st.db, st.config, st.integrations, st.archive)
+        except (TimeoutError, PoolTimeoutError, psycopg.OperationalError):
+            return None
         found.mcp = st.mcp_calls
         return found
 
     @monitor.get("/metrics", response_class=PlainTextResponse)
     async def get_metrics() -> PlainTextResponse:
-        return PlainTextResponse(metrics(await read()), media_type="text/plain; version=0.0.4")
+        f = await read()
+        recorder = getattr(app.state, "recorder", None)
+        local = _local_metrics(
+            app.state.db.pressure(),
+            f is not None,
+            recorder.dropped if recorder else 0,
+            recorder.queued if recorder else 0,
+        )
+        return PlainTextResponse(
+            (metrics(f) if f else "") + local, media_type="text/plain; version=0.0.4"
+        )
 
     @monitor.get("/status")
     async def get_status() -> dict[str, Any]:
-        return status_document(await read(), app.state.config)
+        f = await read()
+        now = datetime.now(UTC)
+        status = (
+            status_document(f, app.state.config)
+            if f
+            else {"schema": "homelab.status/v1", "observed_at": now.isoformat(), "components": []}
+        )
+        status["components"].append(_pressure(app.state.db.pressure(), f is not None, now))
+        return status
 
     return monitor

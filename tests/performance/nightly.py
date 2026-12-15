@@ -126,6 +126,14 @@ async def test_nightly(conn: Session, db: DatabaseGate, monkeypatch: pytest.Monk
     retained = await _bytes(conn) - before
     assert [len(keys) for keys in batch.submitted] == [size, size]
     await _verify(conn, item.id, papers)
+    gates = await (await conn.execute("SELECT DISTINCT gate FROM gate_hourly")).fetchall()
+    assert {"work", "database"} <= {row["gate"] for row in gates}
+    sessions = await (
+        await conn.execute(
+            "SELECT dropped, interrupted, ended_at IS NOT NULL AS drained FROM telemetry_sessions"
+        )
+    ).fetchall()
+    assert sessions == [{"dropped": 0, "interrupted": False, "drained": True}]
     result = {
         "benchmark": "nightly",
         "papers": size,

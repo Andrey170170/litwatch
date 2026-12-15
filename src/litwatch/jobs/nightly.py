@@ -39,17 +39,16 @@ writes or records a digest: the papers stay due for the next night's dailies, an
 night whose judging holds writes the last full week's weekly a topic has none of
 (`digests.nightly`).
 
-Its last turn closes the run with the counts summed from its steps' results, and releases the
-jobs on tonight's run (`store.jobs.release`), in the unit that ends the parent, under the
-`tonight` lock.
+Judging, intake, the text-pass sweep and digests count what commits on the run itself. Its last turn
+adds any counts still reported in the steps' results and releases the jobs on tonight's run
+(`store.jobs.release`), in the unit that ends the parent, under the `tonight` lock.
 
 Without digests (`--no-digests`) the night neither waits for the digests' passes nor writes
 digests: a window's are written by `jobs.digests.window` (the restart), which today's would
 otherwise take the papers of.
 
-A step that raises keeps what it counted (`StepWorker._kept`); a step whose process is killed
-mid-step, or whose database connection is lost as the gate settles it done, loses its counts
-(taken back, it is tried again), and a step tried again counts its `--limit` afresh."""
+A step tried again counts its `--limit` afresh. Its committed counts survive the failed try,
+and a step that raises also keeps any remaining in-memory counts (`StepWorker._kept`)."""
 
 from __future__ import annotations
 
@@ -73,7 +72,7 @@ from litwatch.llm import ModelGate
 from litwatch.llm.batches import DRAIN
 from litwatch.llm.context import spending
 from litwatch.store import jobs as jobs_store
-from litwatch.store import runs
+from litwatch.store import night_progress, runs
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import work as queue
 from litwatch.store.calls import tally
@@ -262,12 +261,19 @@ async def _cutoff(turn: Turn, config: Config, night: dict[str, Any], graded: Chi
 
 
 def _counts(children: Sequence[Child]) -> Counter[str]:
-    """What the nightly's steps counted, summed from their results."""
+    """Counts deferred to child results, including results written by an older image."""
     total: Counter[str] = Counter()
     for c in children:
         if isinstance(c.result, dict) and isinstance(c.result.get("counts"), dict):
             total.update({k: v for k, v in c.result["counts"].items() if isinstance(v, int)})
     return total
+
+
+async def _keep_counts(turn: Turn, run_id: int) -> None:
+    """Fold in deferred child results, then check interrupted legacy attempts against D8."""
+    counts = _counts(await turn.children())
+    await runs.add_counts(turn.unit, run_id, dict(counts))
+    await night_progress.reconcile_legacy(turn.unit, turn.item.id, run_id)
 
 
 async def _close(
@@ -277,12 +283,11 @@ async def _close(
     naming the steps that failed and, when the night's judging failed (`withheld`), the shares
     and that no digests were written; and release the jobs on tonight's run. Returns what the
     CLI's command shows."""
-    counts = _counts(await turn.children())
     failed = [f"{step_of(c.kind)} failed: {c.error}" for c in done if c.outcome == Outcome.FAILED]
     failed += [w for w in withheld if not w.endswith(" failed")]
     if withheld:
         failed.append("no digests written: the night's judging failed")
-    await runs.add_counts(turn.unit, run_id, dict(counts))
+    await _keep_counts(turn, run_id)
     await runs.finish(turn.unit, run_id, error="; ".join(failed) or None)
     await tally(turn.unit, run_id)
     await jobs_store.release(turn.unit)
@@ -307,8 +312,7 @@ async def cancelled(turn: Turn) -> list[dict[str, Any]]:
     if turn.run_id is None:
         await jobs_store.release(turn.unit)
         return [{"say": "cancelled before its run opened"}]
-    counts = _counts(await turn.children())
-    await runs.add_counts(turn.unit, turn.run_id, dict(counts))
+    await _keep_counts(turn, turn.run_id)
     await runs.finish(turn.unit, turn.run_id, error=CANCELLED)
     await tally(turn.unit, turn.run_id)
     await jobs_store.release(turn.unit)
@@ -321,9 +325,8 @@ async def failed(turn: Turn, error: Exception) -> None:
     with the failure and what its steps counted, and the jobs on tonight's run go, rather than
     wait for the next nightly's close."""
     if turn.run_id is not None:
-        counts = _counts(await turn.children())
         message = f"nightly failed: {type(error).__name__}: {error}"
-        await runs.add_counts(turn.unit, turn.run_id, dict(counts))
+        await _keep_counts(turn, turn.run_id)
         await runs.finish(turn.unit, turn.run_id, error=message)
         await tally(turn.unit, turn.run_id)
     await jobs_store.release(turn.unit)
@@ -421,10 +424,8 @@ class StepWorker:
             raise
 
     async def _kept(self, run: ModelRun) -> None:
-        """A step that raised (it ends failed, is tried again or was cancelled) adds what it
-        recorded to its run's counts itself, in a unit of its own, as the nightly closed its run
-        with them whatever happened: it ends with no result for the close to sum. A failure
-        here is logged, and those counts are lost, as a process killed mid-step loses them."""
+        """Keep remaining in-memory counts on a failed try without a result for the close.
+        Counts recorded by the service's transactions already live on the run."""
         counts = {k: v for k, v in run.counts.items() if isinstance(v, int)}
         if not counts:
             return
@@ -441,19 +442,23 @@ class StepWorker:
         match self.name:
             case "intake":
                 since, today = datetime.fromisoformat(night["since"]), night["today"]
-                return await steps.collect(db, config, run, since, date.fromisoformat(today))
+                return await steps.collect(
+                    db, config, run, since, date.fromisoformat(today), night_step=item.id
+                )
             case "classify":
-                await steps.classify(db, config, run, limit, judging=True)
+                await steps.classify(db, config, run, limit, night_step=item.id)
             case "analyse":
-                await steps.analyse(db, config, run, limit, judging=True)
+                await steps.analyse(db, config, run, limit, night_step=item.id)
                 await steps.retry_links(db, config)
             case "grade":
-                await steps.grade(db, config, run, limit, judging=True)
+                await steps.grade(db, config, run, limit, night_step=item.id)
             case "passes":
                 assert item.parent is not None  # a step is its nightly's child
                 await steps.text_passes(db, config, run, night=item.parent, archived=self.archived)
             case "digests":
-                await steps.write_digests(db, config, run, date.fromisoformat(night["today"]))
+                await steps.write_digests(
+                    db, config, run, date.fromisoformat(night["today"]), night_step=item.id
+                )
                 await run.gateway.settle()  # its batches, a dead run's it took over included
                 return {"waited": item.scope.get("waited")}  # the wait for its passes
         return None

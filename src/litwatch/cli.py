@@ -9,6 +9,7 @@ import math
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterator
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -35,7 +36,9 @@ from litwatch.gates.work import LEASE, conflicted, retryable
 from litwatch.jobs import commands
 from litwatch.store import papers as papers_store
 from litwatch.store import taxonomy as taxonomy_store
+from litwatch.store import telemetry
 from litwatch.store import work as queue
+from litwatch.store import work_history as history_store
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help="litwatch")
 db_app = typer.Typer(no_args_is_help=True, help="Database migrations.")
@@ -47,7 +50,9 @@ digests_app = typer.Typer(no_args_is_help=True, help="Daily and weekly digests."
 deep_app = typer.Typer(
     no_args_is_help=True, help="What Deep did: attempts, traces and process notes. Read-only."
 )
-work_app = typer.Typer(no_args_is_help=True, help="The work items commands leave to `serve`.")
+work_app = typer.Typer(
+    no_args_is_help=True, help="Inspect work, attempts, gate events and statistics."
+)
 app.add_typer(db_app, name="db")
 app.add_typer(eval_app, name="eval")
 app.add_typer(library_app, name="library")
@@ -488,6 +493,85 @@ def _follow_again(item_id: int, command: str) -> WorkItem:
         if item is None or not queue.once(item.kind):  # cut before `_follow` checked it
             raise SystemExit(f"no command's work item {item_id}") from None
         _stop(item, command, followed)
+
+
+def _inspect(name: str, read: Callable[[ReadUnit], Awaitable[Any]]) -> None:
+    """History never applies migrations or submits work."""
+
+    async def inspect(db: DatabaseGate) -> Any:
+        async with db.read(name) as unit:
+            return await read(unit)
+
+    result = _run(inspect, name=name, migrate=False)
+    typer.echo(json.dumps(result, default=str, indent=2))
+
+
+WorkUntil = Annotated[
+    datetime, typer.Option(formats=["%Y-%m-%d"], help="Exclusive end day in UTC.")
+]
+
+
+@work_app.command("events")
+def work_events(
+    gate: str | None = None,
+    work_id: int | None = None,
+    request_id: uuid.UUID | None = None,
+    since: Since | None = None,
+    until: WorkUntil | None = None,
+    limit: Annotated[int, typer.Option(min=1, max=1000)] = 100,
+) -> None:
+    """Inspect recent gate events, including slow and failed API requests. Until is exclusive."""
+    _inspect(
+        "work events",
+        lambda unit: telemetry.events(
+            unit,
+            gate=gate,
+            work_id=work_id,
+            request_id=request_id,
+            since=since.replace(tzinfo=UTC) if since else None,
+            until=until.replace(tzinfo=UTC) if until else None,
+            limit=limit,
+        ),
+    )
+
+
+@work_app.command("stats")
+def work_stats(
+    gate: str | None = None,
+    since: Since | None = None,
+    until: WorkUntil | None = None,
+    hourly: bool = False,
+) -> None:
+    """Group counts and latency by operation and outcome. UTC dates, exclusive end."""
+    _inspect(
+        "work stats",
+        lambda unit: telemetry.stats(
+            unit,
+            gate=gate,
+            since=since.replace(tzinfo=UTC) if since else None,
+            until=until.replace(tzinfo=UTC) if until else None,
+            hourly=hourly,
+        ),
+    )
+
+
+@work_app.command("gaps")
+def work_gaps(limit: Annotated[int, typer.Option(min=1, max=1000)] = 100) -> None:
+    """Show dropped events and sessions that could have lost detail on shutdown."""
+    _inspect("work gaps", lambda unit: telemetry.gaps(unit, limit))
+
+
+@work_app.command("history")
+def work_history(item_id: int) -> None:
+    """Inspect one work item's summary and attempts, including expired and missing detail."""
+
+    async def read(unit: ReadUnit) -> dict[str, Any]:
+        found = await history_store.history(unit, item_id)
+        if found is None:
+            raise SystemExit(f"no work item {item_id}")
+        return asdict(found)
+
+    _inspect("work history", read)
 
 
 @work_app.command("follow")

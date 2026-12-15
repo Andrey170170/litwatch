@@ -775,6 +775,18 @@ async def retry_asked(unit: WriteUnit, c: Claimed) -> None:
     await unit.execute("UPDATE fulltext_passes SET retry_text = false WHERE id = %s", (c.id,))
 
 
+async def unavailable(unit: ReadUnit, pass_id: int) -> bool:
+    """An unsuccessful archive check, as distinct from a healthy fetch still underway."""
+    row = await (
+        await unit.execute(
+            "SELECT last_error IS NOT NULL AS failed FROM fulltext_passes "
+            "WHERE id = %s AND state = 'awaiting_text'",
+            (pass_id,),
+        )
+    ).fetchone()
+    return bool(row and row["failed"])
+
+
 async def awaiting(unit: WriteUnit, c: Claimed, error: str | None = None) -> None:
     """The archive has no text for it yet (or cannot be reached: `error`): it waits again, and
     is tried again after `TEXT_WAIT`."""

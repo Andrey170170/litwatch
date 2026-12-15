@@ -208,6 +208,7 @@ def test_every_unhealthy_component_says_why():
     found = {c["id"]: c for c in components(f, SCHEDULED)}
     assert {i: c["status"] for i, c in found.items()} == {
         "nightly": "degraded",
+        "work": "healthy",
         "pipeline": "degraded",
         "digests": "degraded",
         "provider-anthropic": "healthy",

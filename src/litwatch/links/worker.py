@@ -101,10 +101,10 @@ class FindWorker:
             found = started
         except httpx.HTTPError as exc:  # asked again by its key, it is the same find
             log.warning("find links %s: the deep service: %s", paper_id, exc)
-            return Later(datetime.now(UTC) + PAUSE)
+            return Later(datetime.now(UTC) + PAUSE, reason="provider", failed=True)
         if found.unsettled:
             log.warning("find links %s: %s; followed again", paper_id, found.error)
-            return Later(datetime.now(UTC) + PAUSE)
+            return Later(datetime.now(UTC) + PAUSE, reason="poll")
         paid = {"model": found.model, "usage": found.usage}
         if found.answer is None:
             result = {"failed": deep_failure(found.error or "the find gave no answer")} | paid
@@ -124,12 +124,12 @@ class FindWorker:
         except ArchiveUnavailable as exc:
             log.info("find links %s: the archive: %s", paper.id, exc)
             if item.attempts < TEXT_TRIES:
-                return Later(datetime.now(UTC) + TEXT_WAIT)
+                return Later(datetime.now(UTC) + TEXT_WAIT, reason="archive", failed=True)
         except ArchiveError as exc:  # no text to be had: the finder starts from the abstract
             log.info("find links %s: no text: %s", paper.id, exc)
         else:
             if text is None and item.attempts < TEXT_TRIES:  # the archive is fetching it
-                return Later(datetime.now(UTC) + TEXT_WAIT)
+                return Later(datetime.now(UTC) + TEXT_WAIT, reason="poll")
         async with self.db.write("find links: check", taxonomy="shared", papers=[paper.id]) as unit:
             ended = await links.check(unit, item)
             now = await papers_store.get(unit, paper.id)

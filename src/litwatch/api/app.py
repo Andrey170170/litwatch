@@ -19,12 +19,14 @@ from litwatch import events
 from litwatch.api import digests, jobs, mcp, reading, settings, summary
 from litwatch.api import integrations as integrations_api
 from litwatch.api.deps import Attributed
+from litwatch.api.recorder import Recorder
+from litwatch.api.retention import Retention
 from litwatch.archive import ArchiveClient
 from litwatch.config import Config
 from litwatch.core import (
     SEARCH_TIMEOUT_SECONDS,
 )
-from litwatch.core.work import NIGHTLY, NIGHTLY_COMMAND, SETTLE
+from litwatch.core.work import EXPIRY, NIGHTLY, NIGHTLY_COMMAND, SETTLE
 from litwatch.events import Integration
 from litwatch.events.worker import DeliveryWorker
 from litwatch.feedback import word
@@ -61,7 +63,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """The app's Database gate, open while it serves: opened before anything starts, closed
     after everything has stopped, when the app owns it. A gate given to `create_app` is its
     giver's to open and close."""
-    async with app.state.db if app.state.owns_db else contextlib.nullcontext(), _running(app):
+    app.state.recorder = Recorder(app.state.db, debug=app.state.config.debug)
+    async with (
+        app.state.db if app.state.owns_db else contextlib.nullcontext(),
+        app.state.recorder.running(),
+        _running(app),
+    ):
         yield
 
 
@@ -167,7 +174,9 @@ async def _running(app: FastAPI) -> AsyncIterator[None]:
     delivery = DeliveryWorker(db, events.reacting(app.state.integrations))
     # Its integrations' turns alone, none when none reacts: the gate's take-back ends the others'.
     keys = {outbox.DELIVERY: delivery.keys}
-    upkeep = []
+    retention = Retention(db)
+    workers[EXPIRY.kind] = retention
+    upkeep = [retention.upkeep]
     if delivery.keys:
         workers[outbox.DELIVERY] = delivery
         swept.append(delivery.sweep)

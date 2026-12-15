@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import hashlib
 import json
 import logging
@@ -46,7 +45,7 @@ from pydantic import BaseModel, ValidationError
 from litwatch.config import Models, RoleConfig, secret
 from litwatch.core.budget import CallStart, Found
 from litwatch.core.privacy import diagnostic
-from litwatch.gates.context import current_work
+from litwatch.gates.context import current_work, journal_context
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
 from litwatch.llm import ceiling as ceilings
@@ -937,7 +936,7 @@ class Gateway:
         times it comes, waits for it, so a charge the provider made is not lost with the item,
         and is raised once it has ended."""
         task = asyncio.create_task(
-            journalled(what, write, self.gate.journal_delays), context=contextvars.Context()
+            journalled(what, write, self.gate.journal_delays), context=journal_context()
         )
         cancelled: asyncio.CancelledError | None = None
         while not task.done():

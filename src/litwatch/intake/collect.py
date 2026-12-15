@@ -12,11 +12,12 @@ from typing import Any
 from litwatch.archive import ArchiveClient
 from litwatch.core import Paper
 from litwatch.feedback import word
-from litwatch.gates.database import DatabaseGate
+from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.intake import atom, batch, catalog, oai
 from litwatch.intake.http import SourceError, XmlClient
 from litwatch.intake.source import PaperSource
-from litwatch.store import checkpoints, runs
+from litwatch.store import checkpoints, night_progress, runs
+from litwatch.store.papers import Upserted
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ async def collect(
     archive: Callable[[], ArchiveClient] | None = None,
     *,
     rules: word.Rules,
+    night_step: int | None = None,
 ) -> IntakeResult:
     """Store each complete category, then move its checkpoint; keep failed categories open.
     A category's papers commit a page at a time (`batch.store`, which settles a rewrite by
@@ -101,6 +103,16 @@ async def collect(
     states, feeds = {}, {}
     seen: set[str] = set()
     seen_oai: set[str] = set()
+
+    def progress(unit: WriteUnit, page: list[Paper], stored: Upserted) -> None:
+        assert night_step is not None
+        seen.update(p.id for p in page)
+        night_progress.harvested_page(
+            unit, night_step, run_id, fetched=len(seen), inserted=stored.inserted,
+            updated=stored.updated, rewritten=len(stored.rewritten),
+        )  # fmt: skip
+
+    on_page = None if night_step is None else progress
     with XmlClient() as client:
         for category in dict.fromkeys(categories):
             state = await _state(db, category, since.date(), run_id)
@@ -153,7 +165,7 @@ async def collect(
                 continue
             papers = harvest.papers
             unique = [p for p in papers if p.id not in seen_oai]
-            stored = await batch.store(db, unique, source="oai", rules=rules)
+            stored = await batch.store(db, unique, source="oai", rules=rules, on_page=on_page)
             async with db.write(f"intake: {category} checkpoint") as unit:
                 await checkpoints.advance(unit, category, harvest.checkpoint.date(), run_id)
             if harvest.versions_error:
@@ -192,7 +204,7 @@ async def collect(
                     {d.isoformat() for snapshot in batches for d in snapshot.announcement_dates}
                 )
         stored = await batch.store(
-            db, list(fallback.values()), source="atom", rules=rules, listed=listed
+            db, list(fallback.values()), source="atom", rules=rules, listed=listed, on_page=on_page
         )
         result.inserted += stored.inserted
         seen.update(fallback)

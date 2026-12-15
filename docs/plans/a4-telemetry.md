@@ -202,6 +202,11 @@ Keep preview questions and replies for inspection in expiring captures only (7 d
 failure). Put only safe summaries and capture IDs in `work_results.body` and `work_items.result` so
 `work follow` cannot replay the bodies.
 
+For the rest of A4, fix realistic credential exposures, external disclosures, data corruption and
+billing errors in the stage that finds them. Record narrow redaction edge cases for the
+[post-rework security review](../backlog.md#after-the-rework). The owner accepted the two logging
+limitations recorded there when P1 shipped.
+
 ### R4. A preview changes production
 
 Use the same Model gate and provider limits. Select production-eligible answers and refusals independently
@@ -418,3 +423,18 @@ Migration 0065 cannot change files already exported by an older CLI, including d
 Before restarting, isolate affected files from reporting and resume. Remove private detail from
 their `error` and `detail` fields before reuse. Preserve `work_result` IDs, answers, charges and
 the `.item` sidecars (or `item.json` for ladders) so recovery can recognize paid work.
+
+## P2 handover
+
+Stop `serve` before switching images. Leave migrations 0066 and 0067 installed for rollback to P1
+and for re-upgrade. They add columns, tables, indexes and a trigger on Work transitions. The older
+writer can resume unfinished work with the same keys, leases and saved charges. It can leave hourly
+expiry pending until P2 resumes. Check open work, batches, costs and delivery cursors on each switch.
+
+Use `litwatch work history ID` after re-upgrade. Claims by an older writer count as missing.
+Expired details count separately. A claim recovered after a hard stop is interrupted at the time
+the service detected it. Its cause and the exact extent of any gap in buffered detail can be unknown.
+For an interrupted P1 nightly, P2 can recover at least the judging successes proved by stored
+judgments. P1 left insufficient evidence to restore every lost failure, harvest or digest count.
+P2 commits these counts with the corresponding writes. The parent's final tally still includes
+deferred counters from earlier steps exactly once.

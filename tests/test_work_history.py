@@ -1,0 +1,317 @@
+"""Work history through the gate, with only the database clock advanced by the tests."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from litwatch.core import work
+from litwatch.core.work import Outcome, WorkItem
+from litwatch.gates.database import PoolTimeoutError
+from litwatch.gates.work import Later, WorkGate
+from litwatch.jobs.orchestrator import OrchestratorWorker, Turn
+from litwatch.store import db as migrations
+from litwatch.store import telemetry
+from litwatch.store import work as queue
+from litwatch.store import work_history as records
+from tests.conftest import gate_on
+from tests.sessions import Session, in_read, in_write, schema
+from tests.working import ended, serving, take, until
+
+
+async def test_failures_survive_restart_and_takeback_until_progress(conn: Session, db, monkeypatch):
+    monkeypatch.setattr("litwatch.gates.work.RETRY_FIRST", timedelta(0))
+    async with db.write("submit") as unit:
+        item = await queue.submit(unit, work.step("analyse"), "private")
+
+    running = asyncio.Event()
+
+    async def timeout(claim: WorkItem) -> None:
+        if claim.attempts <= 3:
+            raise PoolTimeoutError("private")
+        running.set()
+        await asyncio.Event().wait()
+
+    async with serving(WorkGate(db), {item.kind: timeout}):
+        async with asyncio.timeout(5):
+            await running.wait()
+        await failures(conn, item)
+    # Shutdown and a lease left by a killed process both preserve the streak.
+    gate = WorkGate(db)
+    abandoned = await take(gate, [item.kind])
+    assert abandoned is not None
+    await conn.execute("UPDATE work_items SET lease_until = now() - interval '1 minute'")
+    await gate.take_back([item.kind])
+    await failures(conn, item)
+    current = await take(gate, [item.kind])
+    assert current is not None
+    assert not await in_write(conn, queue.end, abandoned, Outcome.DONE, live=False)
+    await failures(conn, item)
+    await conn.execute(
+        """UPDATE work_items SET progress_at = now(),
+            progress = '{"analysed": 1, "private": 2}' WHERE id = %s""",
+        (item.id,),
+    )
+    assert await in_read(conn, records.incidents) == []
+    assert await in_write(conn, queue.end, current, Outcome.DONE, cost=Decimal(0))
+    history = await in_read(conn, records.history, item.id)
+    assert history is not None and "private" not in repr(history)
+    assert history.progress == {"analysed": 1} and history.recovered_at is not None
+    assert history.consecutive_failures == 0 and history.failures == 3
+    assert history.interruptions == 2 and history.cost == 0
+    assert [(d.outcome, d.reason) for d in history.details] == [
+        *([("retry", "pool_timeout")] * 3),
+        ("interrupted", "stopped"),
+        ("interrupted", "lease_expired"),
+        ("done", None),
+    ]
+    assert history.queue_seconds >= 0 and history.running_seconds > 0
+
+
+async def failures(conn: Session, item: WorkItem) -> None:
+    (issue,) = await in_read(conn, records.incidents)
+    assert (issue.work_id, issue.kind, issue.code) == (item.id, item.kind, "failures")
+    assert issue.age >= 0
+    history = await in_read(conn, records.history, item.id)
+    assert history is not None and history.consecutive_failures == 3
+    assert history.recovered_at is None
+
+
+async def test_archive_failures_and_ordinary_polls_are_distinct(conn: Session, db):
+    async def check(claim: WorkItem) -> Later:
+        at = datetime.now(UTC)
+        if claim.attempts >= 2:
+            at += timedelta(hours=1)
+        if claim.key == "error":
+            return Later(at, reason="archive", failed=True)
+        return Later(at, reason="poll")
+
+    for key in ("error", "healthy"):
+        await in_write(conn, queue.submit, work.TEXT_REQUEST, key)
+
+    async def waiting() -> bool:
+        row = await (
+            await conn.execute(
+                "SELECT bool_and(state = 'pending' AND attempts = 2) AS waiting FROM work_items"
+            )
+        ).fetchone()
+        return row["waiting"]
+
+    async with serving(WorkGate(db), {"fulltext": check}):
+        await until(waiting, "both checks tried twice")
+    assert await in_read(conn, records.incidents) == []
+    await conn.execute("""
+        UPDATE work_items SET submitted_at = now() - interval '2 hours',
+            archive_since = archive_since - interval '30 minutes'
+    """)
+    (issue,) = await in_read(conn, records.incidents)
+    assert issue.code == "archive" and issue.age >= 1800
+    history = await in_read(conn, records.history, issue.work_id)
+    assert history is not None and history.wait_reason == "archive"
+    assert history.details[-1].next_at == history.not_before
+
+
+async def test_parent_turn_waits_for_child_then_finishes(conn: Session, db):
+    async def body(turn: Turn) -> None:
+        await turn.step("intake", {}, work=work.step("intake"))
+
+    parent = await in_write(conn, queue.submit, work.NIGHTLY, "turn", turns=True)
+    workers = {parent.kind: OrchestratorWorker(db, body)}
+    async with serving(WorkGate(db), workers):
+
+        async def waiting() -> bool:
+            history = await in_read(conn, records.history, parent.id)
+            return history is not None and history.wait_reason == "children"
+
+        await until(waiting, "parent waiting")
+        assert await in_read(conn, records.incidents) == []
+        child = await take(WorkGate(db), ["nightly:intake"])
+        assert child is not None
+        assert await in_write(conn, queue.end, child, Outcome.DONE)
+        await until(ended(db, parent.id), "final parent turn")
+    history = await in_read(conn, records.history, parent.id)
+    assert history is not None and history.failures == 0
+    assert [(d.outcome, d.reason) for d in history.details] == [
+        ("turn", "children"),
+        ("done", None),
+    ]
+
+
+async def test_eligible_time_excludes_holds_lane_capacity_and_future_schedules(conn: Session, db):
+    gate = WorkGate(db)
+    await in_write(conn, queue.submit, work.DEEP_REQUEST, "request")
+    running = await take(gate, ["deep"])
+    assert running is not None
+    held = await in_write(conn, queue.submit, work.DEEP_AUTOMATIC, "held")
+    await conn.execute("UPDATE lanes SET capacity = 1 WHERE name = 'owner'")
+    lane = await in_write(conn, queue.submit, work.RECHECK, "lane")
+    queued = await in_write(conn, queue.submit, work.TEXT_REQUEST, "due")
+    await in_write(conn, queue.submit, work.PUBLICATIONS, "future", not_before=work.NEVER)
+    await conn.execute("""
+        UPDATE work_items SET submitted_at = submitted_at - interval '2 hours',
+            not_before = not_before - interval '5 minutes' WHERE state = 'pending'
+    """)
+    for item, reason in [(held, "hold"), (lane, "lane")]:
+        history = await in_read(conn, records.history, item.id)
+        assert history is not None and history.wait_reason == reason
+    (issue,) = await in_read(conn, records.incidents)
+    assert issue.work_id == queued.id and issue.code == "queued" and issue.age >= 300
+    assert await in_write(conn, queue.end, running, Outcome.DONE)
+    (still,) = await in_read(conn, records.incidents)
+    assert still.work_id == queued.id  # both newly unblocked items get five minutes
+    for item, reason in [(held, "hold"), (lane, "lane"), (queued, "schedule")]:
+        claimed = await take(gate, [item.kind])
+        assert claimed is not None and claimed.id == item.id
+        assert await in_write(conn, queue.end, claimed, Outcome.DONE)
+        history = await in_read(conn, records.history, item.id)
+        assert history is not None and history.details[0].admitted_after == reason
+        assert (history.recovered_at is not None) == (item == queued)
+
+
+async def test_batch_wait_requires_unanswered_send_and_expires_after_drain(conn: Session, db):
+    deadline = datetime.now(UTC) - timedelta(minutes=20)
+    item = await in_write(
+        conn,
+        queue.submit,
+        work.step("analyse"),
+        "night",
+        scope={"night": {"deadline": deadline.isoformat()}},
+    )
+    claim = await take(WorkGate(db), [item.kind])
+    assert claim is not None
+    await conn.execute("UPDATE work_items SET started_at = now() - interval '1 hour'")
+    (issue,) = await in_read(conn, records.incidents)
+    assert issue.code == "stalled" and issue.age >= 3600
+    await conn.execute(
+        """
+        WITH r AS (INSERT INTO runs (kind) VALUES ('nightly') RETURNING id)
+        INSERT INTO inference_calls (run_id, operation, usage, work_id, batch_id)
+        SELECT id, 'analysis', '{}', %s, 'batch' FROM r
+    """,
+        (item.id,),
+    )
+    assert await in_read(conn, records.incidents) == []
+    await conn.execute("""
+        UPDATE work_items SET scope = jsonb_build_object('night', jsonb_build_object(
+            'deadline', now() - interval '31 minutes'))
+    """)
+    (issue,) = await in_read(conn, records.incidents)
+    assert issue.code == "stalled"
+    await conn.execute("UPDATE work_items SET progress_at = now()")
+    assert await in_read(conn, records.incidents) == []
+
+
+async def test_upgrade_keeps_the_old_writers_open_lease_and_claim_count(conn: Session, monkeypatch):
+    old = [m for m in migrations._migrations() if m[0] <= 65]
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "_migrations", lambda: old)
+        async with schema(conn.test_dsn) as before:
+            await before.execute("""
+                INSERT INTO work_items(kind, key, state, attempts, started_at, lease_token,
+                                       lease_until, scope)
+                VALUES ('settle', 'queue', 'running', 4, now(), gen_random_uuid(),
+                        now() + interval '1 hour', '{"failures": 2}')
+            """)
+            patch.undo()
+            await migrations.migrate(before)
+            async with gate_on(before) as gate:
+                restarted = WorkGate(gate)
+                assert await restarted.take_back(["settle"]) == []
+                assert await take(restarted, ["settle"]) is None
+                await before.execute("UPDATE work_items SET lease_until = now() - interval '1s'")
+                (taken,) = await restarted.take_back(["settle"])
+                current = await take(restarted, ["settle"])
+                assert current and current.id == taken.id and current.scope == {"failures": 2}
+                assert await in_write(before, queue.end, current, Outcome.DONE)
+            history = await in_read(before, records.history, taken.id)
+            assert history and history.missing == 4 and history.attempts == 5
+            assert history.details[0].attempt == 5 and history.failures == 0
+
+
+async def test_legacy_gaps_and_expired_claims_leave_the_summary(conn: Session, db):
+    item = await in_write(conn, queue.submit, work.SETTLE, "private", scope={"private": "secret"})
+    # Rollback writer takes it and gives it back using only P1 columns.
+    await conn.execute("""
+        UPDATE work_items SET state = 'running', lease_until = now(),
+            lease_token = gen_random_uuid(), attempts = attempts + 1, started_at = now()
+    """)
+    await conn.execute("""
+        UPDATE work_items SET state = 'pending', lease_until = NULL, lease_token = NULL
+    """)
+    gate = WorkGate(db)
+    for _ in range(2):
+        claim = await take(gate, [item.kind])
+        assert claim is not None
+        assert await in_write(conn, queue.again, claim, reason="secret", failed=True)
+    claim = await take(gate, [item.kind])
+    assert claim is not None
+    assert await in_write(conn, queue.end, claim, Outcome.DONE)
+    original = await in_read(conn, records.history, item.id)
+    assert original is not None and "secret" not in repr(original)
+    assert original.missing == 1 and original.expired == 0 and original.attempts == 4
+    assert original.failures == 2 and original.recovered_at is not None
+    await conn.execute("""
+        UPDATE work_attempts SET ended_at = now() - interval '30 days' WHERE attempt < 4
+    """)
+    assert await in_write(conn, records.expire) == 0
+    assert await in_write(conn, telemetry.summarize_work) == 3
+    assert await in_write(conn, records.expire, 1) == 1
+    assert await in_write(conn, records.expire, 500) == 1
+    assert await in_write(conn, records.expire) == 0
+    after = await in_read(conn, records.history, item.id)
+    assert after is not None and after.missing == 1 and after.expired == 2
+    assert after.details == original.details[-1:]
+    assert after.failures == original.failures and after.recovered_at == original.recovered_at
+    assert (
+        after.running_seconds == original.running_seconds
+        and after.queue_seconds == original.queue_seconds
+    )
+
+
+async def test_history_reads_only_current_work_and_indexed_attempts(conn: Session):
+    await conn.execute("""
+        WITH r AS (INSERT INTO runs (kind) VALUES ('nightly') RETURNING id)
+        INSERT INTO inference_calls (run_id, operation, usage, request_key, batch_id, error)
+        SELECT id, 'analysis', '{}', n::text, 'old', CASE WHEN n < 2000 THEN 'refused' END
+        FROM r, generate_series(1, 2020) n
+    """)
+    await conn.execute("ANALYZE inference_calls")
+    await conn.execute("""
+        WITH old AS (
+            INSERT INTO work_items (kind, key, state, outcome, ended_at)
+            SELECT 'links', n::text, 'ended', 'done', now() FROM generate_series(1, 10000) n
+            RETURNING id, ended_at
+        )
+        INSERT INTO work_attempts (work_id, attempt, due_at, eligible_at, started_at,
+                                   ended_at, outcome, summarized)
+        SELECT id, 1, now(), now(), now(), ended_at, 'done', true FROM old
+    """)
+    await conn.execute("""
+        INSERT INTO work_items (kind, key, submitted_at, not_before)
+        SELECT 'fulltext', n::text, now() - interval '6 minutes', now() - interval '6 minutes'
+        FROM generate_series(1, 100) n
+    """)
+    await conn.execute("ANALYZE work_items, work_attempts, lanes")
+    await conn.execute("SET jit = off")
+    await conn.execute("SET enable_seqscan = off")
+    for query, params, indexes in [
+        (
+            records._incidents(),
+            (),
+            (
+                "work_items_lane_running",
+                "work_holds_released",
+                "work_attempts_freed",
+                "inference_calls_work_batch",
+            ),
+        ),
+        (records._RETAINED, (1,), ("work_attempts_pkey",)),
+        (records._EXPIRE, (500,), ("work_attempts_ended",)),
+    ]:
+        rows = await (
+            await conn.execute("EXPLAIN (ANALYZE, COSTS OFF) " + query, params)
+        ).fetchall()
+        plan = "\n".join(r["QUERY PLAN"] for r in rows)
+        if not params:
+            assert "work_items_line" in plan or "work_items_pending" in plan, plan
+        for name in indexes:
+            assert name in plan, plan

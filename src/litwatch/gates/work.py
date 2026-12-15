@@ -53,7 +53,7 @@ import os
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -110,9 +110,12 @@ class Done:
 @dataclass(frozen=True)
 class Later:
     """The item cannot run yet (its pass is held by another owner, say): it waits until `at`
-    and runs again."""
+    and runs again. A failed check counts even if the Worker supplies its own retry
+    time. Only a known operational reason code is retained."""
 
     at: datetime
+    reason: str | None = field(default=None, kw_only=True)
+    failed: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,26 @@ def retryable(exc: BaseException) -> bool:
     return isinstance(exc, TryAgain) or database_lost(exc) or conflicted(exc)
 
 
+def _reason(exc: BaseException) -> str:
+    """A stable category for an observed failure. Never copy exception text."""
+    if isinstance(exc, BaseExceptionGroup):
+        reasons = {_reason(e) for e in exc.exceptions}
+        return reasons.pop() if len(reasons) == 1 else "multiple"
+    if isinstance(exc, PoolTimeoutError):
+        return "pool_timeout"
+    if database_lost(exc):
+        return "database_lost"
+    if conflicted(exc):
+        return (
+            "deadlock"
+            if isinstance(exc, psycopg.Error) and exc.sqlstate == "40P01"
+            else "serialization"
+        )
+    if isinstance(exc, TryAgain):
+        return _reason(exc.__cause__) if exc.__cause__ is not None else "retry"
+    return "worker"
+
+
 async def _finished[T](task: asyncio.Task[T]) -> None:
     """Wait for `task` to finish, and for it alone: cancelled meanwhile, still wait, then raise."""
     try:
@@ -271,8 +294,8 @@ class WorkGate:
         # The items running here, each with what is set when its owner asks to cancel it.
         self._running: dict[int, asyncio.Event] = {}
         # How many times in a row each item was tried again (`retryable`), until it is claimed
-        # here once more. Kept in memory: under D4 one `serve` runs them, and a restart only
-        # starts the count over.
+        # here once more. This sets backoff only. The independent operational
+        # failure streak on the item survives restarts and includes failed Later checks.
         self._retries: dict[int, int] = {}
         self._retire: Callable[[], Awaitable[None]] | None = None  # while `run` serves
 
@@ -512,7 +535,10 @@ class WorkGate:
             log.warning("work: %s %s (item %s) stopped: %s", *_name(item), error)
             lost_db = f"{queue.STOPPED}: {_describe(error)}"
             await self._change(
-                "fail", lambda unit: queue.end(unit, item, Outcome.FAILED, error=lost_db)
+                "fail",
+                lambda unit: queue.end(
+                    unit, item, Outcome.FAILED, error=lost_db, reason=_reason(error)
+                ),
             )
         elif error is not None and retryable(error):
             retries += 1
@@ -529,7 +555,12 @@ class WorkGate:
                 exc_info=error if alarm else None,  # a group's message hides its cause
             )
             self._retries[item.id] = retries
-            await self._change("try again", lambda unit: queue.again(unit, item, after=wait))
+            await self._change(
+                "try again",
+                lambda unit: queue.again(
+                    unit, item, after=wait, reason=_reason(error), failed=True
+                ),
+            )
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
             failed, spent = failure(error)
@@ -539,7 +570,12 @@ class WorkGate:
             )
         elif isinstance(result := handler.result(), Later):
             at = result.at
-            await self._change("wait", lambda unit: queue.again(unit, item, at))
+            await self._change(
+                "wait",
+                lambda unit: queue.again(
+                    unit, item, at, reason=result.reason, failed=result.failed
+                ),
+            )
         else:
             assert not isinstance(result, Settled)  # `_run` returns before settling it
             cost, kept = (None, None) if result is None else (result.cost, result.result)

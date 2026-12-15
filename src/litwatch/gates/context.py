@@ -18,9 +18,10 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import Literal
+from uuid import UUID
 
 from litwatch.core.work import WorkItem
 
@@ -54,6 +55,19 @@ class Attribution:
         return cls("system", name)
 
 
+# Correlation survives single-call bookkeeping without propagating a lease,
+# an open unit or a spending policy. Shared batches still use an empty context.
+claim_id: ContextVar[tuple[int, int] | None] = ContextVar("litwatch_claim_id", default=None)
+request_id: ContextVar[UUID | None] = ContextVar("litwatch_request_id", default=None)
+
+
+def journal_context() -> Context:
+    context = Context()
+    context.run(claim_id.set, claim_id.get())
+    context.run(request_id.set, request_id.get())
+    return context
+
+
 _work: ContextVar[Work | None] = ContextVar("litwatch_work", default=None)
 _attribution: ContextVar[Attribution | None] = ContextVar("litwatch_attribution", default=None)
 
@@ -71,11 +85,13 @@ def attribution() -> Attribution | None:
 @contextmanager
 def working(work: Work) -> Generator[None]:
     """Run the block under `work`: its write units are fenced on the item's lease."""
+    claim = claim_id.set((work.item.id, work.item.attempts))
     token = _work.set(work)
     try:
         yield
     finally:
         _work.reset(token)
+        claim_id.reset(claim)
 
 
 @contextmanager
