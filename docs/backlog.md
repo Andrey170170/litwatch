@@ -163,15 +163,15 @@ there is no general way for the app to learn what changed. Make the app update i
   when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
   read and Needs you's in-visit marks.
 
-## After the rework
+### Privacy and security audit
 
-- **Privacy and security audit.** Review the completed architecture against the
-  [deployment envelope](agents/envelope.md). Trace realistic exposures through storage, external services,
-  logs, research readers and exports. Include two accepted limitations from [#221](https://github.com/Andrey170170/litwatch/pull/221).
-  A wrapper can repeat a credential without its label after a private cause, exposing the value in
-  either log format. Carry the privacy decision through explicit causes and implicit contexts.
-  Plain-text redaction can also discard the timestamp, severity and provider label. Format trusted
-  log metadata separately. Both cases were reproduced with synthetic inputs.
+Review the completed architecture against the
+[deployment envelope](agents/envelope.md). Trace realistic exposures through storage, external services,
+logs, research readers and exports. Include two accepted limitations from [#221](https://github.com/Andrey170170/litwatch/pull/221).
+A wrapper can repeat a credential without its label after a private cause, exposing the value in
+either log format. Carry the privacy decision through explicit causes and implicit contexts.
+Plain-text redaction can also discard the timestamp, severity and provider label. Format trusted
+log metadata separately. Both cases were reproduced with synthetic inputs.
 
 ## Outside the rework
 
