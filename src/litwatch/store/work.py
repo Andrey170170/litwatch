@@ -168,7 +168,8 @@ _ACTIVE: LiteralString = (
 # whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
 _WITH: LiteralString = (
     f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'passes_batch_until')"
-    f"::timestamptz AS until FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
+    "::timestamptz AS until, (n.scope -> 'inputs' ->> 'until')::timestamptz AS opened "
+    f"FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
     "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > clock_timestamp())"
 )
 
@@ -210,12 +211,15 @@ def _holds_clear() -> LiteralString:
     )
 
 
+_LANE_ROOM = (
+    "w.lane IN (SELECT l.name FROM lanes l "
+    "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
+    "AND r.state = 'running' AND r.batch_until IS NULL))"
+)
+
+
 def _room() -> LiteralString:
-    return (
-        f"({_batched('w')} IS NOT NULL OR w.lane IN (SELECT l.name FROM lanes l "
-        "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
-        "AND r.state = 'running' AND r.batch_until IS NULL)))"
-    )
+    return f"({_batched('w')} IS NOT NULL OR {_LANE_ROOM})"
 
 
 def _admitted() -> LiteralString:
@@ -248,9 +252,15 @@ LEFT JOIN LATERAL (
     SELECT CASE WHEN held >= room OR room IS NULL THEN 'hold' ELSE 'lane' END AS reason,
            greatest(held, room) AS at
     FROM (SELECT
-        CASE WHEN {_batched("w")} IS NULL THEN (
-            SELECT a.ended_at FROM work_attempts a WHERE a.freed_lane = w.lane
-            ORDER BY a.ended_at DESC LIMIT 1) END AS room,
+        -- Batching releases a full lane at the first nightly turn. If there
+        -- was room earlier, preserve that eligibility. A retained batch
+        -- deadline on a recovered claim already bypassed lane capacity.
+        CASE WHEN w.batch_until IS NOT NULL THEN NULL
+             WHEN {_batched("w")} IS NOT NULL AND NOT ({_LANE_ROOM}) THEN (SELECT opened FROM night)
+             ELSE (SELECT least(a.ended_at, CASE WHEN {_batched("w")} IS NOT NULL
+                                                  THEN (SELECT opened FROM night) END)
+                   FROM work_attempts a WHERE a.freed_lane = w.lane
+                   ORDER BY a.ended_at DESC LIMIT 1) END AS room,
         CASE WHEN NOT (w.turns AND w.attempts > 0) THEN (
             SELECT max((SELECT h.released_at FROM work_holds h
                         WHERE h.resource = wanted.resource AND h.released_at IS NOT NULL

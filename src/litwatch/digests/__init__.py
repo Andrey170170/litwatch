@@ -277,6 +277,8 @@ async def write(
             return None
         if night_step is not None:
             night_progress.digest(done.unit, night_step, run.run_id, o.state.value)
+        elif o.state != DigestState.FAILED:
+            night_progress.record_progress(done.unit)
     if o.error:
         log.warning("%s digest of %s for %s failed: %s", period, day, topic.slug, o.error)
     if night_step is None:

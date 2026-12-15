@@ -4,6 +4,8 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from litwatch.core import work
 from litwatch.core.work import Outcome, WorkItem
 from litwatch.gates.context import Work, working
@@ -438,3 +440,33 @@ async def test_pass_scan_can_clear_a_stall_without_clearing_a_retry(conn: Sessio
     record = await in_read(conn, records.history, step.id)
     assert record and record.consecutive_failures == 1 and record.recovered_at
     assert not await in_read(conn, records.incidents)
+
+
+@pytest.mark.parametrize("full", [True, False])
+async def test_a_new_batch_window_only_releases_a_lane_blocked_pass(conn: Session, db, full):
+    gate = WorkGate(db)
+    await in_write(conn, queue.register, "test", ["fulltext"], {})
+    await conn.execute("UPDATE lanes SET capacity=%s WHERE name='passes'", (1 if full else 2,))
+    await in_write(conn, queue.submit, work.TEXT_REQUEST, "busy")
+    assert await take(gate, ["fulltext"])
+    due = await in_write(conn, queue.submit, work.TEXT_AUTOMATIC, "due")
+    await conn.execute(
+        "UPDATE work_items SET submitted_at=now()-interval '1 hour', "
+        "not_before=now()-interval '1 hour' WHERE id=%s",
+        (due.id,),
+    )
+    assert bool(await in_read(conn, records.incidents)) == (not full)
+    now = datetime.now(UTC)
+    inputs = {
+        "until": now.isoformat(),
+        "passes_batch_until": (now + timedelta(hours=1)).isoformat(),
+    }
+    await in_write(conn, queue.submit, work.NIGHTLY, "night", scope={"inputs": inputs}, turns=True)
+    assert await take(gate, ["nightly"])
+    assert bool(await in_read(conn, records.incidents)) == (not full)
+    claim = await take(gate, ["fulltext"])
+    assert claim and claim.id == due.id
+    assert await in_write(conn, queue.end, claim, Outcome.DONE)
+    history = await in_read(conn, records.history, due.id)
+    assert history and (history.recovered_at is None) == full
+    assert (history.details[0].eligible_at == now) == full

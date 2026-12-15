@@ -21,9 +21,9 @@ from tests.working import take
 
 
 @pytest.mark.parametrize("kind", ["fulltext", "deep"])
-@pytest.mark.parametrize("failed", [False, True], ids=["pending", "outage"])
+@pytest.mark.parametrize("response", ["pending", "outage", "retrying"])
 async def test_pass_observes_archive_result_without_rereading_it(
-    conn: Session, db: DatabaseGate, monkeypatch, kind, failed
+    conn: Session, db: DatabaseGate, monkeypatch, kind, response
 ):
     await settling.save_tree(conn, TREE)
     await in_write(conn, papers.upsert, [briefs.P])
@@ -38,7 +38,9 @@ async def test_pass_observes_archive_result_without_rereading_it(
     def handle(req: httpx.Request) -> httpx.Response:
         nonlocal checked
         checked = True
-        return httpx.Response(503) if failed else fake.handle(req)
+        if response == "retrying" and req.url.path == "/v1/jobs":
+            return httpx.Response(202, json={"status": "pending", "error": "rate limited"})
+        return httpx.Response(503) if response == "outage" else fake.handle(req)
 
     read = db.read
 
@@ -59,6 +61,7 @@ async def test_pass_observes_archive_result_without_rereading_it(
         waited = await worker(item)
     assert checked
     assert isinstance(waited, Later)
+    failed = response != "pending"
     assert (waited.reason, waited.failed) == ("archive" if failed else "poll", failed)
     assert before + TEXT_WAIT <= waited.at <= datetime.now(UTC) + TEXT_WAIT
     assert writer.asked == deep.requests == []

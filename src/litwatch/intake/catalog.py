@@ -23,7 +23,7 @@ from litwatch.gates.work import retryable
 from litwatch.intake import oai
 from litwatch.intake.http import SourceError, XmlClient
 from litwatch.intake.source import PaperSource
-from litwatch.store import checkpoints
+from litwatch.store import checkpoints, night_progress
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +106,8 @@ async def run(
             through = until or harvest.checkpoint.date()
             async with db.write("catalog pass: advance") as unit:
                 await checkpoints.advance(unit, oai.ALL, through, run_id)
+                if until is not None or through > start:
+                    night_progress.record_progress(unit)
             info["windows"] += 1
             info["records"] += len(harvest.papers)
             info["registered"] += len(outside)

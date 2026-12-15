@@ -137,6 +137,8 @@ and position when returning.
 Link the nightly's Text passes step to the actual pass IDs observed at dispatch and during digest waits,
 including work submitted elsewhere and across dates. Preserve those associations when the underlying queue
 changes. Use the digest wait selection itself, which today returns a count in `store.digests.waiting_passes`.
+In P3, show the digest wait and cutoff in item history alongside those pass links. P2 records the
+parent turn and the next check while the nightly retains the cutoff in its scope.
 Keep full-text work in its own group. Distinguish dispatch, waiting and execution. Count each send only at its
 source. Runs and cost keeps the broader spend outside jobs, with the split.
 
@@ -277,6 +279,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   Keep the estimate distinct from a hard ceiling. In P4, separate request and reply content from transport
   metadata before redaction. Test that paper prose about tokens survives alongside a removed credential.
   P1's fallback for a truncated error string can discard the rest of a prompt.
+  In P4, surface persistent failures to read a batch's status separately from a healthy batch wait.
+  A failed poll alone leaves the batch running and the Work attempt open. Keep the provider deadline
+  and drain intact and test recovery after polling resumes.
 - **Evaluation files** retain usable default inputs and the labels shipped for Run replay. Keep historical
   runs separately readable. Point each run and report pair at the same untracked output location, including
   ladders. A fresh run must never inherit archived progress or spending.

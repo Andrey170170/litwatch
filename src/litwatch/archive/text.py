@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import Executor
 from dataclasses import dataclass
 
@@ -180,6 +181,7 @@ async def read_text(
     *,
     pdf: bool = False,
     executor: Executor | None = None,
+    on_retry: Callable[[], None] | None = None,
 ) -> PaperText | None:
     """The paper's text, of its arXiv version, or None while the archive is still fetching it.
     Its source is asked for at `priority`; when arXiv has no usable source for it, its PDF.
@@ -187,7 +189,13 @@ async def read_text(
     A paper of no known version is read from the archive's historical LaTeX alone, of no known
     version either: a newer source the archive holds may be of another text. Raises
     TextUnavailable when there is no text to be had, and ArchiveUnavailable while the archive
-    cannot be reached. A PDF is read in `executor`, the loop's default pool without one."""
+    cannot be reached. A PDF is read in `executor`, the loop's default pool without one.
+    Report an outstanding acquisition error to interested workers without forwarding its text."""
+
+    def waiting(job: dict) -> None:
+        if on_retry is not None and job.get("error") and job["status"] != "held":
+            on_retry()
+
     try:
         paper = await archive.resolve(paper)
     except ArchiveVersionUnknown:
@@ -204,12 +212,14 @@ async def read_text(
             if found := _usable(await archive.latex(paper.id, paper.version)):
                 return found
         elif status in WAITING:
+            waiting(source)
             return None
         why = f"source {_why(source)}"
     job = await archive.request(paper, "pdf", priority)
     if (status := job_status(job)) in DONE:
         raise TextUnavailable(f"{paper.id}v{paper.version}: {why}; PDF {_why(job)}")
     if status in WAITING:
+        waiting(job)
         return None
     body = await archive.available_pdf(paper.id, paper.version)
     if body is None:  # the archive's inconsistency, not a paper without text

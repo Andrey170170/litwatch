@@ -397,6 +397,8 @@ gate events and `expired` counts those removed by hourly cleanup. These counts r
 by operation after the event IDs are gone. Check `litwatch work gaps` for dropped observations,
 interrupted sessions and time between recordings (`previous_end` to `started_at`). An interval
 can include downtime or an older writer. The number of observations lost then is unknown.
+A dropped observation also leaves the hourly totals incomplete. When the buffer fills, debug
+successes go first, so the apparent failure rate can be high. Check for gaps before comparing rates.
 Provider waits appear at the next lease renewal, normally within one minute.
 
 Logs are one JSON object per line (`docker compose logs litwatch`); `LITWATCH_LOG_FORMAT=text` in the environment

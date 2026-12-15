@@ -9,21 +9,26 @@ from typing import Any, LiteralString
 import pytest
 
 from litwatch import analysis, classification, digests, grading
-from litwatch.core.digests import DigestState
-from litwatch.core.work import NIGHTLY_COMMAND
+from litwatch.core.digests import DigestPeriod, DigestState
+from litwatch.core.work import NIGHTLY_COMMAND, command
+from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import TryAgain, WorkGate
-from litwatch.intake import atom, oai
+from litwatch.intake import atom, batch, catalog, oai
+from litwatch.intake.http import XmlClient
 from litwatch.jobs import nightly, steps
+from litwatch.jobs.context import model_run
 from litwatch.store import checkpoints, night_progress, papers, runs
 from litwatch.store import work as queue
 from tests import settling
-from tests.conftest import TREE
+from tests.conftest import TREE, started
 from tests.fakes import unavailable
+from tests.fakes_http import FakeArchive
 from tests.scripted import CONFIG, A, B, Scripted, decision
 from tests.sessions import Session, in_read, in_write
 from tests.test_intake import canonical
-from tests.working import ended, nightly_workers, serving, until
+from tests.test_intake_catalog import TODAY, Arxiv, archive
+from tests.working import ended, nightly_workers, serving, take, until
 
 
 async def submit_night(db: DatabaseGate, *, fetch: bool = False, digests: bool = False) -> int:
@@ -317,3 +322,37 @@ async def test_the_judging_progress_write_uses_primary_keys(db: DatabaseGate):
     plan = "\n".join(r["QUERY PLAN"] for r in rows)
     for index in ("judged_pkey", "work_items_pkey", "runs_pkey"):
         assert index in plan, plan
+
+
+@pytest.mark.parametrize("name", ["digests", "intake", "intake-catalog"])
+async def test_catch_up_records_committed_progress(conn: Session, db: DatabaseGate, name: str):
+    await settling.save_tree(conn, TREE)
+    item = await in_write(conn, queue.submit, command(name), "catch-up")
+    claim = await take(WorkGate(db), [item.kind])
+    assert claim
+    with working(Work(claim)):
+        if name == "digests":
+            async with model_run(db, "digests", models=Scripted().gate(CONFIG)) as run:
+                assert (
+                    await digests.write(
+                        db, run, TREE, TREE.topics[0], DigestPeriod.DAY, TODAY, rules=settling.RULES
+                    )
+                    == DigestState.NOTHING_NEW
+                )
+        elif name == "intake":
+            await batch.store(db, [A], source="oai", rules=settling.RULES)
+        else:
+            run_id = await started(conn, "intake")
+            with XmlClient() as client:
+                info = await catalog.run(
+                    db,
+                    lambda: archive(FakeArchive()),
+                    [],
+                    TODAY - timedelta(days=2),
+                    run_id,
+                    client,
+                    source=Arxiv(),
+                )
+            assert info["complete"]
+    observed = await row(conn, "SELECT progress_at FROM work_items WHERE id=%s", item.id)
+    assert observed["progress_at"] is not None

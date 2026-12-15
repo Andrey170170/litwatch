@@ -14,6 +14,7 @@ from litwatch.core import Cause, Paper
 from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.store import fulltext as fulltext_store
+from litwatch.store import night_progress
 from litwatch.store import papers as papers_store
 
 # The most papers one unit stores, and so the most settle locks it holds at once.
@@ -49,6 +50,8 @@ async def store(
             await links.stored(unit, stored, find_links=rules.find_links)
             if on_page is not None:
                 on_page(unit, page, stored)
+            else:
+                night_progress.record_progress(unit)
         total.inserted += stored.inserted
         total.updated += stored.updated
         total.rewritten += stored.rewritten
