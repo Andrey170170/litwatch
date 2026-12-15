@@ -306,6 +306,11 @@ by the next read after failure three, and the same warning after restart. Show r
 batch deadline from normal evidence as those surfaces land. Check that healthy holds, scheduled fires
 and batch polls stay quiet, and that repeated unsuccessful archive checks still surface.
 
+In P2, interrupt analysis after some results commit and resume the same nightly. Reconcile progress
+and the final run counts with the stored analyses and judgments. Check that no paid request repeats.
+The P1 sandbox retained all 434 analyses after a restart, but the run counted only the 247 recorded
+after restart. The earlier attempt's in-memory count was lost.
+
 ### V4. Telemetry cannot starve work
 
 Block the recorder, fill the buffer, interrupt database access and shut down. Check drop warnings, gaps,
