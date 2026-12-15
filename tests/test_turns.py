@@ -24,6 +24,7 @@ from litwatch.core.work import (
     Waited,
     WorkItem,
 )
+from litwatch.gates.context import Work
 from litwatch.gates.database import DatabaseGate, Query, WriteUnit
 from litwatch.gates.work import Done, Settled, TerminalError, WorkGate
 from litwatch.jobs.orchestrator import Body, OrchestratorWorker, Turn
@@ -200,7 +201,7 @@ async def submit_parent(
 async def run_turn(gate: WorkGate, taken: WorkItem, body: Body, **kwargs: Any) -> None:
     """A turn of `taken`, run as the gate runs a Worker."""
     worker = OrchestratorWorker(gate.db, body, **kwargs)
-    assert isinstance(await gate._handle(taken, worker), Settled)
+    assert isinstance(await gate._handle(Work(taken), worker), Settled)
 
 
 async def turn(gate: WorkGate, body: Body, **kwargs: Any) -> WorkItem:
@@ -999,7 +1000,7 @@ async def test_a_turn_failing_retryably_is_given_back_without_its_finish(conn: S
     taken = await take(gate, [PARENT])
     assert taken is not None
     with pytest.raises(psycopg.errors.DeadlockDetected):
-        await gate._handle(taken, OrchestratorWorker(db, deadlocked, finish=noting))
+        await gate._handle(Work(taken), OrchestratorWorker(db, deadlocked, finish=noting))
     assert finished == []
     assert (await item(conn, parent.id)).state == ItemState.RUNNING
     assert await (await conn.execute("SELECT id FROM runs")).fetchall() == []

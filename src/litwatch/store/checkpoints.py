@@ -9,9 +9,8 @@ from typing import Any
 from litwatch.gates.database import ReadUnit, WriteUnit
 
 
-async def start(unit: WriteUnit, category: str, since: date) -> date:
-    """The day a harvest of `category` starts from: its checkpoint, else the first day asked,
-    `since` for a category never read."""
+async def start(unit: WriteUnit, category: str, since: date) -> tuple[date, date | None]:
+    """First day to read and the last day already covered, if any."""
     await unit.execute(
         "INSERT INTO intake_checkpoints(category,discovery_from) VALUES (%s,%s) "
         "ON CONFLICT(category) DO NOTHING",
@@ -19,13 +18,13 @@ async def start(unit: WriteUnit, category: str, since: date) -> date:
     )
     row = await (
         await unit.execute(
-            "SELECT coalesce(checkpoint,discovery_from) AS start FROM intake_checkpoints "
-            "WHERE category=%s",
+            "SELECT coalesce(checkpoint,discovery_from) AS start, checkpoint "
+            "FROM intake_checkpoints WHERE category=%s",
             (category,),
         )
     ).fetchone()
     assert row is not None
-    return row["start"]
+    return row["start"], row["checkpoint"]
 
 
 async def opened(unit: WriteUnit, category: str, initial: date, since: date) -> dict[str, Any]:

@@ -360,7 +360,7 @@ answers JSON listing `search_papers`, `get_paper`, `read_deep`, `list_digests`, 
 
 `LITWATCH_METRICS_PORT` has litwatch also serve, without a token, `/metrics` in Prometheus' text format and
 `/status` as a `homelab.status/v1` document (the nightly, the pipeline, digests, each integration, each model
-provider, the archive, deep, the budget, and the MCP server while it is served; [`docs/specs/v1/data.md`](specs/v1/data.md), Configuration). Set it in
+provider, work, the database, the archive, deep, the budget, and the MCP server while it is served; [`docs/specs/v1/data.md`](specs/v1/data.md), Configuration). Set it in
 `compose.override.yaml`, publishing the port only where your monitoring reaches it:
 
 ```yaml
@@ -375,6 +375,36 @@ services:
 Apply it with `docker compose up -d litwatch`, then check: `curl -s http://127.0.0.1:9108/status`. Before the first
 successful nightly its `nightly` component reads degraded. A provider that a configured role uses reads degraded while
 its key is missing.
+
+The `database` component warns after five seconds waiting for a connection. If its three-second
+database read times out, the monitor still reports local pressure and marks database facts unavailable.
+The `nightly-work` and `work` components warn about queue delays, repeated failures and work that
+has stopped progressing. They report nightly items separately so a background incident cannot
+mask a new nightly problem. Use the item ID with `litwatch work history ID` to see its runs,
+recovery and latest 100 attempts. Use `--before-attempt N` with the earliest attempt number
+on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitted` count covers
+all retained attempts outside the page.
+
+Use `litwatch work stats` for counts and timings. Select a series with `--gate` (`work`, `queue`,
+`database`, `pressure`, `api` or `telemetry`). Add `--hourly` for UTC hours. Both `stats` and
+`events` accept `--since YYYY-MM-DD` and `--until YYYY-MM-DD`, from midnight UTC up to but
+excluding the end date. `litwatch work events` shows the latest 100 details by default. Filter by
+`--gate`, `--work-id` or `--request-id`. For example, take the request ID from an API event
+to find related database events. Successful requests under a second normally contribute only to
+statistics. Events and completed attempts expire after 30 days, extra debug events after seven.
+History distinguishes expired attempts from missing ones. In `stats`, `details` counts recorded
+gate events and `expired` counts those removed by hourly cleanup. These counts remain available
+by operation after the event IDs are gone. Check `litwatch work gaps` for dropped observations,
+interrupted sessions and time between recordings (`previous_end` to `started_at`). An interval
+can include downtime or an older writer. The number of observations lost then is unknown.
+A dropped observation also leaves the hourly totals incomplete. When the buffer fills, debug
+successes go first, so the apparent failure rate can be high. Check for gaps before comparing rates.
+Hourly losses use the UTC hour when the recorder reports them. A database outage can delay
+this report past the hour in which observations were dropped.
+Provider waits appear at the next lease renewal, normally within one minute. An attempt retains
+the last observed provider deadline in `provider_until` even after the wait ends. The deadline
+does not measure time spent waiting. A shared run linked by an earlier attempt stays in
+`run_ids` while that attempt is retained.
 
 Logs are one JSON object per line (`docker compose logs litwatch`); `LITWATCH_LOG_FORMAT=text` in the environment
 gives plain lines.

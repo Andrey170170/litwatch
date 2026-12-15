@@ -14,12 +14,13 @@ from litwatch.core import Depth, Fit, Status, Taxonomy, TaxonomyClass, Topic
 from litwatch.core.budget import CallStart
 from litwatch.core.classification import Source
 from litwatch.core.evaluation import Outcome, recall
+from litwatch.core.work import command as command_class
 from litwatch.feedback import misses as misses_feedback
 from litwatch.jobs import worker
 from litwatch.llm import ModelGate, ProviderError, prices
 from litwatch.quality import replay
 from litwatch.store import classifications as classifications_store
-from litwatch.store import evaluation, quality, runs
+from litwatch.store import evaluation, quality, runs, work
 from litwatch.store import jobs as jobs_store
 from litwatch.store import papers as papers_store
 from litwatch.store.calls import CallJournal
@@ -29,7 +30,7 @@ from tests.fakes import BatchingProvider
 from tests.priced import COST, Costed, Priced, charged
 from tests.scripted import CONFIG, Scripted, decision, rows
 from tests.sessions import Bridge, Session, in_read, in_write
-from tests.working import QUIET, job_of, killed, served, step, until, work_out
+from tests.working import QUIET, ended, items_of, job_of, killed, served, step, until, work_out
 
 LABELS = Path(__file__).parent.parent / "evals" / "labels"
 TOPIC = FAITH.slug
@@ -192,6 +193,44 @@ async def start(conn: Session, models, labels=LABELLED, config=CONFIG) -> replay
     async with gate_on(conn) as db:
         await replay.run(db, config, r, models=models.gate(config))
     return r
+
+
+async def test_cli_replay_records_progress_for_classification_and_grade(
+    conn: Session, db, models, monkeypatch
+):
+    config = CONFIG.model_copy(update={"schedule": QUIET})
+    r = await in_read(conn, replay.prepare, [LABELLED[0]])
+    run_id = await in_write(conn, replay.start, config, r, {})
+    klass = command_class("replay")
+    key = str(run_id)
+    progress = []
+    put_graded, finish = evaluation.put_graded, evaluation.finish
+
+    async def observe(unit, *, graded):
+        (running,) = await items_of(conn, klass.kind, key)
+        assert running["state"] == "running"
+        (result,) = await evaluation.results(unit, run_id)
+        assert result["classifier"] is not None and (result["fit"] is not None) == graded
+        progress.append(running["progress_at"])
+
+    async def before_grade(unit, *args, **kwargs):
+        await observe(unit, graded=False)
+        await put_graded(unit, *args, **kwargs)
+
+    async def before_finish(unit, *args, **kwargs):
+        await observe(unit, graded=True)
+        await finish(unit, *args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "put_graded", before_grade)
+    monkeypatch.setattr(evaluation, "finish", before_finish)
+    async with served(db, config, models=models.gate(config)):
+        item = await in_write(conn, work.submit, klass, key, scope={"eval_run_id": run_id})
+        await until(ended(db, item.id), "the replay command ends")
+    (completed,) = await items_of(conn, klass.kind, key)
+    assert completed["outcome"] == "done", completed["error"]
+    classified, graded = progress
+    assert classified is not None and graded is not None and graded > classified
+    assert completed["progress_at"] == graded
 
 
 async def contents(conn: Session) -> dict[str, str]:
@@ -521,11 +560,11 @@ async def test_a_replay_job_from_overview_writes_only_to_the_evaluation_tables(
     await work_out(worker.JobWorker(db, SCHEDULED, priced.gate(SCHEDULED)))
     after = await contents(conn)
     changed = {t for t in before if before[t] != after[t]}
-    # Its job, its chunks' work items and what they hold, run and call journal; nothing of the
+    # Its job, chunks, claims and holds, run and call journal; nothing of the
     # pipeline moves, verdicts and the outbox included, nor what the status document reads of the
     # providers.
     evaluated = {"eval_runs", "eval_labels", "eval_results", "runs", "inference_calls"}
-    assert changed == evaluated | {"jobs", "work_items", "work_holds"}
+    assert changed == evaluated | {"jobs", "work_items", "work_holds", "work_attempts"}
     done = await in_read(conn, jobs_store.get, job["id"])
     assert (done["state"], done["done"], done["counts"]["graded"]) == ("done", 3, 3)
     shown = await in_read(conn, quality.replay_recall)

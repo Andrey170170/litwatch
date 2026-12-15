@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, LiteralString
 
+from psycopg.types.json import Jsonb
+
 from litwatch.core import FAILED_RUNS, Paper, TaxonomyClass, Weight
 from litwatch.core.digests import PUBLISHED
 from litwatch.core.fulltext import (
@@ -86,12 +88,17 @@ async def submit(
     )
 
 
-async def night_swept(unit: WriteUnit, night_id: int, *, reconciled: int, runs: int) -> None:
+async def night_swept(
+    unit: WriteUnit, night_id: int, *, reconciled: int, runs: int, step_id: int | None = None
+) -> None:
     """A nightly's passes step, once the queue is reconciled (`reconciled` papers settled):
-    under the nightly's row lock, the base's retry sweep (`retry_failed`), and both counts added
-    to the night's run, in this unit. Done once: a step tried again finds it done
+    under the nightly's row lock, the retry sweep (`retry_failed`) and both counts recorded
+    on the night's run and the step in this unit. A step tried again finds it done
     (`scope.swept`), so neither is counted twice and no pass the night has failed is retried
     again. The unit holds the taxonomy lock shared, as `retry_failed` does."""
+    # Cancellation and step completion take the child row before the parent.
+    if step_id is not None:
+        await work.hold(unit, step_id)
     await work.hold(unit, night_id)
     row = await (
         await unit.execute(
@@ -104,6 +111,12 @@ async def night_swept(unit: WriteUnit, night_id: int, *, reconciled: int, runs: 
     retried = await retry_failed(unit, runs)
     await work.merge_scope(unit, night_id, {"swept": True})
     counts = {"fulltext_reconciled": reconciled, "fulltext_retried": retried}
+    if step_id is not None:
+        await unit.execute(
+            "UPDATE work_items SET progress = progress || %s, progress_at = clock_timestamp() "
+            "WHERE id = %s",
+            (Jsonb(counts), step_id),
+        )
     await runs_store.add_counts(unit, row["run_id"], counts)
 
 

@@ -161,7 +161,7 @@ class JobWorker:
                 await jobs_store.submit(unit, job_id, how="ensure")
 
     async def __call__(self, item: WorkItem) -> Later | None:
-        waited = Later(datetime.now(UTC) + WAIT)
+        waited = Later(datetime.now(UTC) + WAIT, reason="hold")
         job_id = int(item.key)
         async with self.registry:
             self.active.add(job_id)
@@ -175,7 +175,7 @@ class JobWorker:
             except Exception:
                 # Its end not recorded, the job may still run: the chunk is kept, to try again.
                 log.exception("jobs: job %s's failure could not be recorded", item.key)
-                return waited
+                return Later(waited.at, reason="retry", failed=True)
             raise
         finally:
             async with self.registry:
@@ -198,7 +198,7 @@ class JobWorker:
                         await jobs_store.arrange(unit, job_id)
                     return None  # ended, or not run, meanwhile: nothing to do
                 if job["wake_at"] is not None and job["wake_at"] > datetime.now(UTC):
-                    return Later(job["wake_at"])
+                    return Later(job["wake_at"], reason="schedule")
                 async with self.registry:  # decided and reserved at once
                     mine = self._mine(job)
                     ours = len(self.open.keys() | self.starting) - (job_id in self.open)

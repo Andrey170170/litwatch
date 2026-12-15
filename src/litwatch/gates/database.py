@@ -46,7 +46,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
+import sys
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -59,6 +59,8 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
+from types import CodeType
 from typing import Any, Literal, LiteralString, Self
 
 import psycopg
@@ -67,7 +69,8 @@ from psycopg.abc import Params
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from litwatch.gates.context import Work, attribution, current_work
+from litwatch.gates.context import Attribution, Work, attributed, attribution, current_work
+from litwatch.gates.pressure import DatabasePressure, Share, UnitTiming, snapshot
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +81,52 @@ type TaxonomyLock = Literal["shared", "exclusive"]
 # A lock other than the taxonomy's and the papers', as a write unit names it: its name, with
 # what it is taken for when it has a second key (`("rerun", topic)`).
 type Named = str | tuple[str, str | int]
+type Observer = Callable[[str, str, float, str, dict[str, int | float | str]], None]
+
+_TELEMETRY = Attribution.system("telemetry")
+# The gates construct these labels in shared helpers from its own vocabulary.
+_GATE_OPERATIONS = frozenset(
+    (
+        "journal: accept",
+        "journal: account error",
+        "journal: batch adopted",
+        "journal: batch rows",
+        "journal: batched",
+        "journal: cached",
+        "journal: lookup",
+        "journal: open batches",
+        "journal: record",
+        "journal: retally",
+        "journal: refused",
+        "journal: reject",
+        "journal: settle batch",
+        "journal: settle batch: runs",
+        "journal: start",
+        "journal: unsent",
+        "journal: unsent: runs",
+        "work: take",
+        "work: renew",
+        "work: take back",
+        "work: retire",
+        "work: register",
+        "work: beat",
+        "work: cancel",
+        "work: fail",
+        "work: try again",
+        "work: wait",
+        "work: end",
+        "work: give back",
+    )
+)
+
+
+def _operation(name: str, site: CodeType) -> str:
+    """Keep labels defined in code. For a dynamic name, use the calling function's identity."""
+    if name in _GATE_OPERATIONS or name in site.co_consts:
+        return name
+    module = site.co_filename.rsplit("/", 1)[-1].removesuffix(".py")
+    return f"{module}.{site.co_qualname}"
+
 
 # Set to 1, a nesting violation raises; otherwise it is logged and work carries on. Read at
 # each check. Tests and a development `serve` set it (docs/agents/dev-host.md).
@@ -227,20 +276,22 @@ def attributed_call(where: str) -> None:
 
 
 @asynccontextmanager
-async def _entered(unit: ReadUnit) -> AsyncIterator[None]:
+async def _entered(unit: ReadUnit, timing: UnitTiming, site: CodeType) -> AsyncIterator[None]:
     """`unit` is the task's open unit for the block. It is closed at the end, and a slow one
     logged."""
     outer = _unit.get()
     _unit.set(unit)
-    started = time.monotonic()
+    started = monotonic()
     try:
         yield
     finally:
         unit._conn = None
         _unit.set(outer)
-        lasted = time.monotonic() - started
-        if lasted > SLOW_UNIT_SECONDS:
-            log.warning("slow unit: %r was open for %.1fs", unit.name, lasted)
+        lasted = monotonic() - started
+        timing.open_ms = lasted * 1000
+        timing.slow = lasted > SLOW_UNIT_SECONDS
+        if timing.slow:
+            log.warning("slow unit: %r was open for %.1fs", _operation(unit.name, site), lasted)
 
 
 # -- units -----------------------------------------------------------------------------------------
@@ -306,6 +357,21 @@ class WriteUnit(ReadUnit):
         self.locks: tuple[Named, ...] = ()
         self._papers: set[str] = set()
         self._at_commit: dict[Hashable, Callable[[], Awaitable[None]]] = {}
+        self._timing: UnitTiming | None = None
+
+    async def _locking[T](self, acquire: Awaitable[T]) -> T:
+        timing = self._timing
+        if timing is None:
+            return await acquire
+        started = monotonic()
+        try:
+            return await acquire
+        finally:
+            timing.lock_ms += (monotonic() - started) * 1000
+
+    async def lock_row(self, query: Query, params: Params | None = None) -> None:
+        """Time a statement whose only purpose is to acquire a row lock."""
+        await self._locking(self.execute(query, params))
 
     def at_commit(self, key: Hashable, write: Callable[[], Awaitable[None]]) -> None:
         """Make `write` the unit's last, run as the block ends without error, just before the
@@ -338,7 +404,9 @@ class WriteUnit(ReadUnit):
         if new:
             lock = LOCKS["paper"]
             statement = _statement("pg_advisory_xact_lock", lock)
-            await self.executemany(statement, [_params(lock, paper_id) for paper_id in new])
+            await self._locking(
+                self.executemany(statement, [_params(lock, paper_id) for paper_id in new])
+            )
             self._papers.update(new)
 
     async def _take(
@@ -349,10 +417,12 @@ class WriteUnit(ReadUnit):
             shared = self.taxonomy == "shared"
             function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
             lock = LOCKS["taxonomy"]
-            await self.execute(_statement(function, lock), _params(lock, None))
+            await self._locking(self.execute(_statement(function, lock), _params(lock, None)))
         await self._lock_papers(papers)
         for lock, arg in locks:
-            await self.execute(_statement("pg_advisory_xact_lock", lock), _params(lock, arg))
+            await self._locking(
+                self.execute(_statement("pg_advisory_xact_lock", lock), _params(lock, arg))
+            )
         self.locks = tuple(lock.name if arg is None else (lock.name, arg) for lock, arg in locks)
 
 
@@ -365,7 +435,9 @@ async def _fence(unit: WriteUnit, work: Work) -> None:
     clock: a locking statement that waited judges by the time it started, so a lease that
     lapsed while it waited would pass."""
     item = work.item
-    await unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR KEY SHARE", (item.id,))
+    await unit._locking(
+        unit.execute("SELECT 1 FROM work_items WHERE id = %s FOR KEY SHARE", (item.id,))
+    )
     held = await (
         await unit.execute(
             "SELECT 1 FROM work_items WHERE id = %s AND lease_token = %s "
@@ -398,8 +470,6 @@ class Shares:
 # `serve`'s pool, and every process's: 14 connections (docs/plans/a3-lanes.md).
 POOL = Shares()
 
-type _Share = Literal["work_gate", "workers", "rest"]
-
 
 class DatabaseGate:
     """One pool of connections to one database, and the units and locks on it. One per process;
@@ -423,8 +493,10 @@ class DatabaseGate:
         timeout: float = 30.0,
     ) -> None:
         self._dsn, self._schema, self.timeout = dsn, schema, timeout
+        self.observe: Observer | None = None
+        self._waiting: dict[asyncio.Task[Any] | None, UnitTiming] = {}
         self._turns = asyncio.Semaphore(max(1, shares.workers // 2))
-        self._shares: dict[_Share, tuple[asyncio.Semaphore, int]] = {
+        self._shares: dict[Share, tuple[asyncio.Semaphore, int]] = {
             "work_gate": (asyncio.Semaphore(shares.work_gate), shares.work_gate),
             "workers": (asyncio.Semaphore(shares.workers), shares.workers),
             "rest": (asyncio.Semaphore(shares.rest), shares.rest),
@@ -473,20 +545,24 @@ class DatabaseGate:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    def pressure(self) -> DatabasePressure:
+        """Connection waiters on this gate's event loop, including before pool checkout."""
+        return snapshot(self._waiting.values(), self._shares)
+
     def _turn(self, bounded: bool) -> AbstractAsyncContextManager[Any]:
         """A bounded unit's turn among the others, held until its connection is back; waited
         for untimed. Nothing for an unbounded one."""
         return self._turns if bounded else nullcontext()
 
     @staticmethod
-    def _share(*, work_gate: bool, bounded: bool) -> _Share:
+    def _share(*, work_gate: bool, bounded: bool) -> Share:
         """The share a unit opened now takes its connection from (the module's docstring)."""
         if work_gate:
             return "work_gate"
         return "workers" if bounded or current_work() is not None else "rest"
 
     @asynccontextmanager
-    async def _connection(self, name: str, share: _Share) -> AsyncIterator[Connection]:
+    async def _connection(self, name: str, share: Share) -> AsyncIterator[Connection]:
         """A connection from the pool for the unit `name`, once its `share` has room: the two
         waited for within the gate's `timeout`."""
         places, of = self._shares[share]
@@ -503,6 +579,8 @@ class DatabaseGate:
         except TimeoutError as exc:
             raise PoolTimeoutError(starved) from exc
         try:
+            if (timing := self._waiting.get(asyncio.current_task())) is not None:
+                timing.advance("checkout")
             try:
                 conn = await self._pool.getconn(max(deadline - clock(), 0.0))
             except PoolTimeout as exc:
@@ -515,24 +593,82 @@ class DatabaseGate:
             places.release()
 
     @asynccontextmanager
-    async def read(
+    async def _admitted(
+        self, name: str, site: CodeType, *, kind: str, bounded: bool, share: Share
+    ) -> AsyncGenerator[tuple[Connection, UnitTiming]]:
+        """Track the three admission stages and observe the unit after releasing its places."""
+        observe, who = self.observe, attribution()
+        task = asyncio.current_task()
+        started = monotonic()
+        timing = UnitTiming(share, started, "bounded" if bounded else "share", started)
+        self._waiting[task] = timing
+        outcome = "ok"
+        try:
+            async with self._turn(bounded):
+                if bounded:
+                    timing.advance("share")
+                async with self._connection(name, share) as conn:
+                    timing.advance(None)
+                    del self._waiting[task]
+                    yield conn, timing
+        except (PoolTimeoutError, TimeoutError):
+            outcome = "timeout"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            if timing.stage is not None:
+                timing.advance(None)
+                del self._waiting[task]
+            if observe is not None and who is not None and who != _TELEMETRY:
+                duration_ms = (monotonic() - started) * 1000
+                detail = {
+                    "kind": kind,
+                    "share": share,
+                    "bounded": int(bounded),
+                    "bounded_ms": timing.bounded_ms,
+                    "share_ms": timing.share_ms,
+                    "checkout_ms": timing.checkout_ms,
+                    "lock_ms": timing.lock_ms,
+                    "open_ms": timing.open_ms,
+                    "slow": int(timing.slow),
+                }
+                try:
+                    with attributed(who):
+                        observe("database", _operation(name, site), duration_ms, outcome, detail)
+                except (Exception, asyncio.CancelledError):
+                    log.error("database observer failed")
+
+    def read(
         self, name: str, *, bounded: bool = False, work_gate: bool = False
-    ) -> AsyncIterator[ReadUnit]:
+    ) -> AbstractAsyncContextManager[ReadUnit]:
         """A read unit: a repeatable-read, read-only transaction, so every read in it sees one
         snapshot and Postgres refuses a write. It takes no advisory lock. `bounded`: it waits
         its turn among the bounded units first; `work_gate`: it is the Work gate's own (the
         module's docstring)."""
+        return self._read(name, bounded, work_gate, sys._getframe(1).f_code)
+
+    @asynccontextmanager
+    async def _read(
+        self, name: str, bounded: bool, work_gate: bool, site: CodeType
+    ) -> AsyncIterator[ReadUnit]:
         outside_unit(f"opening unit {name!r}")
         attributed_call(f"unit {name!r}")
         share = self._share(work_gate=work_gate, bounded=bounded)
-        async with self._turn(bounded), self._connection(name, share) as conn:
+        async with self._admitted(name, site, kind="read", bounded=bounded, share=share) as (
+            conn,
+            timing,
+        ):
             unit = ReadUnit(name, conn)
-            async with _entered(unit), conn.transaction():
+            async with _entered(unit, timing, site), conn.transaction():
                 await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 yield unit
 
-    @asynccontextmanager
-    async def write(
+    def write(
         self,
         name: str,
         *,
@@ -541,7 +677,7 @@ class DatabaseGate:
         locks: Iterable[Named] = (),
         bounded: bool = False,
         work_gate: bool = False,
-    ) -> AsyncIterator[WriteUnit]:
+    ) -> AbstractAsyncContextManager[WriteUnit]:
         """A write unit: a transaction that takes the locks named here as it opens, in the
         gate's order whatever order they are named in, commits at the end of the block and
         rolls back if the block raises.
@@ -551,6 +687,21 @@ class DatabaseGate:
         lock more as it finds them (`WriteUnit.lock_papers`). `locks` are the others, by name,
         or name and argument (`("rerun", topic)`). `bounded`: it waits its turn among the bounded
         units first; `work_gate`: it is the Work gate's own (the module's docstring)."""
+        return self._write(
+            name, taxonomy, papers, locks, bounded, work_gate, sys._getframe(1).f_code
+        )
+
+    @asynccontextmanager
+    async def _write(
+        self,
+        name: str,
+        taxonomy: TaxonomyLock | None,
+        papers: Iterable[str],
+        locks: Iterable[Named],
+        bounded: bool,
+        work_gate: bool,
+        site: CodeType,
+    ) -> AsyncIterator[WriteUnit]:
         if taxonomy not in (None, "shared", "exclusive"):
             raise ValueError(f"the taxonomy lock is shared or exclusive, not {taxonomy!r}")
         if isinstance(papers, str):
@@ -563,9 +714,13 @@ class DatabaseGate:
         attributed_call(f"unit {name!r}")
         work = current_work()
         share = self._share(work_gate=work_gate, bounded=bounded)
-        async with self._turn(bounded), self._connection(name, share) as conn:
+        async with self._admitted(name, site, kind="write", bounded=bounded, share=share) as (
+            conn,
+            timing,
+        ):
             unit = WriteUnit(name, conn, taxonomy)
-            async with _entered(unit), conn.transaction():
+            unit._timing = timing
+            async with _entered(unit, timing, site), conn.transaction():
                 if work is not None:
                     await _fence(unit, work)
                 await unit._take(paper_ids, others)

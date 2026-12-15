@@ -13,18 +13,19 @@ from litwatch.api import create_app
 from litwatch.config import Config
 from litwatch.core import Hand, Publication
 from litwatch.core.work import PUBLICATIONS
+from litwatch.core.work import command as command_class
 from litwatch.jobs import publications as lookups
 from litwatch.jobs import scheduler
 from litwatch.publications import SourceError, dblp
 from litwatch.publications.bibtex import Cited, entries
 from litwatch.store import papers as papers_store
 from litwatch.store import publications as store
-from litwatch.store import work
+from litwatch.store import work, work_history
 from tests import settling
 from tests.conftest import AppClient, gate_on, paper
 from tests.scripted import CONFIG
 from tests.sessions import Session, in_read, in_write
-from tests.working import QUIET, in_an_item, items_of, served, until
+from tests.working import QUIET, ended, in_an_item, items_of, served, until
 
 TOKEN = "s3cret"
 NIPS = Publication(
@@ -273,6 +274,63 @@ async def test_a_run_stops_when_dblp_keeps_failing(db: Session, gate, monkeypatc
     rec = await (await db.execute("SELECT error FROM runs WHERE kind = 'publications'")).fetchone()
     assert "stopped after 2 failures" in rec["error"]
     assert set(await in_read(db, store.due, 10)) == {P.id, Q.id}  # still due: nothing was stored
+    (item,) = await items_of(db, "test:publications", "publications")
+    assert item["progress_at"] is None
+
+
+async def test_an_unpublished_check_clears_a_running_publications_alarm(db: Session, gate):
+    checking = asyncio.Event()
+    first_answer = asyncio.Event()
+    next_check = asyncio.Event()
+
+    class Paused(Source):
+        async def find(self, paper_id, title=None, doi=None):
+            if self.asked:
+                next_check.set()
+                await asyncio.Event().wait()
+            checking.set()
+            await first_answer.wait()
+            return await super().find(paper_id, title, doi)
+
+    source = Paused()
+    config = CONFIG.model_copy(update={"schedule": QUIET})
+    klass = command_class("publications")
+    async with served(gate, config, publications=source):
+        item = await in_write(db, work.submit, klass, "check", scope={"limit": 2})
+        async with asyncio.timeout(10):
+            await checking.wait()
+            await db.execute(
+                "UPDATE work_items SET active_since = now() - interval '16 minutes' WHERE id = %s",
+                (item.id,),
+            )
+            (alarm,) = await in_read(db, work_history.incidents)
+            assert (alarm.work_id, alarm.code) == (item.id, "stalled")
+            first_answer.set()
+            await next_check.wait()
+        check = await in_read(db, store.get, source.asked[0])
+        (running,) = await items_of(db, klass.kind, "check")
+        assert check is not None and check["record"] is None
+        assert running["state"] == "running" and running["progress_at"] is not None
+        assert running["progress_at"] >= check["checked_at"]
+        assert await in_read(db, work_history.incidents) == []
+
+
+async def test_publication_check_rolls_back_when_progress_cannot_commit(db: Session, gate):
+    await db.execute(
+        "ALTER TABLE work_items ADD CONSTRAINT no_publication_progress "
+        "CHECK (kind <> 'command:publications' OR progress_at IS NULL)"
+    )
+    config = CONFIG.model_copy(update={"schedule": QUIET})
+    klass = command_class("publications")
+    source = Source({P.id: NIPS, Q.id: NIPS})
+    async with served(gate, config, publications=source):
+        item = await in_write(db, work.submit, klass, "check", scope={"limit": 1})
+        await until(ended(gate, item.id), "the publications command ends")
+    (failed,) = await items_of(db, klass.kind, "check")
+    assert failed["outcome"] == "failed" and "no_publication_progress" in failed["error"]
+    assert failed["progress_at"] is None
+    assert await in_read(db, store.get, source.asked[0]) is None
+    assert await events(db) == []
 
 
 async def test_the_owners_choice_is_kept_and_copy_looks_up_only_one_paper(db: Session, gate):

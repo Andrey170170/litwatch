@@ -10,9 +10,8 @@ change of the paper, which rechecks under the paper's lock that the paper is sti
 step (record once: `classification.record`, `analysis.record`, `grading.record`): two jobs that
 take the same due paper (a Process job and the nightly) record one result, and one event.
 
-The nightly's judging steps (`judging`) also record, with each result, what they took on and
-how it ended (D8, `store.runs.judged`), a failure another try recorded first included; no
-other caller's do."""
+The nightly's judging steps also commit their counters and what they took on and how it
+ended (D8), including judgment evidence for a failure another try recorded first."""
 
 from __future__ import annotations
 
@@ -31,6 +30,7 @@ from litwatch.core.classification import Thresholds, rules_version
 from litwatch.core.fulltext import LEASE, RECONCILE_LOOKBACK
 from litwatch.core.taxonomy import judging_version
 from litwatch.feedback import word
+from litwatch.gates.context import current_work
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.intake.collect import missed
 from litwatch.integrations import archive as archive_integration
@@ -39,18 +39,22 @@ from litwatch.store import analyses as analyses_store
 from litwatch.store import classifications as classifications_store
 from litwatch.store import failures as failures_store
 from litwatch.store import fulltext as fulltext_store
+from litwatch.store import night_progress, runs
 from litwatch.store import papers as papers_store
-from litwatch.store import runs
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import verdicts as verdicts_store
 from litwatch.store import work as queue
 
 log = logging.getLogger(__name__)
+_PASS_PROGRESS_CHUNK = 100  # open pass items checked between progress writes
 
 
 async def timed(run: ModelRun, service: Awaitable[dict[str, Any] | None]) -> dict[str, Any]:
-    """A step's result, its one shape: the counts its Service added to `run` (a run of the step's
-    own record, `jobs.context.on_run`), when it started and ended, and what more it returned."""
+    """A step's result: its remaining in-memory counts, times and service output.
+
+    Counts committed directly on the nightly's run stay out of this result: the parent's
+    final turn adds only the deferred counts.
+    """
     started = datetime.now(UTC)
     extra = await service or {}
     ended = datetime.now(UTC)
@@ -63,7 +67,13 @@ async def timed(run: ModelRun, service: Awaitable[dict[str, Any] | None]) -> dic
 
 
 async def collect(
-    db: DatabaseGate, config: Config, run: ModelRun, since: datetime, today: date | None = None
+    db: DatabaseGate,
+    config: Config,
+    run: ModelRun,
+    since: datetime,
+    today: date | None = None,
+    *,
+    night_step: int | None = None,
 ) -> dict[str, Any]:
     """Harvest arXiv from `since`, recorded on the run: what it fetched, inserted and updated,
     and the harvest's details, a try again of the step adding to what an earlier one recorded
@@ -78,17 +88,21 @@ async def collect(
         run.run_id,
         archive=archive_integration.harvester(config),
         rules=word.rules(config),
+        night_step=night_step,
     )
     async with db.write("nightly: intake") as unit:
         await runs.harvested(
             unit,
             run.run_id,
             fetched=result.fetched,
-            inserted=result.inserted,
-            updated=result.updated,
+            inserted=result.inserted if night_step is None else 0,
+            updated=result.updated if night_step is None else 0,
             intake=result.details,
         )
-    run.add("rewritten", len(result.rewritten))
+        if night_step is not None and result.fetched == 0:
+            await runs.add_counts(unit, run.run_id, {"rewritten": 0})
+    if night_step is None:
+        run.add("rewritten", len(result.rewritten))
     day = today or datetime.now(UTC).date()
     return {"coverage": {"day": day.isoformat(), "missed": missed(result.details, day)}}
 
@@ -100,12 +114,12 @@ async def classify(
     limit: int | None = None,
     ids: list[str] | None = None,
     *,
-    judging: bool = False,
+    night_step: int | None = None,
 ) -> None:
     """Classify every paper whose current text has no classification, up to `limit`, of `ids`
     when given (a job's papers). A paper whose answers were unusable `FAILED_RUNS` runs in a row
-    is left for the owner (awaiting classification). With `judging`, the nightly's: each
-    result also records the judging evidence (`_judged`)."""
+    is left for the owner (awaiting classification). With `night_step`, the nightly's: each
+    result also records its judging evidence and progress."""
     async with db.read("classify: due") as unit:
         tree = await taxonomy_store.load(unit)
         due = [] if tree is None else await classifications_store.due(unit, FAILED_RUNS, limit, ids)
@@ -119,18 +133,24 @@ async def classify(
         papers, tree, run.gateway, thresholds, failed_runs=runs_
     ) as found:
         async for c in found:
+            failed = c.error is not None
+            counter = "classification_failed" if failed else "classified"
             async with word.change(
                 db, c.paper.id, cause=Cause.VERDICT, rules=rules, name="record classification"
             ) as done:
-                retried = judging and await _retried(done.unit, run, c.paper, "classification")
+                retried = night_step is not None and await _retried(
+                    done.unit, run, c.paper, "classification"
+                )
                 recorded = await classification.record(done.unit, c)
-                if judging and (recorded or c.duplicate):
-                    await runs.judged(
-                        done.unit, run.run_id, "classify", c.paper.id,
-                        failed=c.error is not None, retried=retried,
+                if night_step is not None and (recorded or c.duplicate):
+                    await night_progress.judged(
+                        done.unit, night_step, run.run_id, "classify", c.paper.id,
+                        counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
-            if recorded:
-                run.add("classified" if c.error is None else "classification_failed")
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
+            if recorded and night_step is None:
+                run.add(counter)
 
 
 async def analyse(
@@ -140,32 +160,38 @@ async def analyse(
     limit: int | None = None,
     ids: list[str] | None = None,
     *,
-    judging: bool = False,
+    night_step: int | None = None,
 ) -> None:
     """Analyse every paper whose current text is classified and not analysed, up to `limit`, of
     `ids` when given. A paper whose answers were unusable `FAILED_RUNS` runs in a row is left for
     the owner, who can have it tried again. A paper whose analysis says it releases code or
-    weights has its links found, once per arXiv version (`links.due`). With `judging`, the
+    weights has its links found, once per arXiv version (`links.due`). With `night_step`, the
     nightly's (`classify`)."""
     async with db.read("analyse: due") as unit:
         papers = await analyses_store.due(unit, FAILED_RUNS, limit, ids)
     rules = word.rules(config)
     async with analysis.analyse(papers, run.gateway) as found:
         async for a in found:
+            failed = a.error is not None
+            counter = "analysis_failed" if failed else "analysed"
             async with word.change(
                 db, a.paper.id, cause=Cause.VERDICT, rules=rules, name="record analysis"
             ) as done:
-                retried = judging and await _retried(done.unit, run, a.paper, "analysis")
+                retried = night_step is not None and await _retried(
+                    done.unit, run, a.paper, "analysis"
+                )
                 recorded = await analysis.record(done.unit, a)
-                if judging and (recorded or a.duplicate):
-                    await runs.judged(
-                        done.unit, run.run_id, "analyse", a.paper.id,
-                        failed=a.error is not None, retried=retried,
+                if night_step is not None and (recorded or a.duplicate):
+                    await night_progress.judged(
+                        done.unit, night_step, run.run_id, "analyse", a.paper.id,
+                        counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
                 if recorded and rules.find_links:
                     await links.due(done.unit, [a.paper.id])
-            if recorded:
-                run.add("analysed" if a.error is None else "analysis_failed")
+            if recorded and night_step is None:
+                run.add(counter)
 
 
 async def retry_links(db: DatabaseGate, config: Config) -> None:
@@ -186,7 +212,7 @@ async def grade(
     pin: Pin | None = None,
     ladder: dict[str, Any] | None = None,
     job: int | None = None,
-    judging: bool = False,
+    night_step: int | None = None,
 ) -> dict[str, Any]:
     """Grade every paper whose current text is due a grading for some topic, up to `limit`
     papers, of `ids` when given (`grading.due`). A grading whose answers were unusable
@@ -206,7 +232,7 @@ async def grade(
     yet to classify (`pending`), which classification may yet give it. A grading recorded after
     the topic was edited, or what a class re-run judges under moved (`stale`), is dropped.
     Returns the ladder after it (empty for the nightly's) and those three lists of papers. With
-    `judging`, the nightly's (`classify`)."""
+    `night_step`, the nightly's (`classify`)."""
     ladder = dict(ladder or {})
     held: dict[str, list[str]] = {"night": [], "pending": [], "stale": []}
     rerun = topic is not None or pin is not None
@@ -256,6 +282,8 @@ async def grade(
                     "refused": [] if g.stops else sorted(g.refused),
                 }
                 continue
+            failed = g.verdict is None
+            counter = "grading_failed" if failed else "graded"
             async with word.change(
                 db, paper_id, cause=Cause.VERDICT, rules=rules, job=job, name="record grading"
             ) as done:
@@ -265,15 +293,21 @@ async def grade(
                     for reason in why:
                         held[reason].append(paper_id)
                     continue
-                retried = judging and await _retried(done.unit, run, g.due.paper, "grading", slug)
+                retried = night_step is not None and await _retried(
+                    done.unit, run, g.due.paper, "grading", slug
+                )
                 recorded = await grading.record(done.unit, g, versioned=rerun)
-                if judging and (recorded or g.duplicate):
-                    await runs.judged(
-                        done.unit, run.run_id, "grade", paper_id, failed=g.verdict is None,
+                if night_step is not None and (recorded or g.duplicate):
+                    await night_progress.judged(
+                        done.unit, night_step, run.run_id, "grade", paper_id,
+                        counter if recorded else None, failed=failed,
                         topic=slug, retried=retried,
                     )  # fmt: skip
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
             if recorded:
-                run.add("graded" if g.verdict is not None else "grading_failed")
+                if night_step is None:
+                    run.add(counter)
                 ladder.pop(_rung(paper_id, slug, topic), None)
     if passes:
         async with db.write("grading passes") as unit:  # only once every grading is recorded
@@ -391,6 +425,7 @@ async def reclassify(
             if now is None or not await papers_store.still_current(changed.unit, papers[paper_id]):
                 continue  # derived, or classified again, meanwhile; or its text changed
             await classification.rederive(changed.unit, papers[paper_id], tree, now, thresholds)
+            night_progress.record_progress(changed.unit)
     asked = [papers[p] for p in found.classify if p in papers]
     async with classification.classify(asked, tree, run.gateway, thresholds) as answers:
         async for c in answers:
@@ -405,6 +440,8 @@ async def reclassify(
                         held[reason].append(c.paper.id)
                     continue
                 recorded = await classification.record(changed.unit, c, versioned=True)
+                if recorded:
+                    night_progress.record_progress(changed.unit)
             if recorded:
                 run.add("classified")
     return held
@@ -499,26 +536,36 @@ async def text_passes(
     revision), so a trigger missed costs at most a night (pipeline.md, sections 6 and 8), and
     every open pass given an item; then, once for the night, the failed passes with fewer than
     `FAILED_RUNS` failed runs made ready, and how many papers were reconciled and passes retried
-    counted on the night's run as that commits (`store.fulltext.night_swept`). The passes
-    themselves are the passes lane's queue work, worked by their items (`fulltext.worker`);
-    with no archive (`archived`) none is, and they wait. Its other counts are on `run`."""
+    counted on the night's run and the step as that commits (`store.fulltext.night_swept`).
+    The passes themselves are the passes lane's queue work, worked by their items
+    (`fulltext.worker`); with no archive (`archived`) none is, and they wait.
+    Its other counts are on `run`."""
     if job is not None:
         if archive is None:
             return Counter()
         return await fulltext.work(db, config, archive, run=run, job=job, limit=limit)
     assert night is not None  # a step's scope is a night or a re-run
+    work = current_work()
+    step_id = work.item.id if work is not None and work.item.parent == night else None
     async with db.write("take back text passes", taxonomy="shared") as unit:
         await fulltext_store.take_back(unit, LEASE, run.run_id)
     async with db.read("reconcile text passes") as unit:
         reconciled = await fulltext_store.candidates(unit, RECONCILE_LOOKBACK)
-    await word.settle_all(db, reconciled, cause=Cause.VERDICT, rules=word.rules(config))
+    await word.settle_all(
+        db, reconciled, cause=Cause.VERDICT, rules=word.rules(config),
+        on_chunk=night_progress.record_progress,
+    )  # fmt: skip
     async with db.read("text passes: open") as unit:
         found = await fulltext_store.open_ids(unit)
-    for pass_id in found:  # each in a unit of its own, as a sweep does
+    for checked, pass_id in enumerate(found, 1):  # each in a unit of its own
         async with db.write("text passes: items") as unit:
             await fulltext_store.submit_open(unit, pass_id)
+            if checked % _PASS_PROGRESS_CHUNK == 0 or checked == len(found):
+                night_progress.record_progress(unit)
     async with db.write("text passes: retry", taxonomy="shared") as unit:
-        await fulltext_store.night_swept(unit, night, reconciled=len(reconciled), runs=FAILED_RUNS)
+        await fulltext_store.night_swept(
+            unit, night, reconciled=len(reconciled), runs=FAILED_RUNS, step_id=step_id
+        )
     if not archived:
         log.warning("no archive configured: full-text passes wait")
     return Counter()
@@ -534,10 +581,12 @@ def cutoff(config: Config, deadline: datetime | None, batching: bool, graded: da
     return deadline if batching else min(deadline, waited)
 
 
-async def write_digests(db: DatabaseGate, config: Config, run: ModelRun, today: date) -> None:
+async def write_digests(
+    db: DatabaseGate, config: Config, run: ModelRun, today: date, *, night_step: int | None = None
+) -> None:
     """The night's digests, those of `today`."""
     async with db.read("digests: taxonomy") as unit:
         tree = await taxonomy_store.load(unit)
     if tree is None:
         return
-    await digests.nightly(db, run, tree, today, rules=word.rules(config))
+    await digests.nightly(db, run, tree, today, rules=word.rules(config), night_step=night_step)

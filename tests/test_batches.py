@@ -3037,7 +3037,8 @@ async def test_a_settled_batchs_answer_is_shared_with_another_item_before_its_ca
         return await accept(*args, **kwargs)
 
     monkeypatch.setattr(journal, "accept", paused)
-    with working(a_work_item(await item_of(conn, run))):
+    starter = a_work_item(await item_of(conn, run))
+    with working(starter):
         first = asyncio.create_task(gw.ask("brief", ask(1)))
     await asyncio.wait_for(accepting.wait(), 3)
     other = await started(conn, "nightly", alive=True)
@@ -3045,6 +3046,7 @@ async def test_a_settled_batchs_answer_is_shared_with_another_item_before_its_ca
     with working(a_work_item(await item_of(conn, other))):
         second = asyncio.create_task(door.ask("brief", ask(1)))
     await asyncio.sleep(0.05)
+    waiting = starter.provider_deadline()
     go.set()
     assert (await asyncio.wait_for(first, 3)).usage.service_tier == "batch"
     shared = await asyncio.wait_for(second, 3)
@@ -3053,6 +3055,7 @@ async def test_a_settled_batchs_answer_is_shared_with_another_item_before_its_ca
     (row,) = await (await conn.execute("SELECT id, output FROM inference_calls")).fetchall()
     assert shared.usage.source_call_id == row["id"] and row["output"] is not None
     await gw.close()
+    assert waiting is None
 
 
 async def test_two_items_asking_one_request_at_once_pay_for_one_normal_call(conn: Session, db):

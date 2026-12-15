@@ -244,8 +244,27 @@ the provider keys, the archive's token; the archive's URL is `LITWATCH_ARCHIVE_U
 format (the `homelab_job_*` family for the nightly and publications jobs, read from the run records, and litwatch's
 own gauges) and `/status` as a `homelab.status/v1` document (the nightly, the pipeline, digests, each integration,
 each model provider, the archive, deep, the budget, the MCP server), for a monitoring system on an internal network.
-From [A4](../architecture/a4-telemetry.md#health-and-history), report operational degradation from current
-work and database pressure too, before the night ends. Keep raw captures off this port.
+The [A4](../architecture/a4-telemetry.md#health-and-history) components `work`, `nightly-work` and `database`
+report operational degradation before the night ends. Keep raw captures off this port.
+
+- `litwatch_work_incidents` counts open items by reason. Warn on the third consecutive operational
+  failure, 30 minutes of unsuccessful archive checks, five minutes waiting while eligible or 15 minutes
+  running without evidence of progress or a justified wait. Scheduled waits, holds and normal polls
+  stay quiet. A heartbeat alone cannot clear an incident. The nightly parent and steps have their
+  own `nightly-work` status, separate from other work.
+- `litwatch_database_waiters` and `litwatch_database_stage_oldest_seconds` separate bounded admission,
+  share and checkout. `litwatch_database_oldest_wait_seconds` tracks continuous wait across stages.
+  A five-second wait degrades the component. A separate slow unit warning starts after checkout.
+  If `litwatch_monitor_database_available` is zero, only local metrics and the database component
+  are available. `litwatch_telemetry_queued` and `litwatch_telemetry_dropped_total` cover this process.
+- `work stats` groups by operation and outcome. The disjoint latency buckets have exclusive upper
+  bounds in milliseconds of 1, 5, 10, 50, 100, 250, 500, 1000, 5000, 15000, 60000, 300000 and
+  900000. The overflow key is −1. Work series count finished claims by end hour. Duration covers
+  the claim lifetime, including the interval until an interruption was detected. Queue time includes
+  planned waits. Use `queued_count` for claims with known queue time and `eligible_ms` for delay
+  after the last observed constraint cleared. Queue series sample the number due in each lane.
+  API series use method and route template. Event detail keeps errors, requests taking at least one
+  second, database units taking at least five seconds and lock waits of at least 100 ms.
 
 The status document says when litwatch cannot do its job; a paper's own failure is the app's (pipeline.md, section 9).
 A nightly's run stays alive while its parent work item is open, including between turns and across restarts.

@@ -1461,24 +1461,33 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     """The Brief P's Focus queued is being written at the cutoff (its call answers only once
     the cutoff has passed): the parent, past the cutoff, waits on for the pass already running,
     and the digests go on with it written, none left."""
-    from litwatch.jobs import steps  # noqa: PLC0415
     from tests import briefs  # noqa: PLC0415
     from tests.fakes import ScriptedProvider  # noqa: PLC0415
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
 
-    cutoffs: list[datetime] = []
+    writing, draining = asyncio.Event(), asyncio.Event()
+    wait, waiting = nightly._waited, digests.waiting
+    boundary = None
 
     class Held(ScriptedProvider):
         async def complete(self, role, request):
             if role.model == briefs.BRIEF_ROLE.model:
-                async with asyncio.timeout(20):
-                    while not cutoffs or datetime.now(UTC) < cutoffs[0] + 2 * TICK:
-                        await asyncio.sleep(0.05)
+                writing.set()
+                await asyncio.wait_for(draining.wait(), 20)
             return await super().complete(role, request)
 
-    def soon(*_) -> datetime:
-        cutoffs.append(datetime.now(UTC) + timedelta(seconds=1))
-        return cutoffs[-1]
+    async def at_cutoff(turn, run_id, night, cutoff):
+        nonlocal boundary
+        if boundary is None:
+            await asyncio.wait_for(writing.wait(), 10)
+            boundary = datetime.now(UTC)
+        return await wait(turn, run_id, night, boundary)
+
+    async def observe(*args, running_by=None):
+        left = await waiting(*args, running_by=running_by)
+        if running_by is not None and left:
+            draining.set()
+        return left
 
     night = await tonight(db, gate)
     await ungraded(db)
@@ -1488,14 +1497,15 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     texts = FakeArchive()
     texts.texts[P.id] = (P.version, briefs.BODY)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: briefs.archive(texts))
-    monkeypatch.setattr(steps, "cutoff", soon)
+    monkeypatch.setattr(nightly, "_waited", at_cutoff)
+    monkeypatch.setattr(digests, "waiting", observe)
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     providers = {n: Held(n, Both().respond) for n in ("anthropic", "openrouter")}
     models = ModelGate(config.models, providers, retry_delays=(0.0,))
     run_id = await nightly_run(gate, config, fetch=False, models=models, night=night, today=TUE)
     assert await briefs_written(db) == 1 and "digest_wait_ended" not in await counted(db, run_id)
     found = await waited(db)
-    assert found["left"] == 0 and found["seconds"] >= 1  # it waited past the cutoff
+    assert draining.is_set() and found["left"] == 0
 
 
 async def test_a_weekly_a_failed_monday_withheld_is_written_by_the_next_good_night_once(

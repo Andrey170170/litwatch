@@ -9,6 +9,8 @@ from time import perf_counter
 import pytest
 
 from litwatch.api import create_app
+from litwatch.api.recorder import Recorder
+from litwatch.gates.context import Attribution, attribution
 from litwatch.gates.database import ReadUnit
 from litwatch.quality import replay
 from tests import settling
@@ -143,7 +145,8 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
     async def counted(self, *args, **kwargs):
         nonlocal statements
-        statements += 1
+        if attribution() != Attribution.system("telemetry"):
+            statements += 1
         return await original(self, *args, **kwargs)
 
     monkeypatch.setattr(ReadUnit, "execute", counted)
@@ -168,9 +171,13 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         for _ in range(SAMPLES):
             # Cold is the first request on a new app/pool, not a Postgres or OS cache flush.
             app = create_app(conn.test_dsn, "bench", db=gate_on(conn))
-            async with AppClient(
-                app, base_url="http://test", headers={"authorization": "Bearer bench"}
-            ) as client:
+            app.state.recorder = Recorder(app.state.db)
+            async with (
+                AppClient(
+                    app, base_url="http://test", headers={"authorization": "Bearer bench"}
+                ) as client,
+                app.state.recorder.running(),
+            ):
                 for samples in observations.values():
                     samples.append(await sample(client, route))
         for phase, samples in observations.items():
@@ -186,6 +193,10 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
             }
             print("\n" + json.dumps(result), flush=True)
             measured[route] = max(max(counts), measured.get(route, 0))
+    recorded = await (
+        await conn.execute("SELECT sum(n) AS requests FROM gate_hourly WHERE gate='api'")
+    ).fetchone()
+    assert recorded and recorded["requests"] == len(FLOWS) * SAMPLES * 2
     assert measured.keys() == BUDGETS.keys()
     for route, count in measured.items():
         assert count <= BUDGETS[route], route

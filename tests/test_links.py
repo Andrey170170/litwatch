@@ -33,6 +33,7 @@ from litwatch.feedback import misses, word
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Done, Later
 from litwatch.intake import batch
+from litwatch.integrations import deep as deep_module
 from litwatch.integrations.deep import Deep, DeepClient
 from litwatch.jobs import steps
 from litwatch.jobs.context import model_run
@@ -369,6 +370,43 @@ async def test_a_find_whose_answer_was_lost_follows_the_same_find(held: Session,
     assert isinstance(await worker(item), Later)  # the submission's answer lost
     assert isinstance(await worker(claimed(item, 2)), Done)
     assert finder.started == 1 and len(finder.sent) == 1  # found by its key, not sent again
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["deadline", "lost-find"])
+async def test_an_unsettled_find_waits_after_a_provider_failure(
+    held: Session, db, monkeypatch, lost
+):
+    await seed.analyse(held, A, code=True)
+    async with db.write("analysed", taxonomy="shared", papers=[A.id]) as unit:
+        await links.due(unit, [A.id])
+    item = await item_of(held, key(1))
+    finder = Finder()
+    finder.hold = not lost
+    sent_keys: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            sent_keys.append(req.headers["idempotency-key"])
+        if lost and len(sent_keys) == 1 and req.url.path == "/links/find-1":
+            finder.keys.clear()
+            finder.finds.clear()
+        return finder.handle(req)
+
+    monkeypatch.setattr(deep_module, "FIND_WAIT", timedelta(seconds=-1))
+    service = Deep(DeepClient("http://deep.test", http=mock(handle), poll_seconds=0))
+    worker = FindWorker(db, archive()[0], service)
+    before = datetime.now(UTC)
+    waited = await worker(item)
+    assert isinstance(waited, Later)
+    assert (waited.reason, waited.failed) == ("provider", True)
+    assert before + worker_module.PAUSE <= waited.at <= datetime.now(UTC) + worker_module.PAUSE
+    assert not await in_read(held, queue.results, item.id)
+
+    finder.hold = False
+    assert (await done(worker, claimed(item, 2))).cost == Decimal("0.01")
+    assert finder.lookups == 1
+    assert len(sent_keys) == (2 if lost else 1)
+    assert len(set(sent_keys)) == 1
 
 
 async def test_a_find_whose_answer_was_lost_is_followed_whatever_came_meanwhile(held: Session, db):

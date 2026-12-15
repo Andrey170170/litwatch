@@ -137,6 +137,8 @@ and position when returning.
 Link the nightly's Text passes step to the actual pass IDs observed at dispatch and during digest waits,
 including work submitted elsewhere and across dates. Preserve those associations when the underlying queue
 changes. Use the digest wait selection itself, which today returns a count in `store.digests.waiting_passes`.
+In P3, show the digest wait and cutoff in item history alongside those pass links. P2 records the
+parent turn and the next check while the nightly retains the cutoff in its scope.
 Keep full-text work in its own group. Distinguish dispatch, waiting and execution. Count each send only at its
 source. Runs and cost keeps the broader spend outside jobs, with the split.
 
@@ -202,6 +204,11 @@ Keep preview questions and replies for inspection in expiring captures only (7 d
 failure). Put only safe summaries and capture IDs in `work_results.body` and `work_items.result` so
 `work follow` cannot replay the bodies.
 
+For the rest of A4, fix realistic credential exposures, external disclosures, data corruption and
+billing errors in the stage that finds them. Record narrow redaction edge cases for the
+[post-rework security review](../backlog.md#privacy-and-security-audit). The owner accepted the two logging
+limitations recorded there when P1 shipped.
+
 ### R4. A preview changes production
 
 Use the same Model gate and provider limits. Select production-eligible answers and refusals independently
@@ -265,6 +272,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   failures and pending decisions first, then recent activity. Keep polling visible active work every ten
   seconds. Recheck eligibility in the owning service before Retry, Cancel or Run now. Show omitted steps,
   withheld digests and waits distinctly. Keep inspection available even without an action.
+  In P3, reconcile Process job counts across interrupted chunks. A classification or analysis can
+  commit before the chunk reports totals. Check that a restart counts it once even when the
+  resumed chunk skips that paper's completed steps.
 - **Model evidence** records role, provider, model, paper when applicable, timing, tokens, charge and the
   reason a call missed batching. Follow a reused answer to its original send. An unknown charge remains
   unknown. Count `ping` charges in actual spend and exclude them from role-cost estimates. If a role has
@@ -272,6 +282,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   Keep the estimate distinct from a hard ceiling. In P4, separate request and reply content from transport
   metadata before redaction. Test that paper prose about tokens survives alongside a removed credential.
   P1's fallback for a truncated error string can discard the rest of a prompt.
+  In P4, surface persistent failures to read a batch's status separately from a healthy batch wait.
+  A failed poll alone leaves the batch running and the Work attempt open. Keep the provider deadline
+  and drain intact and test recovery after polling resumes.
 - **Evaluation files** retain usable default inputs and the labels shipped for Run replay. Keep historical
   runs separately readable. Point each run and report pair at the same untracked output location, including
   ladders. A fresh run must never inherit archived progress or spending.
@@ -418,3 +431,36 @@ Migration 0065 cannot change files already exported by an older CLI, including d
 Before restarting, isolate affected files from reporting and resume. Remove private detail from
 their `error` and `detail` fields before reuse. Preserve `work_result` IDs, answers, charges and
 the `.item` sidecars (or `item.json` for ladders) so recovery can recognize paid work.
+
+## P2 handover
+
+Stop `serve` before switching images. Leave migrations 0066 and 0067 installed for rollback to P1
+and for re-upgrade. They add columns, tables, indexes and a trigger on Work transitions. The older
+writer can resume unfinished work with the same keys, leases and saved charges. It can leave hourly
+expiry pending until P2 resumes. Check open work, batches, costs and delivery cursors on each switch.
+
+After a hard stop, P1 cannot take back a running P2 expiry item. With both images stopped,
+wait for that lease to expire. Run the following on the service database before starting P1.
+The final query must return no rows. Otherwise keep both images stopped until the lease
+expires and repeat. P1 can recover its own supported classes normally.
+
+```sql
+UPDATE work_items SET state='pending', lease_token=NULL, lease_until=NULL,
+    attempt_outcome='interrupted', wait_reason='lease_expired'
+WHERE kind='telemetry' AND state='running' AND lease_until <= now();
+SELECT id, lease_until FROM work_items WHERE kind='telemetry' AND state='running';
+```
+
+A P1 writer releasing a recorded P2 claim without classifying it leaves an interruption marked
+`older_writer`. Use `work gaps` to see the time between recording sessions. An interval can
+include a clean shutdown, a service outage or a period of P1 operation.
+
+Use `litwatch work history ID` after re-upgrade. Claims by an older writer count as missing.
+Expired details count separately. A P1 claim has no attempt record to date a lane release.
+A queue warning immediately after re-upgrade can include time spent waiting for that lane.
+A claim recovered after a hard stop is interrupted at the time
+the service detected it. Its cause and the exact extent of any gap in buffered detail can be unknown.
+For an interrupted P1 nightly, P2 can recover at least the judging successes proved by stored
+judgments. P1 left insufficient evidence to restore every lost failure, harvest or digest count.
+P2 commits these counts with the corresponding writes. The parent's final tally still includes
+deferred counters from earlier steps exactly once.

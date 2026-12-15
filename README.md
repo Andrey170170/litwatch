@@ -60,7 +60,15 @@ litwatch taxonomy settle             # settle the papers taxonomy edits queued, 
 litwatch library sync                # settle effective grades, rarity and the library again
 litwatch publications                # look up published versions
 litwatch work follow 12              # follow item 12 again, after Ctrl-C left it running
+litwatch work history 12             # progress, waits, attempts, outcome and any item cost
+litwatch work events --gate api      # recent slow or failed requests
+litwatch work stats --gate work --hourly --since 2026-12-01 --until 2026-12-02
+litwatch work gaps                   # dropped observations and interrupted sessions
 ```
+
+The four inspection commands after `work follow` print JSON. They read the current schema without
+applying migrations. Use UTC dates with an exclusive end. See [Monitoring](docs/install.md#11-monitoring)
+for filters, thresholds and retention.
 
 The commands that call models or run the pipeline (`nightly`, `intake`, `digests write`, `fulltext`,
 `publications`, `ping`, `eval replay`, `eval classify`, `eval briefs`, `eval ladders`) write a work

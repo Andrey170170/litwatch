@@ -14,7 +14,7 @@ from litwatch import events
 from litwatch.api import app as app_module
 from litwatch.api import create_app
 from litwatch.config import Models
-from litwatch.core.work import DELIVERY, NIGHTLY, NIGHTLY_COMMAND, SETTLE, STEPS, step
+from litwatch.core.work import DELIVERY, EXPIRY, NIGHTLY, NIGHTLY_COMMAND, SETTLE, STEPS, step
 from litwatch.events import dispatch
 from litwatch.events import worker as delivery_worker
 from litwatch.events.worker import DeliveryWorker
@@ -799,13 +799,20 @@ async def test_the_app_delivers_only_to_what_reacts_to_events_and_closes_every_i
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])
+    monkeypatch.setattr(app_module.Recorder, "running", lambda self: contextlib.nullcontext())
     app.state.db = contextlib.nullcontext()  # no database: the gate the lifespan opens
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
     # Deliveries, and what every `serve` runs: the commands, the nightly's parents and steps,
-    # and the settling after taxonomy edits.
-    nightlies = {NIGHTLY.kind, NIGHTLY_COMMAND.kind, SETTLE.kind, *(step(s).kind for s in STEPS)}
-    assert [k for k in served if not k.startswith("command:") and k not in nightlies] == [
+    # settling after taxonomy edits and hourly expiry.
+    always = {
+        NIGHTLY.kind,
+        NIGHTLY_COMMAND.kind,
+        SETTLE.kind,
+        EXPIRY.kind,
+        *(step(s).kind for s in STEPS),
+    }
+    assert [k for k in served if not k.startswith("command:") and k not in always] == [
         outbox.DELIVERY
     ]
     assert list(served[outbox.DELIVERY].loaded.values()) == [recorder]
@@ -844,6 +851,7 @@ async def test_a_sweep_that_fails_as_the_app_starts_still_closes_every_integrati
     # No database, and so no Model gate's journal: no batches to recover.
     models = ModelGate(Models(), {})
     app = create_app("postgresql://unused", "t", models=models, integrations=[deep, recorder])
+    monkeypatch.setattr(app_module.Recorder, "running", lambda self: contextlib.nullcontext())
     app.state.db = contextlib.nullcontext()  # no database: the gate the lifespan opens
     with pytest.raises(psycopg.OperationalError):
         async with app.router.lifespan_context(app):

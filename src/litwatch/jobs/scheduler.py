@@ -149,7 +149,7 @@ class ScheduleWorker:
             if retryable(exc) or isinstance(exc, LeaseLostError):
                 raise  # the gate tries the item again
             log.exception("scheduler: submitting the fires failed")
-            return Later(datetime.now(UTC) + WAIT)
+            return Later(datetime.now(UTC) + WAIT, reason="backoff", failed=True)
 
     async def fires(self) -> Later:
         """Submit each job's fire that is due, and the nightly's next one ahead; returns when
@@ -165,7 +165,7 @@ class ScheduleWorker:
                 if job.work == NIGHTLY and (ahead := _next(job.cron, now)) is not None:
                     await _submit(unit, job.work, ahead)
         after = soonest([job.cron for job in self.todo], now)
-        return Later(after or datetime.now(UTC) + timedelta(days=1))
+        return Later(after or datetime.now(UTC) + timedelta(days=1), reason="schedule")
 
 
 async def _submit(unit: WriteUnit, job: WorkClass, fired: datetime) -> WorkItem:

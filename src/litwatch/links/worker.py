@@ -43,9 +43,10 @@ from litwatch.core.fulltext import TEXT_WAIT
 from litwatch.core.links import RECHECK_EVERY, ReleaseLink, rechecked_again
 from litwatch.core.privacy import deep_failure
 from litwatch.core.work import WorkItem
+from litwatch.gates.context import provider_wait
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Done, Later, TerminalError
-from litwatch.integrations.deep import Deep, Found, RejectedError, find_input
+from litwatch.integrations.deep import FIND_WAIT, Deep, Found, RejectedError, find_input
 from litwatch.links import adapter
 from litwatch.store import links as store
 from litwatch.store import papers as papers_store
@@ -97,14 +98,16 @@ class FindWorker:
             if isinstance(started, Done | Later):
                 return started
             if isinstance(started, str):
-                started = await self.deep.client.follow_find(started)
+                until = datetime.now(UTC) + FIND_WAIT
+                with provider_wait(lambda: until):
+                    started = await self.deep.client.follow_find(started)
             found = started
         except httpx.HTTPError as exc:  # asked again by its key, it is the same find
             log.warning("find links %s: the deep service: %s", paper_id, exc)
-            return Later(datetime.now(UTC) + PAUSE)
+            return Later(datetime.now(UTC) + PAUSE, reason="provider", failed=True)
         if found.unsettled:
             log.warning("find links %s: %s; followed again", paper_id, found.error)
-            return Later(datetime.now(UTC) + PAUSE)
+            return Later(datetime.now(UTC) + PAUSE, reason="provider", failed=True)
         paid = {"model": found.model, "usage": found.usage}
         if found.answer is None:
             result = {"failed": deep_failure(found.error or "the find gave no answer")} | paid
@@ -124,12 +127,12 @@ class FindWorker:
         except ArchiveUnavailable as exc:
             log.info("find links %s: the archive: %s", paper.id, exc)
             if item.attempts < TEXT_TRIES:
-                return Later(datetime.now(UTC) + TEXT_WAIT)
+                return Later(datetime.now(UTC) + TEXT_WAIT, reason="archive", failed=True)
         except ArchiveError as exc:  # no text to be had: the finder starts from the abstract
             log.info("find links %s: no text: %s", paper.id, exc)
         else:
             if text is None and item.attempts < TEXT_TRIES:  # the archive is fetching it
-                return Later(datetime.now(UTC) + TEXT_WAIT)
+                return Later(datetime.now(UTC) + TEXT_WAIT, reason="poll")
         async with self.db.write("find links: check", taxonomy="shared", papers=[paper.id]) as unit:
             ended = await links.check(unit, item)
             now = await papers_store.get(unit, paper.id)

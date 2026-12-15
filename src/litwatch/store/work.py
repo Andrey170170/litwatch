@@ -168,7 +168,8 @@ _ACTIVE: LiteralString = (
 # whose deadline a text pass's try not the owner's is sent in batches to (`_batched`).
 _WITH: LiteralString = (
     f"{_ACTIVE}, night AS MATERIALIZED (SELECT (n.scope -> 'inputs' ->> 'passes_batch_until')"
-    f"::timestamptz AS until FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
+    "::timestamptz AS until, (n.scope -> 'inputs' ->> 'passes_eligible')::timestamptz AS eligible "
+    f"FROM work_items n WHERE {started('n')} AND n.cancel_asked IS NULL "
     "AND (n.scope -> 'inputs' ->> 'passes_batch_until')::timestamptz > clock_timestamp())"
 )
 
@@ -201,6 +202,41 @@ def _needs() -> LiteralString:
     return f"w.needs <@ ARRAY[{known}]::text[]{each}"
 
 
+def _holds_clear() -> LiteralString:
+    return (
+        "NOT EXISTS "
+        f"(SELECT 1 FROM ({_holds_of('w.id')}) c WHERE c.resource IN "
+        "(SELECT a.resource FROM active a WHERE a.exclusive) "
+        "OR c.exclusive AND c.resource IN (SELECT a.resource FROM active a))"
+    )
+
+
+_FREE_LANES = (
+    "SELECT l.name FROM lanes l "
+    "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
+    "AND r.state = 'running' AND r.batch_until IS NULL)"
+)
+
+
+def _room() -> LiteralString:
+    return f"({_batched('w')} IS NOT NULL OR w.lane IN ({_FREE_LANES}))"
+
+
+_PASSES_ELIGIBLE = f"""
+    SELECT CASE WHEN 'passes' IN ({_FREE_LANES}) THEN (
+        SELECT ended_at FROM work_attempts WHERE freed_lane='passes'
+        ORDER BY ended_at DESC LIMIT 1)
+    ELSE %s::timestamptz END AS eligible
+"""
+
+
+async def passes_eligible(unit: ReadUnit, opened: datetime) -> str | None:
+    """Freeze the lane's last release as batching starts. Later claims cannot block a batch."""
+    row = await (await unit.execute(_PASSES_ELIGIBLE, (opened,))).fetchone()
+    assert row is not None
+    return row["eligible"].isoformat() if row["eligible"] is not None else None
+
+
 def _admitted() -> LiteralString:
     """Whether pending item `w` may be admitted as things stand: nothing that holds what it
     holds (`active`, `_ACTIVE`) holds a resource it would in a conflicting mode, its needs hold,
@@ -211,16 +247,39 @@ def _admitted() -> LiteralString:
     its children run in theirs. A parent resumed for a turn needs room alone: it holds what it
     holds since its first claim, and a need that stopped holding since does not hold it back,
     as what waits on its holds would wait for it forever."""
+    return f"(w.turns AND w.attempts > 0 OR {_holds_clear()} AND {_needs()}) AND {_room()}"
+
+
+def admission() -> LiteralString:
+    """Why a due item waits, using the claim's predicates in a read-only snapshot."""
+    first = "NOT (w.turns AND w.attempts > 0)"
     return (
-        "(w.turns AND w.attempts > 0 OR NOT EXISTS "
-        f"(SELECT 1 FROM ({_holds_of('w.id')}) c WHERE c.resource IN "
-        "(SELECT a.resource FROM active a WHERE a.exclusive) "
-        "OR c.exclusive AND c.resource IN (SELECT a.resource FROM active a)) "
-        f"AND {_needs()}) "
-        f"AND ({_batched('w')} IS NOT NULL OR w.lane IN (SELECT l.name FROM lanes l "
-        "WHERE l.capacity > (SELECT count(*) FROM work_items r WHERE r.lane = l.name "
-        "AND r.state = 'running' AND r.batch_until IS NULL)))"
+        f"CASE WHEN {first} AND NOT {_holds_clear()} THEN 'hold' "
+        f"WHEN {first} AND NOT ({_needs()}) THEN 'need' WHEN NOT {_room()} THEN 'lane' END"
     )
+
+
+# A hold that just ended, or the lane just acquiring a free slot, starts the
+# eligibility clock then, even if the item was due hours ago. Look up the last
+# matching release by index, both at admission and when explaining a queue.
+RELEASED = f"""
+LEFT JOIN LATERAL (
+    SELECT CASE WHEN held >= room OR room IS NULL THEN 'hold' ELSE 'lane' END AS reason,
+           greatest(held, room) AS at
+    FROM (SELECT
+        CASE WHEN w.batch_until IS NOT NULL THEN NULL
+             WHEN {_batched("w")} IS NOT NULL THEN (SELECT eligible FROM night)
+             ELSE (SELECT a.ended_at FROM work_attempts a WHERE a.freed_lane = w.lane
+                   ORDER BY a.ended_at DESC LIMIT 1) END AS room,
+        CASE WHEN NOT (w.turns AND w.attempts > 0) THEN (
+            SELECT max((SELECT h.released_at FROM work_holds h
+                        WHERE h.resource = wanted.resource AND h.released_at IS NOT NULL
+                        AND (wanted.exclusive OR h.exclusive)
+                        ORDER BY h.released_at DESC LIMIT 1))
+            FROM work_holds wanted WHERE wanted.item_id = w.id) END AS held
+        OFFSET 0) releases
+) freed ON freed.at > greatest(w.submitted_at, w.queued_at, w.not_before)
+"""
 
 
 def _served(alias: LiteralString) -> LiteralString:
@@ -276,18 +335,25 @@ async def notify(unit: WriteUnit, kind: str) -> None:
     await unit.execute("SELECT pg_notify(%s, %s)", (CHANNEL, kind))
 
 
+_REMOVE_OBSOLETE_HOLDS = "DELETE FROM work_holds WHERE item_id = %s AND resource <> ALL(%s::text[])"
+_SET_HOLDS = """
+INSERT INTO work_holds (item_id, resource, exclusive)
+SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)
+ON CONFLICT (item_id, resource) DO UPDATE SET exclusive = EXCLUDED.exclusive
+WHERE work_holds.exclusive <> EXCLUDED.exclusive
+"""
+
+
 async def _hold(
     unit: WriteUnit, item_id: int, declaration: Declaration, key: str, *, fresh: bool = False
 ) -> None:
-    """Write what the item of `key` holds, as `declaration` says, in place of what it held
-    (nothing, when it is `fresh`)."""
+    """Replace the item's holds, retaining the last release of each continuing resource."""
     held = declaration.held(key)
     if not fresh:
-        await unit.execute("DELETE FROM work_holds WHERE item_id = %s", (item_id,))
+        await unit.execute(_REMOVE_OBSOLETE_HOLDS, (item_id, list(held)))
     if held:
         await unit.execute(
-            "INSERT INTO work_holds (item_id, resource, exclusive) "
-            "SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)",
+            _SET_HOLDS,
             (item_id, list(held), [mode == Mode.EXCLUSIVE for mode in held.values()]),
         )
 
@@ -544,11 +610,9 @@ async def ensure(
     return await submit(unit, work, key, not_before=not_before, _ensure=True)
 
 
-async def hold(unit: WriteUnit, parent_id: int) -> None:
-    """Lock the parent's row as a child's end does (`FOR NO KEY UPDATE`, as its turns do), to the
-    unit's end: a nightly's, as its passes step records its retry sweep once
-    (`store.fulltext.night_swept`)."""
-    await _hold_parent(unit, parent_id)
+async def hold(unit: WriteUnit, item_id: int) -> None:
+    """Lock a row for update beside lease fences. Take a step before its parent."""
+    await _hold_parent(unit, item_id)
 
 
 async def merge_scope(unit: WriteUnit, item_id: int, values: dict[str, Any]) -> None:
@@ -730,6 +794,7 @@ async def take_back(
     rows = await (
         await unit.execute(
             "UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
+            "attempt_outcome = 'interrupted', wait_reason = 'lease_expired', "
             f"not_before = LEAST(not_before, now()), {_KEPT} "
             f"WHERE id IN (SELECT id FROM work_items w WHERE {_served('w')} "
             "AND (w.kind NOT LIKE %(commands)s OR w.turns) "
@@ -756,6 +821,7 @@ async def _retire_unserved(unit: WriteUnit, keys: Mapping[str, Collection[str]])
         return
     await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = 'failed', ended_at = now(), "
+        "attempt_outcome = 'interrupted', wait_reason = 'unserved', "
         "error = %(error)s, lease_token = NULL, lease_until = NULL, resubmitted = false "
         "WHERE id IN (SELECT id FROM work_items WHERE kind = %(kind)s "
         "AND key <> ALL(%(keys)s) AND (state = 'pending' "
@@ -771,6 +837,7 @@ async def _retire_commands(unit: WriteUnit) -> None:
     retired = await (
         await unit.execute(
             "UPDATE work_items SET state = 'ended', outcome = 'failed', ended_at = now(), "
+            "attempt_outcome = 'interrupted', wait_reason = 'lease_expired', "
             "error = CASE WHEN cancel_asked IS NOT NULL THEN %(cancelled)s ELSE %(stopped)s END, "
             "lease_token = NULL, lease_until = NULL, resubmitted = false "
             "WHERE id IN (SELECT id FROM work_items c WHERE c.kind LIKE %(commands)s "
@@ -809,7 +876,7 @@ async def take(
     (`_batched`, D2), which its lease carries (`batch_until`): decided once, as it is admitted, and
     read by its Worker; an item taken back once its lease lapsed keeps it."""
     params = {**_serving(kinds, keys), "lease": lease}
-    await unit.execute("SELECT 1 FROM work_claims FOR UPDATE")
+    await unit.lock_row("SELECT 1 FROM work_claims FOR UPDATE")
     passed: list[int] = []
     while True:
         found = await (
@@ -825,8 +892,10 @@ async def take(
             return None
         still = await (
             await unit.execute(
-                f"WITH {_WITH} SELECT {_batched('w')} AS batch_until FROM work_items w "
-                f"WHERE id = %(id)s AND state = 'pending' AND {_admitted()}",
+                f"WITH {_WITH} SELECT {_batched('w')} AS batch_until, freed.reason, "
+                "greatest(w.submitted_at, w.queued_at, w.not_before, freed.at) AS eligible "
+                f"FROM work_items w {RELEASED} "
+                f"WHERE w.id = %(id)s AND w.state = 'pending' AND {_admitted()}",
                 {"id": found["id"]},
             )
         ).fetchone()
@@ -836,9 +905,13 @@ async def take(
     row = await (
         await unit.execute(
             "UPDATE work_items SET state = 'running', lease_token = gen_random_uuid(), "
+            "started_at = clock_timestamp(), recorded_attempts = recorded_attempts + 1, "
+            "wait_reason = coalesce(%(reason)s, wait_reason, "
+            "CASE WHEN attempts = 0 AND not_before > submitted_at THEN 'schedule' END), "
+            "eligible_at = %(eligible)s, "
             f"lease_until = now() + %(lease)s, attempts = attempts + 1, {_KEPT}, "
             f"batch_until = %(batch_until)s WHERE id = %(id)s RETURNING {_COLUMNS}",
-            params | {"id": found["id"], "batch_until": still["batch_until"]},
+            params | {"id": found["id"], **still},
         )
     ).fetchone()
     assert row is not None  # locked above
@@ -846,11 +919,10 @@ async def take(
 
 
 async def stamp(unit: WriteUnit, item: WorkItem, lease: timedelta) -> WorkItem:
-    """Start the lease of an item `take` claimed in this unit: `lease` from the clock now, which
-    is when it started."""
+    """Start the lease now, after `take` recorded admission and the attempt in this unit."""
     row = await (
         await unit.execute(
-            f"UPDATE work_items SET started_at = c.at, lease_until = c.at + %s "
+            f"UPDATE work_items SET lease_until = c.at + %s "
             f"FROM (SELECT clock_timestamp() AS at) c WHERE id = %s RETURNING {_COLUMNS}",
             (lease, item.id),
         )
@@ -866,7 +938,7 @@ async def _held(
     `live`: when it does, the clock's reading (`at`), whether the item was resubmitted and as
     which class (`wanted_class`), its parent and whether it runs in turns; None when it does
     not."""
-    await unit.execute(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
+    await unit.lock_row(f"SELECT 1 FROM work_items WHERE id = %s {lock}", (item_id,))
     row = await (
         await unit.execute(
             "SELECT c.at, w.resubmitted, w.wanted_class, w.cancel_asked, w.parent_id, w.turns, "
@@ -888,7 +960,14 @@ def _settling(in_turn: bool) -> LiteralString:
     return "FOR NO KEY UPDATE" if in_turn else "FOR UPDATE"
 
 
-async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) -> bool:
+async def renew(
+    unit: WriteUnit,
+    item_id: int,
+    token: UUID,
+    lease: timedelta,
+    *,
+    provider_until: datetime | None = None,
+) -> bool:
     """Renew the lease `token` on the item for `lease` from now. False when it is no longer
     held: it expired or was taken back. Its lock, `FOR NO KEY UPDATE`, goes beside a unit fenced
     on the item (`FOR KEY SHARE`: its Worker's, which may wait on a lock of its own); a unit
@@ -898,8 +977,16 @@ async def renew(unit: WriteUnit, item_id: int, token: UUID, lease: timedelta) ->
     if held is None:
         return False
     await unit.execute(
-        "UPDATE work_items SET lease_until = %s::timestamptz + %s WHERE id = %s",
-        (held["at"], lease, item_id),
+        """
+        UPDATE work_items SET lease_until = %(now)s::timestamptz + %(lease)s,
+            active_since = CASE WHEN %(until)s::timestamptz IS NULL
+                AND provider_until + CASE WHEN kind='links' THEN interval '0'
+                    ELSE interval '30 minutes' END > %(now)s
+                THEN %(now)s ELSE active_since END,
+            provider_until = %(until)s
+        WHERE id = %(item)s
+        """,
+        {"now": held["at"], "lease": lease, "until": provider_until, "item": item_id},
     )
     return True
 
@@ -910,6 +997,7 @@ async def end(
     outcome: Outcome,
     *,
     error: str | None = None,
+    reason: str | None = None,
     cost: Decimal | None = None,
     result: Any = None,
     live: bool = True,
@@ -932,12 +1020,28 @@ async def end(
         return False
     if held["cancel_asked"] is not None and (error or "").startswith(STOPPED):
         error = CANCELLED  # the owner's cancel, committed first, is what ended it
+    attempt = outcome.value
+    if error == CANCELLED:
+        attempt, reason = "cancelled", "cancelled"
+    elif error == STOPPED:
+        attempt, reason = "interrupted", "stopped"
+    elif outcome == Outcome.FAILED and reason is None:
+        reason = "worker"
     kept = None if result is None else Jsonb(_completion(result))
     await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = %s, error = %s, cost = %s, "
         "result = %s, ended_at = %s, lease_token = NULL, lease_until = NULL, "
-        "resubmitted = false WHERE id = %s",
-        (outcome, _stored(error), cost, kept, held["at"], item.id),
+        "attempt_outcome = %s, wait_reason = %s, resubmitted = false WHERE id = %s",
+        (
+            outcome,
+            _stored(error),
+            cost,
+            kept,
+            held["at"],
+            attempt,
+            classes.reason_code(reason),
+            item.id,
+        ),
     )
     parent = held["parent_id"]
     if parent is not None:
@@ -979,6 +1083,8 @@ async def again(
     not_before: datetime | None = None,
     *,
     after: timedelta | None = None,
+    reason: str | None = None,
+    failed: bool = False,
     live: bool = True,
     in_turn: bool = False,
 ) -> bool:
@@ -989,8 +1095,7 @@ async def again(
     it had (its `not_before`, as `take_back` keeps it); its next take decides afresh whether it
     runs to a night's batch deadline (`batch_until`), but for one given back as its Worker
     stopped, which keeps it as `take_back` does, its calls maybe still in that batch. The lease
-    must be
-    unexpired but without `live`, which is for an item whose Worker has stopped (the gate
+    must be unexpired but without `live`, which is for an item whose Worker has stopped (the gate
     giving it back as it stops). A command's item whose owner asked to cancel it ends
     `CANCELLED` instead, as it would have at its next claim (`tried_once`); a parent's never
     does, as only its own turn closes what it opened with its end: it is wanted at once, so its
@@ -998,7 +1103,8 @@ async def again(
     as the turn read it under its lock), which then waits for its steps to stop
     (`retire_steps`) or, given back (a retryable failure, `serve` stopping), as asked. `in_turn`
     is for a parent its own turn settles (`_settling`). False when the lease is no longer
-    held."""
+    held. The attempt's `reason` and `failed` flag describe this transition only and never
+    change the retry time."""
     assert item.lease_token is not None  # a taken item has its lease
     held = await _held(unit, item.id, item.lease_token, live=live, lock=_settling(in_turn))
     if held is None:
@@ -1008,6 +1114,7 @@ async def again(
     elif held["cancel_asked"] is not None and tried_once(item):
         await unit.execute(
             "UPDATE work_items SET state = 'ended', outcome = 'failed', error = %s, "
+            "attempt_outcome = 'cancelled', wait_reason = 'cancelled', "
             "ended_at = %s, lease_token = NULL, lease_until = NULL, resubmitted = false "
             "WHERE id = %s",
             (CANCELLED, held["at"], item.id),
@@ -1016,12 +1123,23 @@ async def again(
         return True
     if after is not None:
         not_before = held["at"] + after
+    if not live:
+        attempt, reason = "interrupted", "stopped"
+    elif failed or after is not None:
+        attempt, reason = "retry", classes.reason_code(reason) or "retry"
+    elif in_turn:
+        attempt, reason = "turn", "turn"
+    else:
+        attempt, reason = "wait", classes.reason_code(reason) or "wait"
     wanted = "LEAST(not_before, now())" if not_before is None else _WANTED
     await unit.execute(
         f"UPDATE work_items SET state = 'pending', lease_token = NULL, lease_until = NULL, "
         "batch_until = CASE WHEN %(live)s THEN NULL ELSE batch_until END, "
+        "attempt_outcome = %(attempt)s, wait_reason = CASE WHEN %(attempt)s = 'turn' "
+        "AND EXISTS (SELECT 1 FROM work_waits WHERE parent_id = %(id)s AND released IS NULL) "
+        "THEN 'children' ELSE %(reason)s END, "
         f"not_before = {wanted}, {_KEPT} WHERE id = %(id)s",
-        {"at": not_before, "id": item.id, "live": live},
+        {"at": not_before, "id": item.id, "live": live, "attempt": attempt, "reason": reason},
     )
     if not held["turns"]:
         await _wanted(unit, item.id, item.kind, item.key, held["wanted_class"])
@@ -1225,7 +1343,14 @@ async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> N
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
     await unit.execute(
-        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(_result(body)))
+        """
+        WITH written AS (
+            INSERT INTO work_results (work_id, body) VALUES (%s, %s) RETURNING work_id
+        )
+        UPDATE work_items SET progress_at = clock_timestamp() FROM written
+         WHERE id = written.work_id AND %s
+        """,
+        (item.id, Jsonb(_result(body)), "failed" not in body),
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 

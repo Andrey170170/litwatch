@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import IntEnum, StrEnum
 from typing import Any
 from uuid import UUID
@@ -144,6 +145,7 @@ def _owner(*holds: Hold, priority: int = 0) -> Declaration:
 _PREFIX = "command:"  # a CLI command's kind (`jobs.commands.kind`)
 
 # The classes the code names, each declared in `DECLARED`.
+EXPIRY = WorkClass("telemetry")  # hourly retention of operational evidence
 SCHEDULE = WorkClass("schedule")  # the scheduler's one item (`jobs.scheduler`)
 NIGHTLY = WorkClass("nightly")  # a scheduled nightly fire
 NIGHTLY_COMMAND = WorkClass(_PREFIX + "nightly")  # the CLI's nightly
@@ -210,6 +212,7 @@ def _night(*holds: Hold) -> Declaration:
 # - A CLI command's item holds nothing unless it waits for other work (one Deep job at a time;
 #   a publication lookup never beside the scheduled one).
 DECLARED: dict[WorkClass, Declaration] = {
+    EXPIRY: _at(Lane.BACKGROUND, Level.BACKGROUND, Hold("telemetry"), priority=2),
     SCHEDULE: _owner(Hold("schedule")),
     NIGHTLY: _night(*_NIGHT),
     NIGHTLY_COMMAND: _night(*_NIGHT),
@@ -383,3 +386,97 @@ class Waited:
     released: Release | None
     left_open: frozenset[int] = frozenset()
     in_flight: frozenset[int] = frozenset()
+
+
+_REASONS = {
+    "archive",
+    "backoff",
+    "cancelled",
+    "children",
+    "database_lost",
+    "deadlock",
+    "hold",
+    "lane",
+    "lease_expired",
+    "multiple",
+    "need",
+    "older_writer",
+    "poll",
+    "pool_timeout",
+    "provider",
+    "retry",
+    "schedule",
+    "serialization",
+    "stopped",
+    "turn",
+    "unserved",
+    "wait",
+    "worker",
+}
+
+
+def reason_code(reason: str | None) -> str | None:
+    """Only operational categories may enter history, never a Worker's free text."""
+    return reason if reason in _REASONS else None
+
+
+@dataclass(frozen=True)
+class Incident:
+    """One current operational warning. Age is in seconds."""
+
+    work_id: int
+    kind: str
+    code: str
+    age: float
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One claim, from queue entry to release. An interrupted end is when loss was observed."""
+
+    attempt: int
+    queued_at: datetime | None
+    due_at: datetime
+    eligible_at: datetime
+    admitted_after: str | None
+    started_at: datetime
+    batch_until: datetime | None
+    provider_until: datetime | None
+    ended_at: datetime | None
+    outcome: str | None
+    reason: str | None
+    next_at: datetime | None
+
+
+@dataclass(frozen=True)
+class History:
+    """Safe item summary and retained claims. Missing claims predate the recording writer."""
+
+    work_id: int
+    kind: str
+    parent_id: int | None
+    run_id: int | None
+    state: str
+    submitted_at: datetime
+    not_before: datetime
+    started_at: datetime | None
+    ended_at: datetime | None
+    outcome: str | None
+    cost: Decimal | None
+    progress: dict[str, int]
+    progress_at: datetime | None
+    wait_reason: str | None
+    deadline: datetime | None
+    consecutive_failures: int
+    failure_since: datetime | None
+    recovered_at: datetime | None
+    attempts: int
+    failures: int
+    interruptions: int
+    queue_seconds: float
+    running_seconds: float
+    run_ids: tuple[int, ...]
+    expired: int
+    omitted: int
+    missing: int
+    details: tuple[Attempt, ...]

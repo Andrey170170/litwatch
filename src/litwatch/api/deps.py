@@ -5,18 +5,24 @@ month's spend against budget, which the status line and Quality both show."""
 from __future__ import annotations
 
 import hmac
+import logging
+import time
 from datetime import UTC, datetime
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from litwatch.api.recorder import Recorder
 from litwatch.config import Budget
 from litwatch.core.budget import Spend, month_start, spend
 from litwatch.feedback import word
-from litwatch.gates.context import Attribution, attributed
+from litwatch.gates.context import Attribution, attributed, request_id
 from litwatch.gates.database import DatabaseGate, ReadUnit
 from litwatch.store import calls
+
+log = logging.getLogger(__name__)
 
 COOKIE = "litwatch_token"
 
@@ -38,7 +44,42 @@ class Attributed:
             return
         who = Attribution.request(f"{self.prefix} {scope['method']} {scope['path']}")
         with attributed(who):
-            await self.app(scope, receive, send)
+            recorder: Recorder | None = getattr(scope["app"].state, "recorder", None)
+            if recorder is None:
+                await self.app(scope, receive, send)
+                return
+            status = 500
+
+            async def responded(message: Message) -> None:
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                await send(message)
+
+            token = request_id.set(uuid4())
+            start = time.monotonic()
+            outcome = "error"
+            try:
+                await self.app(scope, receive, responded)
+                outcome = "error" if status >= 400 else "ok"
+            finally:
+                # A mounted app or an unmatched path has no trusted route label.
+                path = getattr(scope.get("route"), "path", None) or "unmatched"
+                method = scope["method"]
+                if method not in {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"}:
+                    method = "OTHER"
+                try:
+                    recorder.observe(
+                        "api",
+                        f"{method} {path}",
+                        (time.monotonic() - start) * 1000,
+                        outcome,
+                        {"status": status},
+                    )
+                except Exception:
+                    log.warning("telemetry: could not record request")
+                finally:
+                    request_id.reset(token)
 
 
 def _same(given: str | None, token: str | None) -> bool:

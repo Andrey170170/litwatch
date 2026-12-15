@@ -101,7 +101,7 @@ class SettleWorker:
                 error,
                 exc_info=exc if failures >= SHOWN else None,
             )
-            return Later(datetime.now(UTC) + backoff(failures))
+            return Later(datetime.now(UTC) + backoff(failures), reason="backoff", failed=True)
         if found == word.CHUNK:
-            return Later(datetime.now(UTC))
+            return Later(datetime.now(UTC), reason="turn")
         return Done()

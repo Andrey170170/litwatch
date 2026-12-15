@@ -50,7 +50,7 @@ from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.integrations.deep import Deep, RejectedError
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
-from litwatch.store import outbox
+from litwatch.store import night_progress, outbox
 from litwatch.store.fulltext import Claimed
 
 log = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ async def work(
             await _let_go(db, c, left)
             raise
         if why != "lost":
-            counts[why] += 1
+            counts["awaiting_text" if why == "archive_failed" else why] += 1
     return counts
 
 
@@ -155,7 +155,7 @@ async def work_one(
 ) -> str:
     """Work one claimed Deep pass, `attempt` its open attempt if it has one: settled first
     unless its job was submitted (`still_wanted`), then worked (`_work_one`). Returns how the
-    try ended."""
+    try ended, distinguishing an unsuccessful archive check from a pending fetch."""
     why = None if attempt else await still_wanted(db, c, rules)
     return why or await _work_one(db, archive, deep, c, attempt, rules)
 
@@ -195,6 +195,8 @@ async def _work_one(
         a = await read(archive, c)
         if a.text is None:  # awaiting text, or none to be had
             await record_in_change(db, a, rules)
+            if a.archive_failed:
+                return "archive_failed"
             return "awaiting_text" if a.waiting else "card_failed"
         text = TextRead(a.text.version, a.text.source, a.text.sha256)
         async with word.change(
@@ -256,6 +258,8 @@ async def _work_one(
             return "lost"
         revision, text = await store_.read_of(unit, c.id)
         assert text is not None  # recorded before the job was submitted
+        # Count completion while the open attempt still explains the elapsed wait.
+        await night_progress.progress(unit)
         await cards.attempt_ended(
             unit, attempt["id"], outcome.usage, None, trace=outcome.trace, reviews=outcome.reviews
         )
@@ -316,6 +320,8 @@ async def _ended(
         db, c.paper.id, cause=Cause.VERDICT, rules=rules, name="record deep failure"
     ) as done:
         unit = done.unit
+        if failure == "paper":
+            await night_progress.progress(unit)
         await cards.attempt_ended(unit, attempt_id, usage, error, failure, trace, reviews)
         if not await store_.held(unit, c):
             return "lost"

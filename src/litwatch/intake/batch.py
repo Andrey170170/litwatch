@@ -6,14 +6,15 @@ revision rewrote, and no failure or interruption can leave a stored rewrite unse
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
 
 from litwatch import links
 from litwatch.core import Cause, Paper
 from litwatch.feedback import word
-from litwatch.gates.database import DatabaseGate
+from litwatch.gates.database import DatabaseGate, WriteUnit
 from litwatch.store import fulltext as fulltext_store
+from litwatch.store import night_progress
 from litwatch.store import papers as papers_store
 
 # The most papers one unit stores, and so the most settle locks it holds at once.
@@ -27,6 +28,7 @@ async def store(
     source: str,
     rules: word.Rules,
     listed: Mapping[str, date] | None = None,
+    on_page: Callable[[WriteUnit, list[Paper], papers_store.Upserted], None] | None = None,
 ) -> papers_store.Upserted:
     """Store `papers` (`store.papers.upsert`) a page at a time, each page in a write unit of
     its own that holds the page's settle locks: the papers, then a settle of each one
@@ -46,6 +48,10 @@ async def store(
             await word.settle_many(unit, settled, cause=Cause.VERDICT, rules=rules)
             await fulltext_store.submit_restored(unit, stored.withdrawn)
             await links.stored(unit, stored, find_links=rules.find_links)
+            if on_page is not None:
+                on_page(unit, page, stored)
+            else:
+                night_progress.record_progress(unit)
         total.inserted += stored.inserted
         total.updated += stored.updated
         total.rewritten += stored.rewritten

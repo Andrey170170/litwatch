@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import hashlib
 import json
 import logging
@@ -46,7 +45,7 @@ from pydantic import BaseModel, ValidationError
 from litwatch.config import Models, RoleConfig, secret
 from litwatch.core.budget import CallStart, Found
 from litwatch.core.privacy import diagnostic
-from litwatch.gates.context import current_work
+from litwatch.gates.context import current_work, journal_context, provider_wait
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
 from litwatch.llm import ceiling as ceilings
@@ -253,11 +252,20 @@ class Flight:
         """Whether a call still waits on it: its request, held, counts as wanted only then."""
         return self.callers > 0
 
+    def pending_batch(self) -> datetime | None:
+        # The flight still owns the answer while the journal saves it.
+        if isinstance(self.at, Batch):
+            answer = self.at.waiting.get(self.key)
+            if answer is not None and not answer.done():
+                return self.at.deadline
+        return None
+
     @contextlib.contextmanager
     def waited_on(self) -> Generator[None]:
         self.callers += 1
         try:
-            yield
+            with provider_wait(lambda: self.pending_batch()):
+                yield
         finally:
             self.callers -= 1
 
@@ -451,7 +459,8 @@ class ModelGate:
         """Wait until the batches of calls with `deadline` are read or given up on."""
         for (_, until), batcher in list(self._batchers.items()):
             if until == deadline:
-                await batcher.settle()
+                with provider_wait(lambda: deadline):
+                    await batcher.settle()
 
     async def close(self) -> None:
         """Cancel the flights still running, and wait for them (their callers' waits raise the
@@ -937,7 +946,7 @@ class Gateway:
         times it comes, waits for it, so a charge the provider made is not lost with the item,
         and is raised once it has ended."""
         task = asyncio.create_task(
-            journalled(what, write, self.gate.journal_delays), context=contextvars.Context()
+            journalled(what, write, self.gate.journal_delays), context=journal_context()
         )
         cancelled: asyncio.CancelledError | None = None
         while not task.done():
@@ -1029,7 +1038,8 @@ class Gateway:
             if flight is not None:
                 flight.move(batch)
             wanted = flight.wanted if flight is not None else None
-            reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
+            with provider_wait(lambda: batch.deadline):
+                reply = await joined(batch, key, row["id"], once=deadline is None, wanted=wanted)
             if reply is None and deadline is None and flight is not None and flight.left:
                 # Its starter left during the look: no one pays for a normal call after it.
                 reply = await joined(batch, key, row["id"], once=False, wanted=wanted)
@@ -1039,7 +1049,8 @@ class Gateway:
         ):
             start = self._call(role_name, role, key, paper_id)
             if flight is None:
-                reply = await batcher.ask(key, role, request, start)
+                with provider_wait(lambda: until):
+                    reply = await batcher.ask(key, role, request, start)
                 return self._reply(reply, role, attached=False)
             reply = await batcher.ask(key, role, request, start, flight.move, flight.wanted)
             return self._reply(reply, role, attached=False)

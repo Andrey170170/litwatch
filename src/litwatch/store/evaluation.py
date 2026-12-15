@@ -12,6 +12,7 @@ from litwatch.core.evaluation import Outcome
 from litwatch.core.grading import Opinion
 from litwatch.core.privacy import diagnostic
 from litwatch.gates.database import ReadUnit, WriteUnit
+from litwatch.store import night_progress
 
 
 async def start(
@@ -139,6 +140,7 @@ async def put_classified(
             diagnostic(error) if error else error,
         ),
     )
+    night_progress.record_progress(unit)
 
 
 async def put_graded(
@@ -180,6 +182,7 @@ async def put_graded(
             diagnostic(error) if error else error,
         ),
     )
+    night_progress.record_progress(unit)
 
 
 async def outcomes(unit: ReadUnit, eval_run_id: int) -> list[Outcome]:

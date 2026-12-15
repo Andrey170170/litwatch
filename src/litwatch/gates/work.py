@@ -53,7 +53,7 @@ import os
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -110,9 +110,12 @@ class Done:
 @dataclass(frozen=True)
 class Later:
     """The item cannot run yet (its pass is held by another owner, say): it waits until `at`
-    and runs again."""
+    and runs again. A failed check counts even if the Worker supplies its own retry
+    time. Only a known operational reason code is retained."""
 
     at: datetime
+    reason: str | None = field(default=None, kw_only=True)
+    failed: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,26 @@ def retryable(exc: BaseException) -> bool:
     return isinstance(exc, TryAgain) or database_lost(exc) or conflicted(exc)
 
 
+def _reason(exc: BaseException) -> str:
+    """A stable category for an observed failure. Never copy exception text."""
+    if isinstance(exc, BaseExceptionGroup):
+        reasons = {_reason(e) for e in exc.exceptions}
+        return reasons.pop() if len(reasons) == 1 else "multiple"
+    if isinstance(exc, PoolTimeoutError):
+        return "pool_timeout"
+    if database_lost(exc):
+        return "database_lost"
+    if conflicted(exc):
+        return (
+            "deadlock"
+            if isinstance(exc, psycopg.Error) and exc.sqlstate == "40P01"
+            else "serialization"
+        )
+    if isinstance(exc, TryAgain):
+        return _reason(exc.__cause__) if exc.__cause__ is not None else "retry"
+    return "worker"
+
+
 async def _finished[T](task: asyncio.Task[T]) -> None:
     """Wait for `task` to finish, and for it alone: cancelled meanwhile, still wait, then raise."""
     try:
@@ -271,8 +294,8 @@ class WorkGate:
         # The items running here, each with what is set when its owner asks to cancel it.
         self._running: dict[int, asyncio.Event] = {}
         # How many times in a row each item was tried again (`retryable`), until it is claimed
-        # here once more. Kept in memory: under D4 one `serve` runs them, and a restart only
-        # starts the count over.
+        # here once more. This sets backoff only. The independent operational
+        # failure streak on the item survives restarts and includes failed Later checks.
         self._retries: dict[int, int] = {}
         self._retire: Callable[[], Awaitable[None]] | None = None  # while `run` serves
 
@@ -308,13 +331,15 @@ class WorkGate:
         """Wait for the renewals cut off at their lease's end (`_heartbeat`) to unwind."""
         await asyncio.gather(*self._unwinding, return_exceptions=True)
 
-    async def renew(self, item: WorkItem) -> bool | None:
+    async def renew(self, item: WorkItem, *, provider_until: datetime | None = None) -> bool | None:
         """Renew the lease on `item`; False when it is lost, None when a unit holds its row for a
         change, to be tried again shortly."""
         assert item.lease_token is not None  # a taken item has its lease
         try:
             async with self._write("renew") as unit:
-                return await queue.renew(unit, item.id, item.lease_token, self.lease)
+                return await queue.renew(
+                    unit, item.id, item.lease_token, self.lease, provider_until=provider_until
+                )
         except psycopg.errors.LockNotAvailable:
             return None
 
@@ -448,8 +473,9 @@ class WorkGate:
         most, so its cleanup runs to its end under the claim: by the gate stopping, its lease
         lost, or (a command's) its owner's cancel, after which the item ends failed."""
         lost, cancelling = asyncio.Event(), asyncio.Event()
-        handler = asyncio.create_task(self._handle(item, worker))
-        beat = asyncio.create_task(self._heartbeat(item, handler, lost, since))
+        work = Work(item)
+        handler = asyncio.create_task(self._handle(work, worker))
+        beat = asyncio.create_task(self._heartbeat(work, handler, lost, since))
         stopper = None
         if queue.cancellable(item):  # only a command's owner cancels it; a parent's turn ends it
             stopper = asyncio.create_task(_stop_when(cancelling, handler))
@@ -495,10 +521,10 @@ class WorkGate:
                 await asyncio.wait({beat})
                 raise
 
-    async def _handle(self, item: WorkItem, worker: Worker) -> Result | None:
+    async def _handle(self, work: Work, worker: Worker) -> Result | None:
         """The Worker, in the item's own task, under its work context and attribution."""
-        with working(Work(item)), attributed(Attribution.work(item.id)):
-            return await worker(item)
+        with working(work), attributed(Attribution.work(work.item.id)):
+            return await worker(work.item)
 
     async def _settle(
         self, item: WorkItem, handler: asyncio.Task[Result | None], retries: int
@@ -512,7 +538,10 @@ class WorkGate:
             log.warning("work: %s %s (item %s) stopped: %s", *_name(item), error)
             lost_db = f"{queue.STOPPED}: {_describe(error)}"
             await self._change(
-                "fail", lambda unit: queue.end(unit, item, Outcome.FAILED, error=lost_db)
+                "fail",
+                lambda unit: queue.end(
+                    unit, item, Outcome.FAILED, error=lost_db, reason=_reason(error)
+                ),
             )
         elif error is not None and retryable(error):
             retries += 1
@@ -529,7 +558,12 @@ class WorkGate:
                 exc_info=error if alarm else None,  # a group's message hides its cause
             )
             self._retries[item.id] = retries
-            await self._change("try again", lambda unit: queue.again(unit, item, after=wait))
+            await self._change(
+                "try again",
+                lambda unit: queue.again(
+                    unit, item, after=wait, reason=_reason(error), failed=True
+                ),
+            )
         elif error is not None:
             log.error("work: %s %s (item %s) failed", *_name(item), exc_info=error)
             failed, spent = failure(error)
@@ -539,7 +573,12 @@ class WorkGate:
             )
         elif isinstance(result := handler.result(), Later):
             at = result.at
-            await self._change("wait", lambda unit: queue.again(unit, item, at))
+            await self._change(
+                "wait",
+                lambda unit: queue.again(
+                    unit, item, at, reason=result.reason, failed=result.failed
+                ),
+            )
         else:
             assert not isinstance(result, Settled)  # `_run` returns before settling it
             cost, kept = (None, None) if result is None else (result.cost, result.result)
@@ -575,7 +614,7 @@ class WorkGate:
         await _finished(asyncio.create_task(changing()))
 
     async def _heartbeat(
-        self, item: WorkItem, handler: asyncio.Task, lost: asyncio.Event, since: float
+        self, work: Work, handler: asyncio.Task, lost: asyncio.Event, since: float
     ) -> None:
         """Renew the item's lease every third of it. Each renewal, from asking the pool for a
         connection to its commit, must confirm the lease before the lease last confirmed lapses
@@ -584,6 +623,7 @@ class WorkGate:
         finds the lease lost, or the lease lapses first, set `lost` and cancel the handler at
         once."""
         clock = asyncio.get_running_loop().time
+        item = work.item
         lease = self.lease.total_seconds()
         busy = False
         while True:
@@ -591,7 +631,7 @@ class WorkGate:
             due = clock() + RETRY_SECONDS if busy else since + lease / 3
             await asyncio.sleep(max(0.0, min(due, lapses) - clock()))
             asked = clock()
-            renewal = asyncio.create_task(self.renew(item))
+            renewal = asyncio.create_task(self.renew(item, provider_until=work.provider_deadline()))
             try:
                 done, _ = await asyncio.wait({renewal}, timeout=lapses - asked)
             except asyncio.CancelledError:

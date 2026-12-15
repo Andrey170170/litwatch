@@ -59,7 +59,7 @@ def _unclaimed(decision: Decision) -> Later | None:
     """What follows for an item that did not claim its pass (`store.fulltext.decide`): the end
     of another owner's claim; else nothing to do."""
     if decision.held_until is not None:
-        return Later(decision.held_until)
+        return Later(decision.held_until, reason="hold")
     return None
 
 
@@ -120,7 +120,7 @@ class TextPassWorker:
                 unit, int(item.key), lease, nights_only=self.nights_only, batched=until is not None
             )
         if decision.again:  # the owner's now: admitted again, as theirs
-            return Later(datetime.now(UTC))
+            return Later(datetime.now(UTC), reason="turn")
         if (c := decision.claimed) is None:
             return _unclaimed(decision)
         batched = spending(deadline=until, normal=False) if until is not None else nullcontext()
@@ -139,8 +139,8 @@ class TextPassWorker:
             async with self.db.write("text pass: normal calls") as unit:
                 await store_.release(unit, c, ready=True)  # it had its text; it goes on
                 await queue.merge_scope(unit, item.id, {queue.NORMAL_CALLS: True})
-            return Later(datetime.now(UTC))
-        return _awaiting(done["awaiting_text"] > 0)
+            return Later(datetime.now(UTC), reason="lane")
+        return _awaiting(done.counts["awaiting_text"] > 0, failed=done.archive_failed)
 
 
 def _wide(until: datetime) -> timedelta:
@@ -163,7 +163,7 @@ class DeepPassWorker:
 
     async def __call__(self, item: WorkItem) -> Later | None:
         if until := await deep_passes.paused(self.db):
-            return Later(until)
+            return Later(until, reason="provider")
         async with self.db.write("claim a deep pass") as unit:
             decision = await store_.decide(unit, int(item.key), self.deep.lease, deep=True)
             # A pass with an attempt open has started: its job is followed whatever the paper
@@ -177,11 +177,19 @@ class DeepPassWorker:
                 self.db, self.archive, self.deep, c, attempt, word.rules(self.config)
             )
         if why == "card_service_failed":  # the pass waits out the pause the others wait out
-            return Later(await deep_passes.paused(self.db) or datetime.now(UTC))
-        return _awaiting(why == "awaiting_text")
+            return Later(
+                await deep_passes.paused(self.db) or datetime.now(UTC),
+                reason="provider",
+                failed=True,
+            )
+        return _awaiting(why in ("awaiting_text", "archive_failed"), failed=why == "archive_failed")
 
 
-def _awaiting(waits: bool) -> Later | None:
+def _awaiting(waits: bool, *, failed: bool) -> Later | None:
     """A try that left its pass awaiting its text (`waits`) is tried again after
     `TEXT_WAIT`."""
-    return Later(datetime.now(UTC) + TEXT_WAIT) if waits else None
+    if not waits:
+        return None
+    return Later(
+        datetime.now(UTC) + TEXT_WAIT, reason="archive" if failed else "poll", failed=failed
+    )

@@ -20,7 +20,7 @@ env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATAB
   Cold refers to the application. PostgreSQL and OS caches stay in place. The clock measures
   the in-process HTTP request through serialization. Each JSON record reports median and p95
   milliseconds and the number of statements through `ReadUnit.execute`, including the replay
-  offer's locks and excluding transaction setup. The 13 routes include the shared summary
+  offer's locks and excluding transaction setup and the independent telemetry writer. The 13 routes include the shared summary
   and the Settings overview reads. Schedule reads configuration only. Each flow checks its
   returned content before accepting the measurement.
 - [Web](../../web/README.md#performance-budgets) uses separate scripted responses to isolate
@@ -28,13 +28,14 @@ env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATAB
 - [Nightly](nightly.py) starts with a fresh schema. The Monday listing has 2,500 distinct
   papers, fixed provider responses and two full batches. All six steps run through the Work
   gate. The Field grades need no daily writer and the digests are empty. There is no archive,
-  external download or paid inference. Elapsed time includes the final drain. Retained storage
+  external download or paid inference. The candidate must record the work and database activity
+  and drain without loss. Elapsed time includes the final drain. Retained storage
   measures the change in allocated bytes of the schema's tables, indexes and TOAST, including
   reusable space. Set `NIGHTLY_PAPERS=64` inside the clean environment for a smoke run.
 
 The pre-A4 reference is `954d7892`. For [V10](../../docs/plans/a4-telemetry.md#v10-cost-of-observing-a-night),
-export that revision with `git archive` into an empty scratch directory and copy this P1 benchmark
-package into its `tests/`. Run there with that revision's sources on `PYTHONPATH` and its locked
+export that revision with `git archive` into an empty scratch directory and copy `tests/performance/` from P1
+(`e362aff3`) into its `tests/`. Later versions check telemetry tables absent at the baseline. Run there with that revision's sources on `PYTHONPATH` and its locked
 dependencies. Alternate base and candidate on the same host and database settings for five pairs,
 using a fresh pytest process each time. Compare median elapsed time and allocated growth per 1,000
 papers. Use production-like storage and keep `fsync`, `full_page_writes` and `synchronous_commit` on

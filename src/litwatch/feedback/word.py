@@ -19,7 +19,7 @@ What runs inside a change takes its unit; changes do not nest.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Collection, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -534,7 +534,13 @@ async def drain(db: DatabaseGate, rules: Rules) -> int:
 
 
 async def _settled(
-    db: DatabaseGate, name: str, paper_ids: list[str], cause: Cause, rules: Rules
+    db: DatabaseGate,
+    name: str,
+    paper_ids: list[str],
+    cause: Cause,
+    rules: Rules,
+    *,
+    on_chunk: Callable[[WriteUnit], None] | None = None,
 ) -> AsyncIterator[dict[str, Settled]]:
     """Settle the papers (`settle_many`), `CHUNK` to a write unit of their own, giving what each
     unit settled once it has committed."""
@@ -542,15 +548,24 @@ async def _settled(
         chunk = paper_ids[start : start + CHUNK]
         async with db.write(name, taxonomy="shared", papers=chunk) as unit:
             done = await settle_many(unit, chunk, cause=cause, rules=rules)
+            if on_chunk is not None:
+                on_chunk(unit)
         yield done
 
 
 async def settle_all(
-    db: DatabaseGate, paper_ids: Iterable[str], *, cause: Cause, rules: Rules
+    db: DatabaseGate,
+    paper_ids: Iterable[str],
+    *,
+    cause: Cause,
+    rules: Rules,
+    on_chunk: Callable[[WriteUnit], None] | None = None,
 ) -> None:
     """Settle the papers for `cause`, each once, `CHUNK` to a unit: for papers whatever they
-    rest on may have changed around a change."""
-    async for _ in _settled(db, "settle papers", sorted(set(paper_ids)), cause, rules):
+    rest on may have changed around a change. Call `on_chunk` inside each unit before commit."""
+    async for _ in _settled(
+        db, "settle papers", sorted(set(paper_ids)), cause, rules, on_chunk=on_chunk
+    ):
         pass
 
 

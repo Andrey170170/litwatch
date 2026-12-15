@@ -852,9 +852,9 @@ async def test_a_replacement_whose_commit_rolled_back_is_made_again(
     the submission is made again, once."""
     real, timed_out = queue.submit, []
 
-    async def submit(unit, *args, **kwargs):
-        item = await real(unit, *args, **kwargs)
-        if not timed_out:
+    async def submit(unit, kind, *args, **kwargs):
+        item = await real(unit, kind, *args, **kwargs)
+        if kind == classes.command("ping") and not timed_out:
             timed_out.append(1)
             await unit.execute("SET LOCAL idle_in_transaction_session_timeout = '10ms'")
             await asyncio.sleep(0.3)  # the server ends the session before the commit
@@ -975,6 +975,9 @@ async def test_ctrl_c_as_a_replacement_commits_asks_about_it_not_the_stopped_one
     real, made = queue.submit, []
 
     async def submit(unit, kind, key, **kwargs):
+        # The service can submit hourly maintenance before either ping.
+        if kind != classes.command("ping"):
+            return await real(unit, kind, key, **kwargs)
         if not made:
             made.append(await real(unit, kind, key, **kwargs))
             return made[0]

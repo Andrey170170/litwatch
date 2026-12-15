@@ -31,6 +31,7 @@ from litwatch.jobs.context import ModelRun
 from litwatch.llm import CallError, Request
 from litwatch.store import digests as store_
 from litwatch.store import jobs as jobs_store
+from litwatch.store import night_progress
 from litwatch.store.digests import Due, Outcome, Shown
 
 log = logging.getLogger(__name__)
@@ -258,6 +259,7 @@ async def write(
     *,
     rules: word.Rules,
     through: date | None = None,
+    night_step: int | None = None,
 ) -> DigestState | None:
     """Write and store the digest, unless it is published already (None: a re-run of the same
     day rewrites nothing), as one change of its picks (`word.change`): an Area pick's Deep pass
@@ -273,9 +275,14 @@ async def write(
     ) as done:
         if await store_.record(done.unit, o, run.run_id) is None:
             return None
+        if night_step is not None:
+            night_progress.digest(done.unit, night_step, run.run_id, o.state.value)
+        elif o.state != DigestState.FAILED:
+            night_progress.record_progress(done.unit)
     if o.error:
         log.warning("%s digest of %s for %s failed: %s", period, day, topic.slug, o.error)
-    run.add(f"digests_{o.state.value}")
+    if night_step is None:
+        run.add(f"digests_{o.state.value}")
     return o.state
 
 
@@ -368,7 +375,13 @@ async def waiting(
 
 
 async def nightly(
-    db: DatabaseGate, run: ModelRun, tree: Taxonomy, today: date, *, rules: word.Rules
+    db: DatabaseGate,
+    run: ModelRun,
+    tree: Taxonomy,
+    today: date,
+    *,
+    rules: word.Rules,
+    night_step: int | None = None,
 ) -> None:
     """The night's digests (`tonight`): each topic's written in that order, the topics
     concurrently, each in units of its own, so a batching run's writer calls go out together
@@ -387,7 +400,9 @@ async def nightly(
                 async with db.read("digests: a re-run of the topic") as unit:
                     if topic.slug in await jobs_store.rerunning(unit):
                         continue
-            await write(db, run, tree, topic, period, day, rules=rules, through=today)
+            await write(
+                db, run, tree, topic, period, day, rules=rules, through=today, night_step=night_step
+            )
 
     async with asyncio.TaskGroup() as group:
         for topic in {t.slug: t for t, _, _ in planned}.values():
