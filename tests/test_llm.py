@@ -1176,3 +1176,36 @@ def test_the_sdk_clients_leave_retrying_to_the_gateway(monkeypatch):
     monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
     direct = OpenAIProvider(api_key="k").client
     assert direct.max_retries == 0 and str(direct.base_url).rstrip("/") == BASE_URL
+
+
+async def test_malformed_cached_reply_keeps_its_cost_out_of_unit_price_history(
+    conn: Session, journal
+):
+    completion = openrouter_completion(cost=0.0000718)
+    completion.usage.prompt_tokens = 1000
+    completion.usage.prompt_tokens_details = {"cached_tokens": 900}
+    completion.usage.completion_tokens = "bad count"
+    gw = gateway(Models(writer=MUSE), openrouter=SdkClient(completion), journal=journal)
+    with pytest.raises(CallError, match="unreadable reply"):
+        await gw.ask("writer", REQUEST)
+    [row] = await calls(conn)
+    assert row["usage"]["cost"] == 0.0000718
+    assert await in_read(conn, calls_store.charged_prices, "openrouter", MUSE.model) == (None, None)
+
+
+async def test_explicit_refusal_without_prose_still_falls_back(conn: Session, journal):
+    body = openai_body(refusal="declined")
+    body["output"][-1]["content"][0]["refusal"] = None
+    role = SOL.model_copy(update={"fallbacks": (HAIKU,)})
+    provider = SdkClient(body)
+    gw = gateway(
+        Models(writer=role),
+        openai=provider,
+        anthropic=SdkClient(anthropic_message(GOOD)),
+        journal=journal,
+    )
+    answer = await gw.ask("writer", REQUEST)
+    assert answer.model == HAIKU.label and len(provider.sent) == 1
+    refused, answered = await calls(conn)
+    assert refused["error"] == "refused: unspecified" and refused["usage"]["cost"] > 0
+    assert answered["error"] is None

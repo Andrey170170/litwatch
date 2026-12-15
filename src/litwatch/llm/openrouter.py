@@ -161,8 +161,10 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
             out[q.name] = {"option": option, "probability": probability}
     values = _sdk.optional_fields(raw.get("usage"))
     usage = _usage(raw, values, role)
-    usage.prompt_tokens = _sdk.optional_tokens(values.get("input_tokens"), usage) or 0
-    usage.completion_tokens = _sdk.optional_tokens(values.get("output_tokens"), usage) or 0
+    usage.prompt_tokens, usage.completion_tokens = (
+        _sdk.optional_tokens(values.get("input_tokens"), usage) or 0,
+        _sdk.optional_tokens(values.get("output_tokens"), usage) or 0,
+    )
     # Retain malformed answers for diagnosis without copying the provider's whole envelope.
     labels = {
         "id": usage.generation_id,
@@ -187,12 +189,17 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
     usage = _usage(raw, values, role)
     prompt = _sdk.optional_fields(values.get("prompt_tokens_details"), usage)
     output = _sdk.optional_fields(values.get("completion_tokens_details"), usage)
-    usage.prompt_tokens = _sdk.optional_tokens(values.get("prompt_tokens"), usage) or 0
-    usage.completion_tokens = _sdk.optional_tokens(values.get("completion_tokens"), usage) or 0
+    # Never publish partial counts on failure. A prompt without its cache discount
+    # would make the reported cost look like a low uncached price.
+    tokens_in = _sdk.optional_tokens(values.get("prompt_tokens"), usage)
+    tokens_out = _sdk.optional_tokens(values.get("completion_tokens"), usage)
+    cached = _sdk.optional_tokens(prompt.get("cached_tokens"), usage)
+    written = _sdk.optional_tokens(prompt.get("cache_write_tokens"), usage)
+    reasoning = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
+    usage.prompt_tokens, usage.completion_tokens = tokens_in or 0, tokens_out or 0
     usage.service_tier = service_tier(raw.get("service_tier"))
-    usage.cached_tokens = _sdk.optional_tokens(prompt.get("cached_tokens"), usage)
-    usage.cache_write_tokens = _sdk.optional_tokens(prompt.get("cache_write_tokens"), usage)
-    usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
+    usage.cached_tokens, usage.cache_write_tokens = cached, written
+    usage.reasoning_tokens = reasoning
     choices = raw.get("choices")
     if not choices:
         raise ProviderError("the completion has no choices", transient=True, usage=usage)

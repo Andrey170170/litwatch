@@ -160,10 +160,9 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     text = "".join(
         _sdk.string(p.get("text"), usage) for p in parts if p.get("type") == "output_text"
     )
-    if refusals := [
-        _sdk.string(p.get("refusal"), usage) for p in parts if p.get("type") == "refusal"
-    ]:
-        said = "\n\n".join(filter(None, (text, *refusals)))
+    # The part type establishes refusal even if the explanatory text is absent.
+    if refusals := [p.get("refusal") for p in parts if p.get("type") == "refusal"]:
+        said = "\n\n".join(s for s in (text, *refusals) if isinstance(s, str) and s)
         return Reply(
             diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
         )
