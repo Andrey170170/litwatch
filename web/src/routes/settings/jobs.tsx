@@ -38,7 +38,7 @@ function GroupCard({ group: g, stale }: { group: Group; stale: boolean }) {
       <span>
         <strong>{title}</strong>
         <span className="activity-meta">
-          {g.category === "nights" ? dateTime(g.at, g.zone) : `${rowDate(g.day)} · ${plural(g.total, "item")}`}
+          {g.category === "nights" ? `Last activity ${dateTime(g.at, g.zone)}` : `${rowDate(g.day)} · ${plural(g.total, "item")}`}
           {g.active > 0 ? ` · ${g.active} active` : ""}
           {g.failed > 0 && <span className="badt"> · {g.failed} {g.incident ? "flagged" : "failed"}</span>}
         </span>
@@ -235,7 +235,12 @@ export function NightPassesPage() {
 }
 
 function NightPasses({ id }: { id: number }) {
-  const q = useInfiniteQuery({ ...passesQuery(id), refetchInterval: ACTIVITY_POLL });
+  const q = useInfiniteQuery({
+    ...passesQuery(id),
+    refetchInterval: (q) => q.state.data?.pages.some((p) => p.night_open ||
+      p.passes.some((row) => row.work_status === "running" || row.work_status === "pending" ||
+        row.pass_state === "running" || row.pass_state === "ready" || row.pass_state === "awaiting_text")) ? ACTIVITY_POLL : false,
+  });
   const passKey = (p: Schemas["LinkedPass"]) => `${p.pass_id}:${p.work_id ?? 0}`;
   const passes = unique(q.data?.pages.flatMap((p) => p.passes) ?? [], passKey);
   return (
@@ -250,6 +255,8 @@ function NightPasses({ id }: { id: number }) {
               {p.paper_id && <div className="activity-meta"><PaperLink id={p.paper_id} className="activity-link">{p.paper_id}</PaperLink></div>}
             </div>
             <div className="activity-item-status">
+              {p.work_status && <span className={p.work_status === "failed" ? "badt" : undefined}>Work · {activityName(p.work_status)}</span>}
+              {p.pass_state && <span>Pass now · {activityName(p.pass_state)}</span>}
               {p.dispatched && <span>Dispatched</span>}
               {p.waited && <span>{p.drained ? "Waited past cutoff" : p.blocked ? "Waited for" : "Checked for digests"}</span>}
             </div>

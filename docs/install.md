@@ -395,8 +395,10 @@ the known amount and the number of missing charges. The daily total on **Runs
 and cost** also includes other work outside jobs until the next night.
 
 **My jobs** keeps offers, progress, ceilings and the actions available for each job.
-Discarded jobs with recorded work remain available for inspection. A failed job that no
-longer needs a decision stays in history.
+Discarded jobs with recorded work remain available for inspection. A failed re-run
+stays in My jobs with **Try again** where available. Choosing to leave it there requires
+no action. Offers, jobs stopped at their ceiling and papers waiting on the owner count
+as pending decisions.
 **Background** groups items by submission day in the schedule's time zone, kind and
 delivery target. Open an item to inspect attempts and gate events. Only an open CLI
 command supports cancellation. If its state changes while the page is open, refresh

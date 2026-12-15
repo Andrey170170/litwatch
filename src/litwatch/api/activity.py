@@ -12,6 +12,7 @@ from litwatch.api import schemas as s
 from litwatch.api.deps import Db, protected
 from litwatch.api.recorder import PRESSURE_MS
 from litwatch.core import FAILED_RUNS
+from litwatch.core.fulltext import PassState
 from litwatch.core.work import NIGHTLIES, STEPS, Incident, WorkHistory, reason_code, step_of
 from litwatch.gates.database import ReadUnit
 from litwatch.jobs import steps
@@ -77,6 +78,8 @@ class NightStep(BaseModel):
 
 
 class LinkedPass(BaseModel):
+    pass_state: PassState | None
+    work_status: Literal["pending", "running", "done", "failed"] | None
     pass_id: int
     work_id: int | None
     paper_id: str | None
@@ -87,6 +90,7 @@ class LinkedPass(BaseModel):
 
 
 class DigestWait(BaseModel):
+    active: bool
     night_id: int
     wait_began: datetime | None
     cutoff: datetime | None
@@ -109,6 +113,7 @@ class ActivityDetail(BaseModel):
 
 
 class PassPage(BaseModel):
+    night_open: bool
     passes: list[LinkedPass]
     next_cursor: str | None
 
@@ -211,9 +216,7 @@ async def _groups(
         )
         cost = r["known"]
         if cost is None and not r["unknown_charges"]:
-            cost = r["night_cost"] if r["category"] == "nights" else r["cost"]
-            if cost is None and r["kind"] not in ("deep", "links", "unknown"):
-                cost = 0
+            cost = _unbilled(r)
         result.append(
             ActivityGroup.model_validate(
                 {
@@ -260,9 +263,15 @@ async def activity(
 
 
 def _unbilled(row: dict[str, Any]) -> float | None:
-    if row["cost"] is not None or row["kind"] in ("links", "deep", "command:deep"):
-        return row["cost"]
-    return 0
+    cost = row["night_cost"] if row.get("category") == "nights" else row["cost"]
+    if cost is None and work_history.kind(row["kind"]) not in (
+        "links",
+        "deep",
+        "command:deep",
+        "unknown",
+    ):
+        return 0
+    return cost
 
 
 def _summary(
@@ -331,6 +340,7 @@ async def _wait(unit: ReadUnit, inputs: dict[str, Any]) -> DigestWait:
     final = inputs["waited"]
     waited = final if final is not None else check
     return DigestWait(
+        active=final is None and not inputs["ended"],
         night_id=inputs["id"],
         wait_began=inputs["wait_began"],
         cutoff=inputs["cutoff"],
@@ -401,6 +411,7 @@ async def passes(db: Db, work_id: WorkId, cursor: str | None = None, limit: Limi
         rows = await store.passes(unit, work_id, after, limit + 1)
     found = [LinkedPass(**r) for r in rows[:limit]]
     return PassPage(
+        night_open=parent.state != "ended",
         passes=found,
         next_cursor=f"{found[-1].pass_id}:{found[-1].work_id or 0}" if len(rows) > limit else None,
     )

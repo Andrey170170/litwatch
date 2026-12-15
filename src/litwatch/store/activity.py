@@ -136,6 +136,26 @@ def _members(
         return _MEMBERS + " WHERE false", {}
     if view == "jobs" or (view == "attention" and not warnings):
         return _MEMBERS + " WHERE w.kind IN ('job','deep')", {}
+    if view == "attention":
+        # Retain whole groups, including quiet siblings. Only background groups on
+        # an affected local day can contribute, even for old items that are still open.
+        return (
+            _MEMBERS
+            + f"""
+            WHERE w.kind IN ('job','deep',{work._NIGHTLY_KINDS}) OR w.parent_id IS NOT NULL
+               OR w.id IN (
+                   SELECT hit.id FROM (
+                       SELECT DISTINCT (submitted_at AT TIME ZONE %(zone)s)::date AS d
+                       FROM work_items WHERE id=ANY(%(warnings)s::bigint[])
+                         AND kind NOT IN ('job','deep',{work._NIGHTLY_KINDS})
+                         AND NOT starts_with(kind,'nightly:')
+                   ) days JOIN work_items hit
+                       ON hit.submitted_at >= (days.d::timestamp AT TIME ZONE %(zone)s)
+                      AND hit.submitted_at < ((days.d+1)::timestamp AT TIME ZONE %(zone)s)
+               )
+            """,
+            {},
+        )
     if view == "nights":
         return _MEMBERS + f" WHERE w.kind IN ({work._NIGHTLY_KINDS}) OR w.parent_id IS NOT NULL", {}
     return _MEMBERS, {}
@@ -336,8 +356,12 @@ async def passes(
     return await (
         await unit.execute(
             """
-        SELECT n.pass_id, n.work_id, f.paper_id, n.dispatched, n.waited, n.blocked, n.drained
+        SELECT n.pass_id, n.work_id, f.paper_id, n.dispatched, n.waited, n.blocked, n.drained,
+               f.state AS pass_state,
+               CASE WHEN w.state<>'ended' THEN w.state
+                    WHEN w.service_error IS NOT NULL THEN 'failed' ELSE w.outcome END AS work_status
         FROM night_passes n LEFT JOIN fulltext_passes f ON f.id=n.pass_id
+        LEFT JOIN work_items w ON w.id=n.work_id
         WHERE night_id=%s AND (n.pass_id,coalesce(n.work_id,0))>(%s,%s)
         ORDER BY n.pass_id,coalesce(n.work_id,0) LIMIT %s
     """,

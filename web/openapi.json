@@ -5870,6 +5870,10 @@
       },
       "DigestWait": {
         "properties": {
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
           "night_id": {
             "type": "integer",
             "title": "Night Id"
@@ -5951,6 +5955,7 @@
         },
         "type": "object",
         "required": [
+          "active",
           "night_id",
           "wait_began",
           "cutoff",
@@ -7608,6 +7613,33 @@
       },
       "LinkedPass": {
         "properties": {
+          "pass_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PassState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "work_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "running",
+                  "done",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Status"
+          },
           "pass_id": {
             "type": "integer",
             "title": "Pass Id"
@@ -7655,6 +7687,8 @@
         },
         "type": "object",
         "required": [
+          "pass_state",
+          "work_status",
           "pass_id",
           "work_id",
           "paper_id",
@@ -7900,6 +7934,10 @@
       },
       "NightActivity": {
         "properties": {
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
           "night_id": {
             "type": "integer",
             "title": "Night Id"
@@ -7988,6 +8026,7 @@
         },
         "type": "object",
         "required": [
+          "active",
           "night_id",
           "wait_began",
           "cutoff",
@@ -9015,6 +9054,10 @@
       },
       "PassPage": {
         "properties": {
+          "night_open": {
+            "type": "boolean",
+            "title": "Night Open"
+          },
           "passes": {
             "items": {
               "$ref": "#/components/schemas/LinkedPass"
@@ -9036,6 +9079,7 @@
         },
         "type": "object",
         "required": [
+          "night_open",
           "passes",
           "next_cursor"
         ],
@@ -9060,6 +9104,17 @@
         ],
         "title": "PassSeen",
         "description": "A full-text pass as Needs you showed it, and since when it waited, which names this\nfailure."
+      },
+      "PassState": {
+        "type": "string",
+        "enum": [
+          "awaiting_text",
+          "ready",
+          "running",
+          "done",
+          "failed"
+        ],
+        "title": "PassState"
       },
       "ProcessIn": {
         "properties": {

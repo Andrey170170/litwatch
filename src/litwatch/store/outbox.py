@@ -296,7 +296,17 @@ def _delivery_item(name: str) -> int | None:
 
 
 async def _recovered(unit: WriteUnit, item: int) -> None:
-    await unit.execute("UPDATE work_items SET recovered_at = now() WHERE id = %s", (item,))
+    # A crash before handback can leave the earlier block on this very item.
+    await unit.execute(
+        """
+        UPDATE work_items SET recovered_at = now(), service_error = NULL,
+            progress = CASE WHEN service_error IS NULL THEN progress ELSE
+                progress || jsonb_build_object('delivery_recoveries',
+                    coalesce((progress->>'delivery_recoveries')::int, 0) + 1) END
+        WHERE id = %s
+        """,
+        (item,),
+    )
 
 
 async def advance(unit: WriteUnit, previous: Cursor, position: Position) -> None:

@@ -53,7 +53,8 @@ export const itemQuery = (work_id: number, before_attempt?: number, before_event
   queryKey: ["activity", "item", work_id, before_attempt, before_event],
   queryFn: async ({ signal }) => ok(await api.GET("/api/activity/items/{work_id}", { signal, params: { path: { work_id }, query: { before_attempt, before_event } } })),
   ...cached,
-  refetchInterval: (q) => before_attempt == null && before_event == null && q.state.data && q.state.data.history.state !== "ended" ? ACTIVITY_POLL : false,
+  refetchInterval: (q) => before_attempt == null && before_event == null && q.state.data &&
+    (q.state.data.history.state !== "ended" || q.state.data.digest_wait?.active) ? ACTIVITY_POLL : false,
 });
 
 /** Cancel even an initial read before refetching. Its snapshot may predate an action or a conflict. */

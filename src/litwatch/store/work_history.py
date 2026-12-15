@@ -22,6 +22,7 @@ _COUNTS = {
     "digests_written",
     "digests_nothing_new",
     "digests_failed",
+    "delivery_recoveries",
 }
 
 

@@ -2207,6 +2207,8 @@ export interface components {
         DigestState: "written" | "nothing_new" | "failed";
         /** DigestWait */
         DigestWait: {
+            /** Active */
+            active: boolean;
             /** Night Id */
             night_id: number;
             /** Wait Began */
@@ -2837,6 +2839,9 @@ export interface components {
         };
         /** LinkedPass */
         LinkedPass: {
+            pass_state: components["schemas"]["PassState"] | null;
+            /** Work Status */
+            work_status: ("pending" | "running" | "done" | "failed") | null;
             /** Pass Id */
             pass_id: number;
             /** Work Id */
@@ -2961,6 +2966,8 @@ export interface components {
         };
         /** NightActivity */
         NightActivity: {
+            /** Active */
+            active: boolean;
             /** Night Id */
             night_id: number;
             /** Wait Began */
@@ -3298,6 +3305,8 @@ export interface components {
         };
         /** PassPage */
         PassPage: {
+            /** Night Open */
+            night_open: boolean;
             /** Passes */
             passes: components["schemas"]["LinkedPass"][];
             /** Next Cursor */
@@ -3317,6 +3326,11 @@ export interface components {
              */
             since: string;
         };
+        /**
+         * PassState
+         * @enum {string}
+         */
+        PassState: "awaiting_text" | "ready" | "running" | "done" | "failed";
         /** ProcessIn */
         ProcessIn: {
             /** Paper Id */

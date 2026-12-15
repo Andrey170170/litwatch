@@ -94,6 +94,15 @@ async def test_local_day_by_kind_and_delivery_target(activity, conn: Session, db
     assert [i["work_id"] for i in second["items"]] == [ids[0]]
     assert (await activity.get(path, params={"failed": True})).json()["items"] == second["items"]
     assert (await activity.get("/api/activity", params={"cursor": "malformed"})).status_code == 422
+    # A warning on an old item includes the healthy turns on its original local day.
+    older = await in_write(conn, queue.submit, work.DELIVERY, "archive")
+    await conn.execute(
+        "UPDATE work_items SET submitted_at='2026-12-01 03:00+00',"
+        "consecutive_failures=3,failure_since=now() WHERE id=%s",
+        (older.id,),
+    )
+    (warned,) = (await activity.get("/api/activity?view=attention")).json()["groups"]
+    assert warned["key"] == key and warned["total"] == 3
 
 
 async def test_night_separates_omissions_withheld_and_upcoming(activity, conn: Session):
@@ -231,13 +240,13 @@ async def test_multiple_items_observed_for_one_pass_survive_queue_changes(activi
     )
     key = f"night:{night.id}"
     detail = (await activity.get(f"/api/activity/groups/{key}")).json()["night"]
-    assert detail["left"] == 2 and detail["pass_count"] == 1
+    assert detail["active"] and detail["left"] == 2 and detail["pass_count"] == 1
     await in_write(conn, queue.merge_scope, night.id, {"waited": {"seconds": 120, "left": 0}})
     child = await in_write(conn, queue.submit, work.step("digests"), "digests", parent=night.id)
     for item in (night, child):
         wait = (await activity.get(f"/api/activity/items/{item.id}")).json()["digest_wait"]
         assert wait["waited_seconds"] == 120 and wait["left"] == 0
-        assert wait["next_check"] is None and wait["pass_count"] == 1
+        assert not wait["active"] and wait["next_check"] is None and wait["pass_count"] == 1
     path = f"/api/activity/nights/{night.id}/passes"
     first = (await activity.get(path, params={"limit": 1})).json()
     second = (await activity.get(path, params={"cursor": first["next_cursor"]})).json()
@@ -246,6 +255,8 @@ async def test_multiple_items_observed_for_one_pass_survive_queue_changes(activi
         (7, 56),
     ]
     assert second["next_cursor"] is None
+    assert first["passes"][0]["pass_state"] is None
+    assert first["passes"][0]["work_status"] is None
 
 
 async def test_activity_detail_uses_item_and_pass_indexes(db, monkeypatch):
@@ -308,6 +319,11 @@ async def test_open_clocks_include_the_current_unfinished_interval(activity, con
 async def test_discarded_chunk_keeps_its_job_and_failed_history_is_quiet(activity, conn: Session):
     job = await in_write(conn, jobs.create, "replay", {}, 1, "stopped", ceiling=2)
     await in_write(conn, jobs.create, "rerun", {"class": "retired"}, 1, "failed")
+    # A failed re-run is terminal. Its optional retry still belongs in My jobs.
+    retry = await in_write(conn, jobs.create, "rerun", {"topic": "agents"}, 1, "failed")
+    page = (await activity.get("/api/activity?view=jobs")).json()
+    row = next(g["job"] for g in page["groups"] if g["key"] == f"job:{retry}")
+    assert row["state"] == "failed" and row["actions"] == ["again"]
     assert (await activity.get("/api/activity/attention")).json() == 1
     await conn.execute(
         "INSERT INTO work_items(kind,key,state,outcome,ended_at,work_class) "
@@ -388,3 +404,22 @@ async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
     assert detail["error"] and detail["history"]["outcome"] == "done"
     group = (await activity.get(f"/api/activity/groups/{detail['group_key']}?failed=true")).json()
     assert group["group"]["failed"] == 1 and group["items"][0]["outcome"] == "failed"
+    from litwatch.store import night_passes
+
+    parent = await in_write(conn, queue.submit, work.NIGHTLY, "passes", turns=True)
+    await in_write(conn, night_passes.record, parent.id, [(int(item.key), item.id)], "blocked")
+    linked = f"/api/activity/nights/{parent.id}/passes"
+    (seen,) = (await activity.get(linked)).json()["passes"]
+    assert (seen["work_status"], seen["pass_state"]) == ("failed", "failed")
+    await conn.execute("UPDATE fulltext_passes SET state='ready' WHERE id=%s", (int(item.key),))
+    (seen,) = (await activity.get(linked)).json()["passes"]
+    assert (seen["work_status"], seen["pass_state"]) == ("failed", "ready")
+
+
+async def test_deep_command_has_no_invented_price_in_its_group(activity, conn: Session, db):
+    item = await in_write(conn, queue.submit, work.command("deep"), "paid")
+    claim = await take(WorkGate(db), [item.kind])
+    assert claim and await in_write(conn, queue.end, claim, work.Outcome.DONE)
+    detail = (await activity.get(f"/api/activity/items/{item.id}")).json()
+    group = (await activity.get(f"/api/activity/groups/{detail['group_key']}")).json()
+    assert group["group"]["cost"] is group["items"][0]["cost"] is detail["cost"] is None

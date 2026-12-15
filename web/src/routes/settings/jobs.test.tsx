@@ -20,7 +20,7 @@ const activityItem: Schemas["ActivityItem"] = {
   cost: 0, unknown_charges: 0, paper_id: null, pass_id: null,
 };
 const night: Schemas["NightActivity"] = {
-  night_id: 41, steps: [
+  night_id: 41, active: false, steps: [
     { name: "intake", item: null, status: "omitted", reason: "Disabled for this run" },
     { name: "classify", item: { ...activityItem, work_id: 44, kind: "nightly:classify", state: "ended", outcome: "done", progress: { classified: 1128 } }, status: "done", reason: null },
     { name: "analyse", item: { ...activityItem, work_id: 42, kind: "nightly:analyse", wait_reason: "pool_timeout", recovered_at: at, incident }, status: "pending", reason: null },
@@ -79,7 +79,7 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
     [apiGroup(nightGroup.key)]: { group: nightGroup, items: [activityItem], night, next_cursor: null },
     "GET /api/activity/nights/41/passes": (call: Call) => params(call).has("cursor")
       ? { passes: [{ pass_id: 7, work_id: 43, paper_id: "2612.00001", dispatched: false, waited: true }], next_cursor: null }
-      : { passes: [{ pass_id: 7, work_id: 45, paper_id: "2612.00001", dispatched: true, waited: true }], next_cursor: "7:45" },
+      : { passes: [{ pass_id: 7, work_id: 45, work_status: "failed", pass_state: "ready", paper_id: "2612.00001", dispatched: true, waited: true }], next_cursor: "7:45" },
   });
   const { router } = renderApp("/settings/jobs?view=nights");
   fireEvent.click(await screen.findByRole("button", { name: "More activity" }));
@@ -98,6 +98,8 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
   expect(calls.find((c) => c.url.includes("/groups/"))?.url).not.toContain("failed=true");
   fireEvent.click(screen.getByRole("link", { name: /Full-text passes · 2/ }));
   expect(await screen.findByText("Dispatched")).toBeVisible();
+  expect(screen.getByText("Work · Failed")).toBeVisible();
+  expect(screen.getByText("Pass now · Ready")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "More passes" }));
   await waitFor(() => expect(screen.getAllByRole("link", { name: /^Pass #7/ })).toHaveLength(2));
   expect(screen.getAllByRole("link", { name: /^Pass #7/ }).map((el) => el.getAttribute("href"))).toEqual(["/settings/jobs/items/45", "/settings/jobs/items/43"]);
@@ -330,4 +332,32 @@ it("keeps the night cost split visible on the phone and links by work ID", async
   expect(await screen.findByText("$2.87 in the run · $6.23 after it")).toBeVisible();
   const link = screen.getByRole("link", { name: /14 Dec/ });
   expect(decodeURIComponent(link.getAttribute("href")!)).toBe("/settings/jobs/groups/night:41");
+});
+
+it("keeps a finished Text passes item's digest wait current until its parent settles", async () => {
+  viewport(true);
+  vi.useFakeTimers();
+  try {
+    let reads = 0;
+    scriptFetch({
+      ...base,
+      "GET /api/activity/items/42": () => {
+        const active = ++reads === 1;
+        return {
+          ...detail, can_cancel: false, incident: null,
+          history: { ...detail.history, kind: "nightly:passes", state: "ended", outcome: "done" },
+          digest_wait: { ...night, active, next_check: active ? at : null, left: active ? 4 : 0, waited_seconds: active ? null : 120 },
+        };
+      },
+    });
+    await act(async () => { renderApp("/settings/jobs/items/42"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30); });
+    expect(screen.getByText(/4 left.*next check/)).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_050); });
+    expect(screen.getByText(/2 min waited · 0 left/)).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_050); });
+    expect(reads).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

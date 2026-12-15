@@ -80,3 +80,41 @@ async def test_owner_skip_during_successful_retry_does_not_mark_recovery(
     assert (cursor.position.id, cursor.failing, cursor.skipped) == (later, None, 1)
     assert rec.seen == [blocked, later]
     assert all(item["recovered_at"] is None for item in await turns(conn, rec.name))
+
+
+@pytest.mark.parametrize("later_fails", [False, True])
+async def test_retry_after_crash_can_clear_a_delivery_failure_on_the_same_item(
+    conn: Session, db, later_fails
+):
+    from litwatch.core.work import DELIVERY, Outcome
+    from litwatch.events import dispatch
+    from litwatch.gates.context import Work, working
+    from litwatch.store import work
+    from tests.working import take
+
+    rec = Recorder()
+    await start(db, rec)
+    first, second = await emit(conn, events.PAPER_SAVED, events.PAPER_SAVED)
+    await settled(db)
+    rec.fail = {first}
+    gate, _ = delivering(db, rec)
+    turn = await in_write(conn, work.submit, DELIVERY, rec.name)
+    claim = await take(gate, [outbox.DELIVERY])
+    assert claim and turn.id == claim.id
+    with working(Work(claim)):
+        assert await dispatch.deliver(db, rec) == 0
+    await conn.execute(
+        "UPDATE work_items SET lease_until=now()-interval '1 minute' WHERE id=%s", (claim.id,)
+    )
+    await in_write(conn, work.take_back, [outbox.DELIVERY])
+    assert await in_write(conn, outbox.retry, rec.name)
+    rec.fail = {second} if later_fails else set()
+    next_claim = await take(gate, [outbox.DELIVERY])
+    assert next_claim and next_claim.id == claim.id
+    with working(Work(next_claim)):
+        assert await dispatch.deliver(db, rec) == (1 if later_fails else 2)
+    assert await in_write(conn, work.end, next_claim, Outcome.DONE)
+    original = (await turns(conn, rec.name))[0]
+    assert bool(original["service_error"]) == later_fails and original["recovered_at"]
+    assert original["progress"]["delivery_recoveries"] == 1
+    assert rec.seen == ([first] if later_fails else [first, second])
