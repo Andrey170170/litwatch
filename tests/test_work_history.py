@@ -178,6 +178,32 @@ async def test_eligible_time_excludes_holds_lane_capacity_and_future_schedules(c
         assert (history.recovered_at is not None) == (item == queued)
 
 
+async def test_promoting_a_retried_pass_preserves_when_it_released_deep(conn: Session, db):
+    gate = WorkGate(db)
+    await in_write(conn, queue.register, "test", ["deep"], {})
+    first = await in_write(conn, queue.submit, work.DEEP_AUTOMATIC, "first")
+    assert await take(gate, ["deep"])
+    other = await in_write(conn, queue.submit, work.DEEP_REQUEST, "other")
+    await conn.execute(
+        "UPDATE work_items SET submitted_at=now()-interval '20 minutes', "
+        "not_before=now()-interval '20 minutes' WHERE id=%s",
+        (other.id,),
+    )
+    await conn.execute(
+        "UPDATE work_items SET lease_until=now()-interval '1 second' WHERE id=%s", (first.id,)
+    )
+    [returned] = await gate.take_back(["deep"])
+    assert returned.id == first.id
+    assert not await in_read(conn, records.incidents)
+    promoted = await in_write(conn, queue.submit, work.DEEP_REQUEST, first.key)
+    assert promoted.id == first.id
+    assert not await in_read(conn, records.incidents)
+    claim = await take(gate, ["deep"])
+    assert claim and claim.id == other.id
+    history = await in_read(conn, records.history, other.id)
+    assert history and history.details[0].admitted_after == "hold"
+
+
 async def test_unserved_queue_is_quiet_without_hiding_operational_failures(conn: Session):
     await in_write(conn, queue.register, "test", ["deliver"], {"deliver": ["enabled"]})
     for kind, key in [(work.DELIVERY, "disabled"), (work.RECHECK, "future")]:
@@ -312,6 +338,7 @@ async def test_legacy_gaps_and_expired_claims_leave_the_summary(conn: Session, d
 
 
 async def test_history_reads_only_current_work_and_indexed_attempts(conn: Session):
+    item = await in_write(conn, queue.submit, work.DEEP_AUTOMATIC, "indexed")
     await conn.execute("""
         WITH old AS (
             INSERT INTO work_items (kind, key, state, outcome, ended_at)
@@ -347,6 +374,8 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
         ),
         (records._RETAINED, (1, 10, 100), ("work_attempts_pkey",)),
         (records._EXPIRE, (500,), ("work_attempts_ended",)),
+        (queue._REMOVE_OBSOLETE_HOLDS, (item.id, ["deep"]), ("work_holds_pkey",)),
+        (queue._SET_HOLDS, (item.id, ["deep"], [True]), ("work_holds_pkey",)),
     ]:
         rows = await (
             await conn.execute("EXPLAIN (ANALYZE, COSTS OFF) " + query, params)

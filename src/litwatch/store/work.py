@@ -335,18 +335,25 @@ async def notify(unit: WriteUnit, kind: str) -> None:
     await unit.execute("SELECT pg_notify(%s, %s)", (CHANNEL, kind))
 
 
+_REMOVE_OBSOLETE_HOLDS = "DELETE FROM work_holds WHERE item_id = %s AND resource <> ALL(%s::text[])"
+_SET_HOLDS = """
+INSERT INTO work_holds (item_id, resource, exclusive)
+SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)
+ON CONFLICT (item_id, resource) DO UPDATE SET exclusive = EXCLUDED.exclusive
+WHERE work_holds.exclusive <> EXCLUDED.exclusive
+"""
+
+
 async def _hold(
     unit: WriteUnit, item_id: int, declaration: Declaration, key: str, *, fresh: bool = False
 ) -> None:
-    """Write what the item of `key` holds, as `declaration` says, in place of what it held
-    (nothing, when it is `fresh`)."""
+    """Replace the item's holds, retaining the last release of each continuing resource."""
     held = declaration.held(key)
     if not fresh:
-        await unit.execute("DELETE FROM work_holds WHERE item_id = %s", (item_id,))
+        await unit.execute(_REMOVE_OBSOLETE_HOLDS, (item_id, list(held)))
     if held:
         await unit.execute(
-            "INSERT INTO work_holds (item_id, resource, exclusive) "
-            "SELECT %s, r, e FROM unnest(%s::text[], %s::boolean[]) AS t(r, e)",
+            _SET_HOLDS,
             (item_id, list(held), [mode == Mode.EXCLUSIVE for mode in held.values()]),
         )
 
