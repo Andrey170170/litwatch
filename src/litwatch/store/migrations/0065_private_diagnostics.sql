@@ -1,5 +1,5 @@
 -- A4 P1. Old SDK exception strings sometimes include the entire response, possibly truncated.
--- Keep context before private fields, including outcome prefixes (batch recovery and refusal checks),
+-- Keep only known context before private fields, including outcome prefixes (batch recovery and refusal checks),
 -- validated outputs, work identities, charges and counts. Safe to repeat after an older writer.
 CREATE OR REPLACE FUNCTION pg_temp.private_at(s text) RETURNS integer
 LANGUAGE sql IMMUTABLE STRICT AS $$
@@ -8,8 +8,9 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
         |openai-(organization|project)|anthropic-workspace
         |(proxy[\s_-]?)?authorization|(x[\s_-]?)?api[\s_-]?key
         |(access|refresh|auth|api|bearer|id)[\s_-]?token|cookie|set-cookie)\M[\\'"\s]*([:=]|,\s*[\\'"])
-        |(^|["'{,:;]|_)\s*(token|password|secret)\M[\\'"\s]*[:=]
-        |\m(token|password|secret)\s*=
+        |(^|["'{(\[,:;]|_)\s*token\M[\\'"\s]*[:=]
+        |(\m|_)(password|secret)\M[\\'"\s]*[:=]
+        |\mtoken\s*=
         |\m(user|account|org|organi[sz]ation|project|workspace)[_-]id\s+\S
         |\mbearer\s+\S
         |\msk-[\w-]{8,}
@@ -55,17 +56,13 @@ CREATE OR REPLACE FUNCTION pg_temp.safe_detail(s text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT CASE WHEN starts_with(s, 'FindError: ') THEN 'FindError: ' ||
             pg_temp.deep_failure(substr(s, length('FindError: ') + 1))
-        WHEN pos > 0 AND s ~* $re$(?x)(\m|_)(provider:|account:|
-              (user|account|org|organi[sz]ation|project|workspace)[\s_-]?id\M|
-              openai-(organization|project)\M|anthropic-workspace\M)$re$
-        THEN coalesce(substring(s FROM $re$(?x)^(
+        WHEN pos > 0 THEN coalesce(substring(s FROM $re$(?x)^(
                 (?:provider|account|refused|timeout|invalid|serve[ ]stopped[ ]while[ ]it[ ]ran):
                 |(?:classify|analyse|judge|check|area_check|field_grade|brief|writer)
-                 [ ]refused[ ][1-5][0-9]{2}\M)$re$) || ' ', '')
+                 [ ]refused[ ][1-5][0-9]{2}\M
+                |DBLP(?:[ ]failed\M|:)|(?:ERROR[ ])?[1-5][0-9]{2}[ ]for[ ][0-9]{4}\.[0-9]{4,5}\M)$re$) || ' ', '')
           || coalesce('HTTP ' || substring(left(s, pos - 1) FROM '\m(?:HTTP |Error code: )([1-5][0-9]{2})\M') || ' ', '')
-          || '[private detail withheld]'
-        WHEN pos > 0 THEN split_part(left(s, pos - 1), '{', 1)
-        || '[private detail withheld]' ELSE s END
+          || '[private detail withheld]' ELSE s END
     FROM (SELECT pg_temp.private_at(s) AS pos) p
 $$;
 
@@ -162,8 +159,8 @@ BEGIN
             -- Match core.privacy.model_note. Replace longer links first when one is
             -- a prefix of another, so a repeated query cannot leave a private tail.
             message := regexp_replace(n->>'note', $re$(?ix)\m(?:set-)?cookie[ \t]*:[ \t]*
-                [^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])
-                (?:;[ \t]*[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)]))*
+                [^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)
+                (?:;[ \t]*[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*))*(?<![.!?)])
                 $re$, '[private detail withheld]', 'g');
             FOR link IN SELECT m[1] FROM regexp_matches(message,
                     $re$(?x)

@@ -38,7 +38,7 @@ def test_traceback_keeps_the_failure_after_a_private_frame(formatter, chained):
         try:
             raise ValueError("Authorization: Basic\n" + api_key)
         except ValueError as exc:
-            raise RuntimeError("submission failed\naccess_token=\n" + api_key) from exc
+            raise RuntimeError(f"failed for {api_key}\naccess_token=\n{api_key}") from exc
 
     try:
         submit(api_key=api_key)
@@ -48,4 +48,5 @@ def test_traceback_keeps_the_failure_after_a_private_frame(formatter, chained):
     assert "private-canary" not in text
     error = json.loads(text)["error"] if isinstance(formatter, JsonFormatter) else text
     assert "test_logs.py" in error
-    assert "RuntimeError: submission failed" in error
+    expected = "[private detail withheld]" if chained else "submission failed"
+    assert f"RuntimeError: {expected}" in error

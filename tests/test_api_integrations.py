@@ -210,14 +210,15 @@ async def test_search_adds_what_providers_find_outside_the_collection(conn: Sess
     assert "no answer within" in cards["slow"]["search"]["last_error"]
     assert "index is rebuilding" in cards["broken"]["search"]["last_error"]
 
-    # The next failure repeats the account before its labelled field, beyond the display limit.
+    # A failure can repeat a secret before its label, even beyond the display limit.
     detail = '{"message":"search-canary' + "x" * 300 + '","user_id":"search-canary"}'
-    broken.error = RuntimeError("Service rejected search-canary " + detail)
     # The window goes to the providers as it is.
     window = {"q": "hidden", "since": "2025-03-01", "until": "2026-02-28"}
-    await client.get("/api/papers", params=window)
-    cards = {c["name"]: c for c in (await client.get("/api/settings/integrations")).json()}
-    assert cards["broken"]["search"]["last_error"] == WITHHELD
+    for suffix in (detail, "(api_key: search-canary)"):
+        broken.error = RuntimeError("Service rejected search-canary " + suffix)
+        await client.get("/api/papers", params=window)
+        cards = {c["name"]: c for c in (await client.get("/api/settings/integrations")).json()}
+        assert cards["broken"]["search"]["last_error"] == WITHHELD
     asked = archive.asked[-1]
     assert (str(asked.since), str(asked.until)) == ("2025-03-01", "2026-02-28")
     # Topic, saved and code are the collection's: no outside band with them, even code=false;

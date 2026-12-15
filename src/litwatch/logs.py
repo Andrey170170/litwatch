@@ -21,11 +21,17 @@ LEVELS = {"WARNING": "warn", "CRITICAL": "error"}
 def _diagnostic(text: str, record: logging.LogRecord) -> str:
     safe = diagnostic(text)
     if safe != text and record.exc_info and (exc := record.exc_info[1]) is not None:
-        # A source line or cause can cut off the traceback before the final exception.
-        # Recover only that exception, sanitizing its entire message and notes together.
-        summary = diagnostic("".join(traceback.format_exception_only(exc)).rstrip("\n"))
-        if not safe.endswith(summary):
-            return f"{safe}\n{summary}"
+        # Recover frame locations without source lines or locals. Even the first
+        # line of a private exception may repeat a credential labelled later.
+        frames = [
+            f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}'
+            for frame in traceback.extract_tb(record.exc_info[2])
+        ]
+        message = "".join(traceback.format_exception_only(exc)).rstrip("\n")
+        summary = diagnostic(message)
+        if summary != message:
+            summary = f"{type(exc).__name__}: {summary}"
+        return "\n".join([safe, *frames, summary])
     return safe
 
 

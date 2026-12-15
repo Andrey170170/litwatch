@@ -1,7 +1,7 @@
 """Safe diagnostic text. Provider adapters first select the fields safe to disclose.
 
 Never try to guess the end of a secret in a truncated error, a nested repr or a traceback.
-Keep operational markers. An account error can repeat a secret before its labelled field.
+Keep operational markers. An error can repeat a secret before its labelled field.
 """
 
 import re
@@ -22,8 +22,9 @@ _FIELD = (
 _PRIVATE = re.compile(
     rf"""(?ix)
     (?:\b|_)(?:{_FIELD})\b[\\'"\s]*(?:[:=]|,\s*[\\'"])
-    | (?:^|["'{{,:;]|_)\s*(?:token|password|secret)\b[\\'"\s]*[:=]
-    | \b(?:token|password|secret)\s*=
+    | (?:^|["'{{(\[,:;]|_)\s*token\b[\\'"\s]*[:=]
+    | (?:\b|_)(?:password|secret)\b[\\'"\s]*[:=]
+    | \btoken\s*=
     | \b(?:user|account|org|organi[sz]ation|project|workspace)[_-]id\s+\S
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
@@ -57,9 +58,11 @@ _CREDENTIAL = re.compile(
 )
 
 
-# Match cookie pairs, including quoted values and multiple cookies on one line.
-_COOKIE_PAIR = r"""[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])"""
-_COOKIE = re.compile(rf"(?i)\b(?:set-)?cookie[ \t]*:[ \t]*{_COOKIE_PAIR}(?:;[ \t]*{_COOKIE_PAIR})*")
+# Only the end of the whole header can be sentence punctuation.
+_COOKIE_PAIR = r"""[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)"""
+_COOKIE = re.compile(
+    rf"(?i)\b(?:set-)?cookie[ \t]*:[ \t]*{_COOKIE_PAIR}(?:;[ \t]*{_COOKIE_PAIR})*(?<![.!?)])"
+)
 
 
 def model_note(text: str) -> str:
@@ -97,24 +100,19 @@ def deep_failure(text: str) -> str:
 def diagnostic(text: str) -> str:
     if text.startswith("FindError: "):
         return "FindError: " + deep_failure(text.removeprefix("FindError: "))
-    if match := _PRIVATE.search(text):
-        # A provider can repeat the identifier before the labelled field. Retain
-        # only the outcome and status for these errors, even without a JSON body.
-        if re.search(rf"(?:\b|_)(?:provider:|account:|(?:{_ACCOUNT})\b)", text, re.I):
-            kind = re.match(
-                r"^(?:(?:provider|account|refused|timeout|invalid|serve stopped while it ran):"
-                r"|(?:classify|analyse|judge|check|area_check|field_grade|brief|writer)"
-                r" refused [1-5][0-9]{2}\b)",
-                text,
-            )
-            status = re.search(r"\b(?:HTTP |Error code: )([1-5][0-9]{2})\b", text[: match.start()])
-            return (
-                (kind[0] + " " if kind else "")
-                + (f"HTTP {status[1]} " if status else "")
-                + WITHHELD
-            )
-        return text[: match.start()].partition("{")[0] + WITHHELD
-    return text
+    if not (match := _PRIVATE.search(text)):
+        return text
+    # Even the prefix may quote the secret. Keep only known outcomes and HTTP context.
+    prefix = text[: match.start()]
+    kind = re.match(
+        r"^(?:(?:provider|account|refused|timeout|invalid|serve stopped while it ran):"
+        r"|(?:classify|analyse|judge|check|area_check|field_grade|brief|writer)"
+        r" refused [1-5][0-9]{2}\b"
+        r"|DBLP(?: failed\b|:)|(?:ERROR )?[1-5][0-9]{2} for [0-9]{4}\.[0-9]{4,5}\b)",
+        text,
+    )
+    status = re.search(r"\b(?:HTTP |Error code: )([1-5][0-9]{2})\b", prefix)
+    return (kind[0] + " " if kind else "") + (f"HTTP {status[1]} " if status else "") + WITHHELD
 
 
 def _private_key(key: Any) -> bool:

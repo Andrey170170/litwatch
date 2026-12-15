@@ -489,10 +489,17 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     cookie = NOTE | {
         "note": f"Received Cookie: session={SECRET}; next=123. Ordinary cookies were disabled."
     }
-    mixed = NOTE | {
-        "note": f"Received Cookie: next=/download?sig=first; session={SECRET}. No access."
-    }
-    original = {"process_notes": [note, private, relative, credentials, labelled, cookie, mixed]}
+    headers = [
+        "next=/download?sig=first",
+        "next=first!",
+        'next="first!"; second=/download?sig=first.',
+        "next=first?; second=last)",
+    ]
+    mixed = [
+        NOTE | {"note": f"Received Cookie: {pairs}; session={SECRET}. No access."}
+        for pairs in headers
+    ]
+    original = {"process_notes": [note, private, relative, credentials, labelled, cookie, *mixed]}
     await in_write(
         conn,
         integrations.put_card,
@@ -529,7 +536,9 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     assert after["process_notes"][5]["note"] == (
         "Received [private detail withheld]. Ordinary cookies were disabled."
     )
-    assert after["process_notes"][6]["note"] == "Received [private detail withheld]. No access."
+    assert [entry["note"] for entry in after["process_notes"][6:]] == [
+        "Received [private detail withheld]. No access."
+    ] * len(mixed)
 
 
 async def test_old_opaque_provider_errors_are_removed_without_a_label(conn: Session):
@@ -576,10 +585,25 @@ async def test_private_note_spans_keep_the_rest_of_the_sentence(conn: Session, p
 
 
 @pytest.mark.parametrize("prefix", ["", "provider: HTTP 403 ", "account: ", "writer refused 403 "])
-async def test_provider_cannot_repeat_account_before_the_private_field(conn: Session, prefix):
-    error = f"{prefix}Service rejected {SECRET} (account_id: {SECRET})"
-    await conn.execute("INSERT INTO runs(kind,error) VALUES ('test',%s)", (error,))
+async def test_provider_cannot_repeat_a_secret_before_the_private_field(conn: Session, prefix):
+    fields = (
+        "account_id",
+        "api_key",
+        "access_token",
+        "token",
+        "password",
+        "secret",
+        "cookie",
+        "Authorization",
+    )
+    errors = [f"{prefix}Service rejected {SECRET} ({key}: {SECRET})" for key in fields]
+    errors.append(f"{prefix}Service rejected {SECRET} https://host/download?sig={SECRET}")
+    for error in errors:
+        await conn.execute("INSERT INTO runs(kind,error) VALUES ('test',%s)", (error,))
     await conn.execute("DELETE FROM schema_migrations WHERE version=65")
     await store.migrate(conn)
-    row = await (await conn.execute("SELECT error FROM runs WHERE kind='test'")).fetchone()
-    assert row["error"] == stored(error) == prefix + "[private detail withheld]"
+    rows = await (
+        await conn.execute("SELECT error FROM runs WHERE kind='test' ORDER BY id")
+    ).fetchall()
+    for row, error in zip(rows, errors, strict=True):
+        assert row["error"] == stored(error) == prefix + "[private detail withheld]"
