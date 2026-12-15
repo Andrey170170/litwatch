@@ -12,6 +12,7 @@ from litwatch import events
 from litwatch.api import create_app, monitor
 from litwatch.config import Config
 from litwatch.core import SearchHit
+from litwatch.core.privacy import WITHHELD
 from litwatch.integrations.deep import Deep, DeepClient
 from litwatch.integrations.webhook import Webhook
 from litwatch.store import integrations as state
@@ -191,9 +192,7 @@ async def test_a_card_request_needs_an_integration_that_answers_it(conn: Session
 async def test_search_adds_what_providers_find_outside_the_collection(conn: Session, make):
     archive = Shelf("archive", [hit("2609.00002", 2), hit(P.id, 3), hit("2609.00003", 9)])
     slow = Shelf("slow", [hit("2609.00004", 4)], delay=0.5)
-    # The message echoes the account before its labelled field, beyond the display limit.
-    detail = '{"message":"search-canary' + "x" * 300 + '","user_id":"search-canary"}'
-    broken = Shelf("broken", error=RuntimeError("index is rebuilding " + detail))
+    broken = Shelf("broken", error=RuntimeError("index is rebuilding"))
     client = await make([archive, slow, broken], timeout=0.1)
 
     found = (await client.get("/api/papers", params={"q": "hidden"})).json()
@@ -210,11 +209,15 @@ async def test_search_adds_what_providers_find_outside_the_collection(conn: Sess
     assert cards["slow"]["search"]["left_out"] == 1
     assert "no answer within" in cards["slow"]["search"]["last_error"]
     assert "index is rebuilding" in cards["broken"]["search"]["last_error"]
-    assert "search-canary" not in cards["broken"]["search"]["last_error"]
 
+    # The next failure repeats the account before its labelled field, beyond the display limit.
+    detail = '{"message":"search-canary' + "x" * 300 + '","user_id":"search-canary"}'
+    broken.error = RuntimeError("Service rejected search-canary " + detail)
     # The window goes to the providers as it is.
     window = {"q": "hidden", "since": "2025-03-01", "until": "2026-02-28"}
     await client.get("/api/papers", params=window)
+    cards = {c["name"]: c for c in (await client.get("/api/settings/integrations")).json()}
+    assert cards["broken"]["search"]["last_error"] == WITHHELD
     asked = archive.asked[-1]
     assert (str(asked.since), str(asked.until)) == ("2025-03-01", "2026-02-28")
     # Topic, saved and code are the collection's: no outside band with them, even code=false;
