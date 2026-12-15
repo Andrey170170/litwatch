@@ -982,12 +982,14 @@ async def test_an_attempt_no_review_ran_for_prints_none(db: Session, tmp_path, m
 async def test_a_service_failure_counts_against_nothing_and_pauses_the_whole_queue(db: Session):
     await grade(db, Fit.CENTRAL)
     await grade(db, Fit.CENTRAL, Q.id)
-    signed_out = {"error": "not running on the ChatGPT subscription", "failure": "service"}
+    cause = "not running on the ChatGPT subscription"
+    signed_out = {"error": cause + ": private refresh detail", "failure": "service"}
     fake = FakeDeep(signed_out | {"stats": USAGE, "trace": []})
     d = make(fake)
     assert await work(db, with_text(P, Q), d) == {"card_service_failed": 1}
     (failed,) = await attempts(db)
     assert (failed["failure"], failed["usage"]) == ("service", USAGE)
+    assert failed["error"] == cause
     assert failed["service_failed_at"] is not None
     (tried,) = await deep_rows(db, failed["paper_id"])
     assert (tried["state"], tried["failed_runs"]) == ("ready", 0)  # back in the queue, uncounted

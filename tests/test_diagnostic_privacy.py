@@ -379,6 +379,10 @@ async def test_migration_preserves_non_diagnostic_execution_results(conn: Sessio
         (ERROR, "Deep job failed"),
         ("quota exceeded for " + SECRET, "usage limit reached"),
         (
+            "not running on the ChatGPT subscription: " + SECRET,
+            "not running on the ChatGPT subscription",
+        ),
+        (
             "the deep service refused the find: 413 " + SECRET,
             "the deep service refused the find: 413",
         ),

@@ -31,10 +31,11 @@ $$;
 CREATE OR REPLACE FUNCTION pg_temp.deep_failure(s text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT CASE
+        WHEN split_part(s, ':', 1) = 'not running on the ChatGPT subscription'
+            THEN 'not running on the ChatGPT subscription'
         WHEN s IN ('cell budget exhausted', 'cell budget exhausted without an answer',
             'cell budget exhausted without a submit', 'the finder stopped without answering',
-            'the model stopped without submitting', 'the find gave no answer', 'no valid card',
-            'not running on the ChatGPT subscription')
+            'the model stopped without submitting', 'the find gave no answer', 'no valid card')
             OR s ~ '^wall clock of [0-9]+ minutes exceeded$' THEN s
         WHEN s ~ '^the deep service refused the find: [0-9]{3}\M'
             THEN substring(s FROM '^the deep service refused the find: [0-9]{3}')

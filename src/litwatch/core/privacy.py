@@ -38,6 +38,9 @@ _PRIVATE = re.compile(
 
 def deep_failure(text: str) -> str:
     """Deep forwards provider exceptions as plain text. Keep only known causes and limits."""
+    subscription = "not running on the ChatGPT subscription"
+    if text.partition(":")[0] == subscription:
+        return subscription
     if text in {
         "cell budget exhausted",
         "cell budget exhausted without an answer",
@@ -46,7 +49,6 @@ def deep_failure(text: str) -> str:
         "the model stopped without submitting",
         "the find gave no answer",
         "no valid card",
-        "not running on the ChatGPT subscription",
     } or re.fullmatch(r"wall clock of [0-9]+ minutes exceeded", text):
         return text
     if status := re.match(r"the deep service refused the find: [0-9]{3}\b", text):
