@@ -489,7 +489,10 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     cookie = NOTE | {
         "note": f"Received Cookie: session={SECRET}; next=123. Ordinary cookies were disabled."
     }
-    original = {"process_notes": [note, private, relative, credentials, labelled, cookie]}
+    mixed = NOTE | {
+        "note": f"Received Cookie: next=/download?sig=first; session={SECRET}. No access."
+    }
+    original = {"process_notes": [note, private, relative, credentials, labelled, cookie, mixed]}
     await in_write(
         conn,
         integrations.put_card,
@@ -526,6 +529,7 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     assert after["process_notes"][5]["note"] == (
         "Received [private detail withheld]. Ordinary cookies were disabled."
     )
+    assert after["process_notes"][6]["note"] == "Received [private detail withheld]. No access."
 
 
 async def test_old_opaque_provider_errors_are_removed_without_a_label(conn: Session):

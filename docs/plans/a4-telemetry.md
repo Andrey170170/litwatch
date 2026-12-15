@@ -417,4 +417,4 @@ Migration 0065 cannot change files already exported by an older CLI, including d
 `eval briefs` and `eval ladders`, including custom `--out` paths and packed `.jsonl.gz` copies.
 Before restarting, isolate affected files from reporting and resume. Remove private detail from
 their `error` and `detail` fields before reuse. Preserve `work_result` IDs, answers, charges and
-the `.item` sidecars so recovery can recognize paid work.
+the `.item` sidecars (or `item.json` for ladders) so recovery can recognize paid work.

@@ -64,8 +64,10 @@ _COOKIE = re.compile(rf"(?i)\b(?:set-)?cookie[ \t]*:[ \t]*{_COOKIE_PAIR}(?:;[ \t
 
 def model_note(text: str) -> str:
     """Keep public links and prose, including ordinary discussion of credentials."""
+    # A link inside a cookie must not break the match for subsequent cookie pairs.
+    text = _COOKIE.sub(WITHHELD, text)
     text = _LINK.sub(lambda m: WITHHELD if _PRIVATE.search(m[0]) else m[0], text)
-    return _CREDENTIAL.sub(WITHHELD, _COOKIE.sub(WITHHELD, text))
+    return _CREDENTIAL.sub(WITHHELD, text)
 
 
 def deep_failure(text: str) -> str:

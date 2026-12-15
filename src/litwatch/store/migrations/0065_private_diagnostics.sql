@@ -161,7 +161,10 @@ BEGIN
         ELSIF n->>'source' = 'model' AND pg_temp.private_detail(n->>'note') THEN
             -- Match core.privacy.model_note. Replace longer links first when one is
             -- a prefix of another, so a repeated query cannot leave a private tail.
-            message := n->>'note';
+            message := regexp_replace(n->>'note', $re$(?ix)\m(?:set-)?cookie[ \t]*:[ \t]*
+                [^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])
+                (?:;[ \t]*[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)]))*
+                $re$, '[private detail withheld]', 'g');
             FOR link IN SELECT m[1] FROM regexp_matches(message,
                     $re$(?x)
                     (?: https?(?:://|%(?:25)*3a%(?:25)*2f) | //
@@ -171,10 +174,6 @@ BEGIN
                     WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP
                 message := replace(message, link, '[private detail withheld]');
             END LOOP;
-            message := regexp_replace(message, $re$(?ix)\m(?:set-)?cookie[ \t]*:[ \t]*
-                [^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])
-                (?:;[ \t]*[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)]))*
-                $re$, '[private detail withheld]', 'g');
             message := regexp_replace(message, $re$(?ix)\m
                 (?:(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+|
                 (?:x-|zotero-)?api[-_]key\s*[:=]\s*)[\w.+/~-]+=*(?<!\.)
