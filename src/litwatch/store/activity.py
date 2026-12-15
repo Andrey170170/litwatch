@@ -98,6 +98,15 @@ async def attention(unit: ReadUnit, zone: tzinfo, warnings: dict[int, Incident])
     return row["n"]
 
 
+def _day_range(column: LiteralString, day: LiteralString) -> LiteralString:
+    # A local midnight can occur twice. Bound the index scan by UTC dates on either
+    # side, then let the group key's exact local date decide membership.
+    return f"""
+        {column} >= (({day}::date-1)::timestamp AT TIME ZONE 'UTC')
+        AND {column} < (({day}::date+2)::timestamp AT TIME ZONE 'UTC')
+    """
+
+
 def _members(
     key: str | None, view: str, warnings: dict[int, Incident]
 ) -> tuple[LiteralString, dict[str, Any]]:
@@ -124,14 +133,7 @@ def _members(
                 day = date.fromisoformat(value.split(":")[0])
             except ValueError:
                 return _MEMBERS + " WHERE false", {}
-            return (
-                _MEMBERS
-                + """
-                WHERE w.submitted_at >= (%(day)s::timestamp AT TIME ZONE %(zone)s)
-                  AND w.submitted_at < ((%(day)s::date+1)::timestamp AT TIME ZONE %(zone)s)
-                """,
-                {"day": day},
-            )
+            return _MEMBERS + " WHERE " + _day_range("w.submitted_at", "%(day)s"), {"day": day}
         return _MEMBERS + " WHERE false", {}
     if view == "jobs" or (view == "attention" and not warnings):
         return _MEMBERS + " WHERE w.kind IN ('job','deep')", {}
@@ -148,9 +150,7 @@ def _members(
                        FROM work_items WHERE id=ANY(%(warnings)s::bigint[])
                          AND kind NOT IN ('job','deep',{work._NIGHTLY_KINDS})
                          AND NOT starts_with(kind,'nightly:')
-                   ) days JOIN work_items hit
-                       ON hit.submitted_at >= (days.d::timestamp AT TIME ZONE %(zone)s)
-                      AND hit.submitted_at < ((days.d+1)::timestamp AT TIME ZONE %(zone)s)
+                   ) days JOIN work_items hit ON {_day_range("hit.submitted_at", "days.d")}
                )
             """,
             {},

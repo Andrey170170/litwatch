@@ -47,6 +47,16 @@ export const passesQuery = (work_id: number) => infiniteQueryOptions({
   initialPageParam: null as string | null,
   getNextPageParam: (last) => last.next_cursor,
   ...cached,
+  refetchInterval: ({ state }) => {
+    if (state.status === "error") return ACTIVITY_POLL;
+    const pages = state.data?.pages;
+    if (pages?.some((p) => p.night_open || p.passes.some((row) =>
+      row.work_status === "running" || row.work_status === "pending" ||
+      row.pass_state === "running" || row.pass_state === "ready" || row.pass_state === "awaiting_text"
+    ))) return ACTIVITY_POLL;
+    // A later night can retry a failed pass without changing this night's work.
+    return pages?.some((p) => p.passes.some((row) => row.pass_state === "failed")) ? 60_000 : false;
+  },
 });
 
 export const itemQuery = (work_id: number, before_attempt?: number, before_event?: number) => queryOptions({

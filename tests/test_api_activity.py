@@ -18,9 +18,9 @@ from tests.working import take
 
 
 @pytest.fixture
-async def activity(conn: Session):
+async def activity(conn: Session, request: pytest.FixtureRequest):
     await settling.save_tree(conn, TREE)
-    config = Config(schedule=Schedule(timezone="America/Denver"))
+    config = Config(schedule=Schedule(timezone=getattr(request, "param", "America/Denver")))
     app = create_app("unused", "owner", config, db=gate_on(conn), read_token="reader")
     async with AppClient(
         app,
@@ -103,6 +103,23 @@ async def test_local_day_by_kind_and_delivery_target(activity, conn: Session, db
     )
     (warned,) = (await activity.get("/api/activity?view=attention")).json()["groups"]
     assert warned["key"] == key and warned["total"] == 3
+
+
+@pytest.mark.parametrize("activity", ["America/Havana"], indirect=True)
+async def test_attention_includes_the_first_of_two_local_midnights(activity, conn: Session):
+    item = await in_write(conn, queue.submit, work.DELIVERY, "archive")
+    # Havana rolls back from 01:00 to 00:00. This is the first 00:30.
+    await conn.execute(
+        "UPDATE work_items SET submitted_at='2026-11-01 04:30+00',"
+        "consecutive_failures=3,failure_since=now() WHERE id=%s",
+        (item.id,),
+    )
+    assert (await activity.get("/api/activity/attention")).json() == 1
+    key = "day:2026-11-01:deliver:archive"
+    page = (await activity.get("/api/activity?view=attention")).json()
+    assert [g["key"] for g in page["groups"]] == [key]
+    detail = (await activity.get(f"/api/activity/groups/{key}")).json()
+    assert [i["work_id"] for i in detail["items"]] == [item.id]
 
 
 async def test_night_separates_omissions_withheld_and_upcoming(activity, conn: Session):

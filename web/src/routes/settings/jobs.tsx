@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ACTIVITY_POLL, activityQuery, groupQuery, passesQuery, pressureQuery, type ActivityView } from "@/api/activity";
+import { activityQuery, groupQuery, passesQuery, pressureQuery, type ActivityView } from "@/api/activity";
 import type { Schemas } from "@/api/client";
 import { dateTime, fullDate, plural, rowDate } from "@/lib/format";
 import { jobKind } from "@/lib/jobs";
@@ -235,12 +235,7 @@ export function NightPassesPage() {
 }
 
 function NightPasses({ id }: { id: number }) {
-  const q = useInfiniteQuery({
-    ...passesQuery(id),
-    refetchInterval: (q) => q.state.data?.pages.some((p) => p.night_open ||
-      p.passes.some((row) => row.work_status === "running" || row.work_status === "pending" ||
-        row.pass_state === "running" || row.pass_state === "ready" || row.pass_state === "awaiting_text")) ? ACTIVITY_POLL : false,
-  });
+  const q = useInfiniteQuery(passesQuery(id));
   const passKey = (p: Schemas["LinkedPass"]) => `${p.pass_id}:${p.work_id ?? 0}`;
   const passes = unique(q.data?.pages.flatMap((p) => p.passes) ?? [], passKey);
   return (

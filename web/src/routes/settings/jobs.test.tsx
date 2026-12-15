@@ -361,3 +361,32 @@ it("keeps a finished Text passes item's digest wait current until its parent set
     vi.useRealTimers();
   }
 });
+
+it("recovers the pass list after an outage and follows a later retry on a closed night", async () => {
+  viewport(true);
+  vi.useFakeTimers();
+  try {
+    let reads = 0;
+    scriptFetch({
+      ...base,
+      "GET /api/activity/nights/41/passes": () => {
+        if (++reads === 1) return json("Unavailable", 503);
+        return {
+          night_open: false, next_cursor: null,
+          passes: [{ pass_id: 7, work_id: 45, work_status: "failed", pass_state: reads === 2 ? "failed" : "ready" }],
+        };
+      },
+    });
+    await act(async () => { renderApp("/settings/jobs/nights/41/passes"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30); });
+    expect(screen.getByText("Try again")).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_050); });
+    expect(screen.getByText("Pass now · Failed")).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(reads).toBe(3);
+    expect(screen.getByText("Work · Failed")).toBeVisible();
+    expect(screen.getByText("Pass now · Ready")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
