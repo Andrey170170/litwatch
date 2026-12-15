@@ -10,7 +10,7 @@ import pytest
 
 from litwatch import analysis, classification, digests, grading
 from litwatch.core.digests import DigestPeriod, DigestState
-from litwatch.core.work import NIGHTLY_COMMAND, command
+from litwatch.core.work import NIGHTLY_COMMAND, command, job
 from litwatch.core.work import step as step_class
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate
@@ -19,7 +19,7 @@ from litwatch.intake import atom, batch, catalog, oai
 from litwatch.intake.http import XmlClient
 from litwatch.jobs import nightly, steps
 from litwatch.jobs.context import model_run
-from litwatch.store import checkpoints, night_progress, papers, runs
+from litwatch.store import checkpoints, night_progress, papers, runs, work_history
 from litwatch.store import work as queue
 from tests import settling
 from tests.conftest import TREE, started
@@ -194,6 +194,34 @@ async def test_nightly_recovers_judging_counters(
     assert finished["progress_at"] is not None
     if not upgrade:
         assert finished["progress_at"] >= partial["progress_at"]
+
+
+async def test_process_results_clear_a_stall_without_recording_nightly_judgments(
+    conn: Session, db: DatabaseGate
+):
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers.upsert, [A])
+    models = Scripted()
+    models.decisions[A.title] = decision("agents", agents=0.9)
+    item = await in_write(conn, queue.submit, job("process"), "1")
+    claim = await take(WorkGate(db), [item.kind])
+    assert claim
+    with working(Work(claim)):
+        async with model_run(db, "job", models=models.gate(CONFIG)) as run:
+            for judge in (steps.classify, steps.analyse, steps.grade):
+                await conn.execute(
+                    "UPDATE work_items SET active_since=now()-interval '16 minutes', "
+                    "progress_at=now()-interval '16 minutes' WHERE id=%s",
+                    (item.id,),
+                )
+                [alarm] = await in_read(conn, work_history.incidents)
+                assert alarm.code == "stalled"
+                await judge(db, CONFIG, run, ids=[A.id])
+                assert not await in_read(conn, work_history.incidents), judge.__name__
+            assert run.tally() == {"classified": 1, "analysed": 1, "graded": 1}
+    history = await in_read(conn, work_history.history, item.id)
+    assert history and history.recovered_at and history.progress == {}
+    assert (await row(conn, "SELECT count(*) AS n FROM judged"))["n"] == 0
 
 
 async def test_analysis_and_its_progress_rollback_together(conn: Session, db: DatabaseGate):

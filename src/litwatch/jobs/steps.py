@@ -147,6 +147,8 @@ async def classify(
                         done.unit, night_step, run.run_id, "classify", c.paper.id,
                         counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
             if recorded and night_step is None:
                 run.add(counter)
 
@@ -184,6 +186,8 @@ async def analyse(
                         done.unit, night_step, run.run_id, "analyse", a.paper.id,
                         counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
                 if recorded and rules.find_links:
                     await links.due(done.unit, [a.paper.id])
             if recorded and night_step is None:
@@ -299,6 +303,8 @@ async def grade(
                         counter if recorded else None, failed=failed,
                         topic=slug, retried=retried,
                     )  # fmt: skip
+                elif recorded and not failed:
+                    night_progress.record_progress(done.unit)
             if recorded:
                 if night_step is None:
                     run.add(counter)
@@ -419,6 +425,7 @@ async def reclassify(
             if now is None or not await papers_store.still_current(changed.unit, papers[paper_id]):
                 continue  # derived, or classified again, meanwhile; or its text changed
             await classification.rederive(changed.unit, papers[paper_id], tree, now, thresholds)
+            night_progress.record_progress(changed.unit)
     asked = [papers[p] for p in found.classify if p in papers]
     async with classification.classify(asked, tree, run.gateway, thresholds) as answers:
         async for c in answers:
@@ -433,6 +440,8 @@ async def reclassify(
                         held[reason].append(c.paper.id)
                     continue
                 recorded = await classification.record(changed.unit, c, versioned=True)
+                if recorded:
+                    night_progress.record_progress(changed.unit)
             if recorded:
                 run.add("classified")
     return held
