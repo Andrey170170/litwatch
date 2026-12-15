@@ -124,7 +124,7 @@ export function RunsPage() {
 /** A job, or a Deep card asked for: its kind and paper, where it stands, the line under it, a running one's bar,
  * and on the Jobs page (`full`) the actions its state allows. A stale class re-run's Try again (`offer`) opens the
  * class's offer afresh under the row, ticked with its scopes and dates: the owner sees the new count and ceiling. */
-export function JobRow({ job, zone, needsYou, full, stale, children }: { job: Job; zone?: string; needsYou?: boolean; full?: boolean; stale?: boolean; children?: ReactNode }) {
+export function JobRow({ job, zone, unknownCharges, needsYou, full, stale, children }: { job: Job; zone?: string; unknownCharges?: number; needsYou?: boolean; full?: boolean; stale?: boolean; children?: ReactNode }) {
   const act = useJobAction();
   const write = useWriteAgain(); // Try again on a digest is its Write again, followed to its end
   const bar = job.state === "running" && job.papers > 1;
@@ -155,7 +155,7 @@ export function JobRow({ job, zone, needsYou, full, stale, children }: { job: Jo
         <span className="jst">{jobStatus(job.state)}</span>
       </div>
       <div className="nb">
-        {jobMeta(job, zone)}
+        {jobMeta(job, zone, unknownCharges)}
         {job.error && job.state === "failed" && <span className="badt"> · {job.error}</span>}
         {job.error && job.state === "stopped" && <span> · {job.error}</span>}
       </div>

@@ -18,13 +18,14 @@ owners AS (
            state IN ('offered','stopped') AS decision
     FROM ({jobs.OWNER_ROWS}) j
     WHERE state <> 'discarded' OR EXISTS (
-        SELECT FROM work_items w WHERE w.kind='job' AND w.key=j.id::text)
+        SELECT FROM work_items w
+        WHERE w.kind=CASE j.source WHEN 'job' THEN 'job' ELSE 'deep' END AND w.key=j.id::text)
 )
 """
 _MEMBERS = f"""
 SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS last_at,
        w.state, w.outcome, w.recovered_at, w.parent_id,
-       w.kind, w.run_id, w.cost,
+       w.kind, w.cost, r.cost AS night_cost,
        coalesce(w.service_error,r.error) AS service_error,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN
            coalesce(r.started_at, w.started_at, w.not_before) END AS night_at,
@@ -39,7 +40,13 @@ SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS 
        END AS name,
        i.name AS integration
 FROM work_items w
-LEFT JOIN runs r ON w.kind IN ({work._NIGHTLY_KINDS}) AND r.id=w.run_id
+-- Before nightly steps, each try opened a run on the same item. Count the item
+-- once, charge every run and show how the last try ended.
+LEFT JOIN (
+    SELECT work_id, min(started_at) AS started_at, sum(cost) AS cost,
+           (array_agg(error ORDER BY id DESC))[1] AS error
+    FROM runs WHERE kind='nightly' AND work_id IS NOT NULL GROUP BY work_id
+) r ON w.kind IN ({work._NIGHTLY_KINDS}) AND r.work_id=w.id
 LEFT JOIN owners o ON w.kind = CASE o.source WHEN 'job' THEN 'job' ELSE 'deep' END
     AND w.key=o.id::text
 LEFT JOIN (SELECT name FROM integration_cursors UNION
@@ -194,7 +201,7 @@ async def groups(
                    bool_or(recovered_at IS NOT NULL) AS recovered,
                    min(id) FILTER (WHERE id=ANY(%(warnings)s::bigint[])) AS warning,
                    min(id) FILTER (WHERE parent_id IS NULL) AS first_id,
-                   max(run_id) FILTER (WHERE parent_id IS NULL) AS run_id,
+                   max(night_cost) AS night_cost,
                    CASE WHEN count(cost)=count(*) THEN sum(cost) END AS cost
             FROM members
             WHERE %(key)s::text IS NULL OR name=%(key)s
@@ -208,8 +215,8 @@ async def groups(
                coalesce(t.total,0) AS total, coalesce(t.active,0) AS active,
                coalesce(t.failed,0) AS failed, coalesce(t.recovered,false) AS recovered,
                CASE WHEN t.total=1 OR starts_with(t.name,'night:') THEN t.first_id END AS work_id,
-               CASE WHEN starts_with(t.name,'night:') THEN t.run_id END AS night_run,
-               t.cost, t.night_at, t.ids
+               CASE WHEN o.source='job' THEN o.id END AS job_id,
+               t.night_cost, t.cost, t.night_at, t.ids
             FROM totals t FULL JOIN owners o USING(name)
         ), page AS MATERIALIZED (
         SELECT f.* FROM feed f
@@ -220,13 +227,19 @@ async def groups(
         ORDER BY f.at DESC,f.key DESC LIMIT %(limit)s
         )
         SELECT p.key,p.at,p.category,p.kind,p.integration,p.warning,p.total,p.active,p.failed,
-               p.recovered,p.work_id,p.cost,p.night_at,r.cost AS night_cost,
+               p.recovered,p.work_id,p.cost,p.night_at,p.night_cost,
                spent.known,spent.unknown_charges
-        FROM page p LEFT JOIN runs r ON r.id=p.night_run
+        FROM page p
         LEFT JOIN LATERAL (
             SELECT {_CHARGES} FROM (
                 SELECT usage FROM inference_calls
-                WHERE p.category='nights' AND run_id=p.night_run AND {calls._SENT}
+                WHERE p.category='nights' AND run_id IN (
+                    SELECT id FROM runs WHERE work_id=p.work_id AND kind='nightly'
+                ) AND {calls._SENT}
+                UNION ALL
+                SELECT usage FROM inference_calls
+                WHERE p.job_id IS NOT NULL AND usage->>'cost' IS NULL AND {calls._SENT}
+                  AND run_id IN (SELECT id FROM runs WHERE job_id=p.job_id)
                 UNION ALL
                 SELECT usage FROM inference_calls
                 WHERE p.category='background' AND work_id=ANY(p.ids) AND {calls._SENT}

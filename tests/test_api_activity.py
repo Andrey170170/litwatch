@@ -135,7 +135,7 @@ async def test_night_separates_omissions_withheld_and_upcoming(activity, conn: S
     assert result["steps"][0]["status"] == "omitted"
     assert result["steps"][1]["status"] == "upcoming"
     assert result["steps"][-1]["status"] == "withheld"
-    assert "analyse" in result["steps"][-1]["reason"].lower()
+    assert result["steps"][-1]["reason"] == "analyse failed for 4 of 5 papers (80%)"
     assert result["cutoff"].startswith("2026-12-08T11:00")
 
 
@@ -167,10 +167,13 @@ async def test_owner_only_item_history_and_stale_cancel(activity, conn: Session,
     schedule = await in_write(conn, queue.submit, work.SCHEDULE, "not a command")
     assert (await activity.post(f"/api/activity/items/{schedule.id}/cancel")).status_code == 409
     other = await in_write(conn, queue.submit, work.command("ping"), "other")
+    await conn.execute(
+        "UPDATE work_items SET submitted_at=now()-interval '20 minutes' WHERE id=%s", (other.id,)
+    )
     assert (await activity.post(f"/api/activity/items/{other.id}/cancel")).status_code == 202
-    assert (await activity.get(f"/api/activity/items/{other.id}")).json()["history"][
-        "outcome"
-    ] == "failed"
+    ended = (await activity.get(f"/api/activity/items/{other.id}")).json()["history"]
+    assert ended["queue_seconds"] >= 1200
+    assert ended["outcome"] == "failed"
 
 
 async def test_history_pages_reconcile_spend_and_never_expose_capture_bodies(
@@ -220,6 +223,8 @@ async def test_history_pages_reconcile_spend_and_never_expose_capture_bodies(
     assert group["cost"] == 0.75 and group["unknown_charges"] == 1
     assert [a["attempt"] for a in top["history"]["details"]] == [2, 3]
     assert [e["duration_ms"] for e in top["events"]] == [3, 2]
+    # A debug record can expire while older failures are still retained.
+    await conn.execute("DELETE FROM gate_events WHERE id=%s", (top["events"][-1]["id"],))
     older = (
         await activity.get(
             path,
@@ -440,3 +445,75 @@ async def test_deep_command_has_no_invented_price_in_its_group(activity, conn: S
     detail = (await activity.get(f"/api/activity/items/{item.id}")).json()
     group = (await activity.get(f"/api/activity/groups/{detail['group_key']}")).json()
     assert group["group"]["cost"] is group["items"][0]["cost"] is detail["cost"] is None
+
+
+async def test_legacy_night_groups_every_run_but_uses_the_last_outcome(activity, conn: Session):
+    night = await in_write(conn, queue.submit, work.NIGHTLY, "before steps")
+    await conn.execute(
+        "UPDATE work_items SET state='ended',outcome='done',ended_at=now() WHERE id=%s",
+        (night.id,),
+    )
+    path = f"/api/activity/groups/night:{night.id}"
+    item = f"/api/activity/items/{night.id}"
+    for cost, error in [(0.25, "checkout timed out"), (0.50, None)]:
+        run = await (
+            await conn.execute(
+                "INSERT INTO runs(kind,work_id,finished_at,cost,error) "
+                "VALUES('nightly',%s,now(),%s,%s) RETURNING id",
+                (night.id, cost, error),
+            )
+        ).fetchone()
+        assert run
+        await conn.execute(
+            "INSERT INTO inference_calls(run_id,operation,usage,responded_at) "
+            "VALUES(%s,'analyse',jsonb_build_object('cost',%s::numeric),now())",
+            (run["id"], cost),
+        )
+        group = (await activity.get(path)).json()["group"]
+        detail = (await activity.get(item)).json()
+        assert group["total"] == 1 and group["failed"] == int(bool(error))
+        assert detail["error"] == error
+        assert group["cost"] == detail["cost"] == (0.25 if error else 0.75)
+    assert len(detail["history"]["run_ids"]) == 2
+
+
+async def test_partial_spend_across_owner_runs_keeps_unknown_charges(activity, conn: Session):
+    job = await in_write(conn, jobs.create, "replay", {}, 1, "stopped", ceiling=5)
+    for usage in ['{"cost":0.25}', "{}"]:
+        await conn.execute(
+            """
+            WITH opened AS (INSERT INTO runs(kind,job_id) VALUES ('eval',%s) RETURNING id)
+            INSERT INTO inference_calls(run_id,operation,usage,responded_at)
+            SELECT id,'grade',%s,now() FROM opened
+            """,
+            (job, usage),
+        )
+    group = (await activity.get(f"/api/activity/groups/job:{job}")).json()["group"]
+    assert group["job"]["ceiling"] == 5
+    assert group["cost"] == 0.25 and group["unknown_charges"] == 1
+
+
+async def test_dismissed_card_keeps_its_history_and_loses_its_actions(activity, conn: Session):
+    from litwatch.store import fulltext, papers
+    from tests import briefs
+
+    await in_write(conn, papers.upsert, [briefs.P])
+    pass_id = await in_write(conn, fulltext.request_card, briefs.P.id, 1)
+    await conn.execute(
+        "UPDATE fulltext_passes SET state='failed',failed_runs=3,tried_at=now() WHERE id=%s",
+        (pass_id,),
+    )
+    await conn.execute(
+        "UPDATE work_items SET state='ended',outcome='done',ended_at=now() WHERE kind='deep'"
+    )
+    path = f"/api/activity/groups/card:{pass_id}"
+    first = (await activity.get(path)).json()
+    assert first["group"]["job"]["actions"] == ["again"]
+    await conn.execute("UPDATE papers SET dismissed_at=now() WHERE id=%s", (briefs.P.id,))
+    after = await activity.get(path)
+    assert after.status_code == 200
+    assert after.json()["items"] == first["items"]
+    group = after.json()["group"]
+    assert group["job"]["state"] == "discarded" and not group["job"]["actions"]
+    assert not group["needs_you"]
+    assert not (await activity.get("/api/jobs")).json()["failed"]

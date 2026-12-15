@@ -115,9 +115,9 @@ async def history(
                    work_deadline(w) AS deadline,
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
                    w.failures, w.interruptions,
-                   w.queue_seconds + CASE WHEN w.state='pending' THEN greatest(0,
-                       extract(epoch FROM now() - CASE WHEN w.attempts=0 THEN w.submitted_at
-                                                       ELSE w.queued_at END))
+            w.queue_seconds + CASE WHEN w.attempts=0 THEN
+                       greatest(0,extract(epoch FROM coalesce(w.ended_at,now())-w.submitted_at))
+                   WHEN w.state='pending' THEN greatest(0,extract(epoch FROM now()-w.queued_at))
                        ELSE 0 END AS queue_seconds,
                    w.running_seconds + CASE WHEN w.state='running' THEN
                        greatest(0,extract(epoch FROM now()-w.started_at)) ELSE 0 END

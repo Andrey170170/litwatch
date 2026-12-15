@@ -99,7 +99,7 @@ async def events(
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = 100,
-    before_id: int | None = None,
+    before: tuple[datetime, int] | None = None,
 ) -> list[dict[str, Any]]:
     return await (
         await unit.execute(
@@ -111,9 +111,7 @@ async def events(
              AND (%(request)s::uuid IS NULL OR request_id=%(request)s)
              AND (%(since)s::timestamptz IS NULL OR at>=%(since)s)
              AND (%(until)s::timestamptz IS NULL OR at<%(until)s)
-             AND (%(before)s::bigint IS NULL OR (at,id) < (
-                    SELECT e.at,e.id FROM gate_events e
-                    WHERE e.id=%(before)s AND e.work_id=%(work)s))
+             AND (%(before)s::timestamptz IS NULL OR (at,id) < (%(before)s,%(id)s))
            ORDER BY at DESC,id DESC LIMIT %(limit)s""",
             {
                 "gate": gate,
@@ -122,7 +120,8 @@ async def events(
                 "since": since,
                 "until": until,
                 "limit": limit,
-                "before": before_id,
+                "before": before[0] if before else None,
+                "id": before[1] if before else None,
             },
         )
     ).fetchall()

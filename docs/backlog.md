@@ -112,11 +112,10 @@ Its own project on top of A6: the labelled query set and goals first, then work 
 - **Work with more than one writer.** A2 is built for one `serve` ([`plans/a2-work-gate.md`](plans/a2-work-gate.md),
   D4). Before a second process serves work, close the races it leaves, found in A2's reviews:
   - a nightly being taken back by one gate loses its place to a job chunk another gate admits (`SKIP LOCKED`);
-  - a progress write whose commit acknowledgement is lost counts its papers twice on the retry (Process, replay,
-    a re-run's text passes: each counts from where its chunk began, `ModelRun.chunk_began`);
-  - the same tallies live in the Worker's memory between a committed result and the chunk's progress write, so a
-    restart in between leaves a committed result out of the job's counts (a re-run's Brief, a replay result whose
-    acknowledgement is lost). Counts only; one fix closes both: derive a job's progress from its committed results;
+  - a replay or a re-run's text passes count from where the chunk began (`ModelRun.chunk_began`).
+    Retrying a progress write after losing its commit acknowledgement can count the same papers twice.
+    Even with one writer, a restart after a result commits but before the progress write can leave it
+    out of the job's counts. Derive these counts from committed results, as A4 P3 does for Process.
   - a normal call's `record` (`store/calls.py`) tried again after its commit acknowledgement was lost stamps a new
     `responded_at`, and can move the provider's `replied_at` past another call's account error;
   - two commands following one evaluation's item at once (`litwatch work follow` beside the command, or twice)

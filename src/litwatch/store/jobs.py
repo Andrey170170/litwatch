@@ -531,7 +531,8 @@ SELECT 'job' AS source, j.id, j.kind, j.state, j.papers, j.done, j.counts,
 FROM jobs j
 UNION ALL
 SELECT 'card', f.id, 'deep',
-       CASE WHEN {STUCK} THEN 'failed'
+       CASE WHEN p.dropped AND f.state <> 'done' AND NOT {STARTED} THEN 'discarded'
+            WHEN {STUCK} THEN 'failed'
             WHEN f.state IN ('awaiting_text', 'ready') THEN 'queued'
             ELSE f.state END,
        1, CASE WHEN f.state = 'done' THEN 1 ELSE 0 END, '{{}}'::jsonb,
@@ -542,7 +543,6 @@ SELECT 'card', f.id, 'deep',
        NULL
 FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id
 WHERE f.kind = 'deep' AND f.reason = %(requested)s
-  AND (NOT p.dropped OR f.state = 'done' OR {STARTED})
 """
 
 
@@ -555,7 +555,8 @@ async def listing(
     included (a call of unknown cost counts nothing, as in the month's spend); a
     card with its pass's state, mapped onto a job's, failed once it waits on the owner (`stuck`,
     as Needs you lists it, after `runs` failed runs or a long wait for its text). A dropped
-    paper's card is left out unless done or its attempt is open: nothing else runs it. Only the
+    paper's card is left out unless done or its attempt is open. Explicit history keys can
+    still read the discarded request and its work without offering any action. Only the
     newest `done_limit` of those done. A re-run comes with its topic (a class re-run with its
     class, `of_class`, and its `pin`), scopes, date range, revision, ceiling and estimate; a
     replay with its ceiling and estimate; a digest written again with the digest's topic,

@@ -105,11 +105,15 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
   expect(screen.getAllByRole("link", { name: /^Pass #7/ }).map((el) => el.getAttribute("href"))).toEqual(["/settings/jobs/items/45", "/settings/jobs/items/43"]);
   await act(async () => router.history.back());
   expect(await screen.findByRole("link", { name: /Full-text passes · 2/ })).toHaveFocus();
+  // The original row remounts farther down after the cached list changes.
+  const position = vi.spyOn(HTMLAnchorElement.prototype, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(0, 56, 100, 20));
   await act(async () => router.history.back());
+  position.mockRestore();
   const returned = await screen.findByRole("link", { name: /^Nightly ·/ });
   expect(returned).toHaveFocus();
   expect(router.state.location.search).toMatchObject({ view: "nights" });
-  expect(screen.getByRole("main").scrollTop).toBe(180);
+  expect(screen.getByRole("main").scrollTop).toBe(236);
   expect(calls.filter((c) => params(c).get("view") === "nights")).toHaveLength(2);
 });
 
@@ -245,9 +249,9 @@ it("shows item cost and pages attempts and gate events independently", async () 
       return {
         ...detail,
         history: { ...detail.history, details: p.get("before_attempt") === "2" ? [attempt(1)] : [attempt(2), attempt(3)] },
-        events: p.get("before_event") === "11" ? [event(10, "connect")] : [event(11, "checkout")],
+        events: p.get("before_event") === `${at}|11` ? [event(10, "connect")] : [event(11, "checkout")],
         next_attempt: p.has("before_attempt") ? null : 2,
-        next_event: p.has("before_event") ? null : 11,
+        next_event: p.has("before_event") ? null : `${at}|11`,
       };
     },
   });
@@ -389,4 +393,41 @@ it("recovers the pass list after an outage and follows a later retry on a closed
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("receives a late diagnostic on a finished item without inventing a digest wait", async () => {
+  viewport(false);
+  vi.useFakeTimers();
+  try {
+    let flushed = false;
+    scriptFetch({
+      ...base,
+      "GET /api/activity/items/42": () => ({
+        ...detail, incident: null, can_cancel: false,
+        history: { ...detail.history, kind: "nightly", state: "ended", outcome: "done" },
+        digest_wait: { ...night, active: false, wait_began: null, waited_seconds: null, left: null },
+        events: flushed ? [{ id: 1, at, gate: "database", operation: "checkout", outcome: "failed", duration_ms: 5000, detail: {} }] : [],
+      }),
+    });
+    await act(async () => { renderApp("/settings/jobs/items/42"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30); });
+    expect(screen.queryByText("Digest wait for text passes")).toBeNull();
+    expect(screen.getByText("No gate events recorded on this page.")).toBeVisible();
+    flushed = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_050); });
+    expect(screen.getByText("Database · Checkout")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows the known spend and the unknown charge beside the job ceiling", async () => {
+  viewport(false);
+  const group: Schemas["ActivityGroup"] = {
+    ...dayGroup, key: "job:3", category: "jobs", kind: "replay", cost: 0.25, unknown_charges: 1,
+    job: { key: "job:3", id: 3, kind: "replay", state: "stopped", papers: 1, done: 0, cost: 0.25, ceiling: 5, at, actions: [], scopes: [] },
+  };
+  scriptFetch({ ...base, "GET /api/activity": feed([group]) });
+  renderApp("/settings/jobs?view=jobs");
+  expect(await screen.findByText(/At least \$0.25 of \$5.00 · 1 unknown charge/)).toBeVisible();
 });

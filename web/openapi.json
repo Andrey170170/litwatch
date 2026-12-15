@@ -3667,9 +3667,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "integer",
-                  "exclusiveMaximum": 9223372036854775808,
-                  "exclusiveMinimum": 0
+                  "type": "string"
                 },
                 {
                   "type": "null"
@@ -6989,7 +6987,7 @@
           "next_event": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "string"
               },
               {
                 "type": "null"

@@ -59,12 +59,15 @@ export const passesQuery = (work_id: number) => infiniteQueryOptions({
   },
 });
 
-export const itemQuery = (work_id: number, before_attempt?: number, before_event?: number) => queryOptions({
+export const itemQuery = (work_id: number, before_attempt?: number, before_event?: string) => queryOptions({
   queryKey: ["activity", "item", work_id, before_attempt, before_event],
   queryFn: async ({ signal }) => ok(await api.GET("/api/activity/items/{work_id}", { signal, params: { path: { work_id }, query: { before_attempt, before_event } } })),
   ...cached,
-  refetchInterval: (q) => before_attempt == null && before_event == null && q.state.data &&
-    (q.state.data.history.state !== "ended" || q.state.data.digest_wait?.active) ? ACTIVITY_POLL : false,
+  refetchInterval: ({ state }) => {
+    if (before_attempt != null || before_event != null) return false;
+    // The recorder can flush a final diagnostic after the item ends.
+    return state.data?.history.state === "ended" && !state.data.digest_wait?.active ? 60_000 : ACTIVITY_POLL;
+  },
 });
 
 /** Cancel even an initial read before refetching. Its snapshot may predate an action or a conflict. */

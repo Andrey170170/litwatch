@@ -129,10 +129,13 @@ function Event({ event: e }: { event: Schemas["ActivityEvent"] }) {
 }
 
 function History({ detail, stream }: { detail: Schemas["ItemDetail"]; stream: "attempts" | "events" }) {
-  const [before, setBefore] = useState<number>();
+  const [before, setBefore] = useState<number | string>();
   const attempts = stream === "attempts";
   const h = detail.history;
-  const earlier = useQuery({ ...itemQuery(h.work_id, attempts ? before : undefined, attempts ? undefined : before), enabled: before != null });
+  const earlier = useQuery({
+    ...itemQuery(h.work_id, typeof before === "number" ? before : undefined, typeof before === "string" ? before : undefined),
+    enabled: before != null,
+  });
   const d = before == null ? detail : earlier.data;
   const next = attempts ? d?.next_attempt : d?.next_event;
   const rows = attempts ? d?.history.details : d?.events;

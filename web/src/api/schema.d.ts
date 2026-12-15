@@ -2621,7 +2621,7 @@ export interface components {
             /** Next Attempt */
             next_attempt: number | null;
             /** Next Event */
-            next_event: number | null;
+            next_event: string | null;
         };
         /**
          * Job
@@ -7982,7 +7982,7 @@ export interface operations {
         parameters: {
             query?: {
                 before_attempt?: number | null;
-                before_event?: number | null;
+                before_event?: string | null;
                 limit?: number;
             };
             header?: never;

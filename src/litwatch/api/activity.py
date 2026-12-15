@@ -1,5 +1,6 @@
 """Owner-only Jobs views. The same Work incidents drive the list and the monitor."""
 
+import re
 from dataclasses import replace
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
@@ -146,7 +147,7 @@ class ItemDetail(BaseModel):
     cancelling: bool
     events: list[ActivityEvent]
     next_attempt: int | None
-    next_event: int | None
+    next_event: str | None
 
 
 WorkId = Annotated[int, Path(gt=0, lt=2**63)]
@@ -159,6 +160,17 @@ def _cursor(value: str) -> int:
     if not value.isascii() or not value.isdecimal() or len(value) > 19 or int(value) >= 2**63:
         raise HTTPException(422, "invalid cursor")
     return int(value)
+
+
+def _position(value: str) -> tuple[datetime, str]:
+    try:
+        stamp, key = value.split("|", 1)
+        time = datetime.fromisoformat(stamp)
+        if time.tzinfo is None or not key:
+            raise ValueError
+        return time, key
+    except ValueError:
+        raise HTTPException(422, "invalid cursor") from None
 
 
 async def _warnings(request: Request, unit: ReadUnit) -> dict[int, Incident]:
@@ -239,16 +251,7 @@ async def _groups(
 async def activity(
     request: Request, db: Db, view: View = "all", cursor: str | None = None, limit: Limit = 25
 ) -> ActivityPage:
-    before = None
-    if cursor is not None:
-        try:
-            stamp, name = cursor.split("|", 1)
-            time = datetime.fromisoformat(stamp)
-            if time.tzinfo is None or not name:
-                raise ValueError
-            before = (time, name)
-        except ValueError:
-            raise HTTPException(422, "invalid cursor") from None
+    before = _position(cursor) if cursor is not None else None
     async with db.read("activity: groups") as unit:
         warnings = await _warnings(request, unit)
         rows = await store.groups(
@@ -316,7 +319,9 @@ def _step(
         reasons = []
         for why in night["withheld"]:
             step = str(why).split(" ", 1)[0]
-            if step in STEPS:
+            if step in STEPS and re.fullmatch(r"[a-z]+ failed for \d+ of \d+ papers \(\d+%\)", why):
+                reasons.append(why)
+            elif step in STEPS:
                 reasons.append(
                     "Intake coverage incomplete"
                     if why.startswith("intake may")
@@ -437,9 +442,13 @@ async def item(
     db: Db,
     work_id: WorkId,
     before_attempt: Before = None,
-    before_event: Before = None,
+    before_event: str | None = None,
     limit: Limit = 25,
 ) -> ItemDetail:
+    before = None
+    if before_event is not None:
+        stamp, event_id = _position(before_event)
+        before = (stamp, _cursor(event_id))
     async with db.read("activity: item") as unit:
         history = await work_history.history(
             unit, work_id, before_attempt=before_attempt, limit=limit + 1
@@ -452,9 +461,7 @@ async def item(
         )
         spend = await store.spend(unit, [work_id])
         wait = await _wait(unit, row["night"]) if row["night"] else None
-        events = await telemetry.events(
-            unit, work_id=work_id, before_id=before_event, limit=limit + 1
-        )
+        events = await telemetry.events(unit, work_id=work_id, before=before, limit=limit + 1)
     more = len(history.details) > limit
     if more:
         history = replace(history, details=history.details[1:], omitted=history.omitted + 1)
@@ -475,7 +482,9 @@ async def item(
         cancelling=row["cancelling"] and history.state != "ended",
         events=[_event(e) for e in events[:limit]],
         next_attempt=history.details[0].attempt if more else None,
-        next_event=events[limit - 1]["id"] if len(events) > limit else None,
+        next_event=f"{events[limit - 1]['at'].isoformat()}|{events[limit - 1]['id']}"
+        if len(events) > limit
+        else None,
     )
 
 

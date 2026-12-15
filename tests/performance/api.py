@@ -5,6 +5,7 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,9 +14,10 @@ from litwatch.api.recorder import Recorder
 from litwatch.gates.context import Attribution, attribution
 from litwatch.gates.database import ReadUnit
 from litwatch.quality import replay
+from litwatch.store import outbox
 from tests import settling
 from tests.conftest import TREE, AppClient, gate_on
-from tests.sessions import Session
+from tests.sessions import Session, in_write
 
 # 29 previous nights (47,500 papers) and the 2,500-paper Monday night in nightly.py.
 # Bulk load just the projections read by the API. No model calls or live services.
@@ -138,10 +140,25 @@ BUDGETS = {
     "/papers?q=dictionary": 5,
     "/papers?q=sparse+features": 5,
 }
+# In addition to incidents, these reads look up open deliveries with blocked cursors.
+CONFIGURED_BUDGETS = {
+    route: BUDGETS[route] + 1
+    for route in (
+        "/activity",
+        "/activity/attention",
+        "/activity/groups/night:10000",
+        "/activity/items/10000",
+    )
+}
 SAMPLES = 20
 
 
-async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+@pytest.mark.parametrize("configured", [False, True], ids=["unconfigured", "configured"])
+async def test_api(
+    conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: bool
+):
+    budgets = CONFIGURED_BUDGETS if configured else BUDGETS
+    assert FLOWS.keys() == BUDGETS.keys()
     # The offer reads both label files. Use fixed Focus papers from the collection.
     (tmp_path / "fit.csv").write_text(
         "paper_id,topic,fit,cohort\n"
@@ -151,6 +168,9 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setattr(replay, "LABELS", tmp_path)
     await settling.save_tree(conn, TREE)
     await conn.execute(COLLECTION)
+    integration = SimpleNamespace(name="notion", description="Benchmark integration")
+    if configured:
+        await in_write(conn, outbox.cursor, integration.name)
     for table in (
         "papers",
         "classifications",
@@ -189,11 +209,16 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         return elapsed, statements
 
     measured = {}
-    for route in FLOWS:
+    for route in budgets:
         observations: dict[str, list[tuple[float, int]]] = {"cold": [], "warm": []}
         for _ in range(SAMPLES):
             # Cold is the first request on a new app/pool, not a Postgres or OS cache flush.
-            app = create_app(conn.test_dsn, "bench", db=gate_on(conn))
+            app = create_app(
+                conn.test_dsn,
+                "bench",
+                db=gate_on(conn),
+                integrations=[integration] if configured else None,
+            )
             app.state.recorder = Recorder(app.state.db)
             async with (
                 AppClient(
@@ -206,10 +231,11 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         for phase, samples in observations.items():
             times, counts = zip(*samples, strict=True)
             assert min(counts) == max(counts), route
-            assert counts[0] > 0 or BUDGETS[route] == 0, route
+            assert counts[0] > 0 or budgets[route] == 0, route
             result = {
                 "route": route,
                 "phase": phase,
+                "configured": configured,
                 "queries": max(counts),
                 "median_ms": round(median(times), 2),
                 "p95_ms": round(sorted(times)[ceil(0.95 * len(times)) - 1], 2),
@@ -219,7 +245,7 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     recorded = await (
         await conn.execute("SELECT sum(n) AS requests FROM gate_hourly WHERE gate='api'")
     ).fetchone()
-    assert recorded and recorded["requests"] == len(FLOWS) * SAMPLES * 2
-    assert measured.keys() == BUDGETS.keys()
+    assert recorded and recorded["requests"] == len(budgets) * SAMPLES * 2
+    assert measured.keys() == budgets.keys()
     for route, count in measured.items():
-        assert count <= BUDGETS[route], route
+        assert count <= budgets[route], route

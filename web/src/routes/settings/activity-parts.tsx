@@ -9,7 +9,7 @@ import { usd } from "@/lib/settings";
 import { Failed } from "./parts";
 import "./jobs.css";
 
-const places = new Map<string, { href: string; top: number }>();
+const places = new Map<string, { href: string; top: number; rowTop: number }>();
 
 export function JobsScreen({ title, sub, ready = true, children }: { title: string; sub?: ReactNode; ready?: boolean; children: ReactNode }) {
   const { href, pathname, state } = useLocation();
@@ -32,7 +32,11 @@ export function JobsScreen({ title, sub, ready = true, children }: { title: stri
       if (focused === document.body || focused === heading.current) {
         opener.focus({ preventScroll: true });
         const scroller = page.closest("main");
-        if (scroller) scroller.scrollTop = saved.top;
+        if (scroller) {
+          scroller.scrollTop = saved.top;
+          // A refresh can move the opener while this page is unmounted.
+          scroller.scrollTop += opener.getBoundingClientRect().top - saved.rowTop;
+        }
       }
       return true;
     };
@@ -49,9 +53,10 @@ export function JobsScreen({ title, sub, ready = true, children }: { title: stri
 
   function leave(e: MouseEvent<HTMLDivElement>) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
-    const href = e.target.closest("a")?.getAttribute("href");
-    if (!href?.startsWith("/") || href.split("?")[0] === pathname) return;
-    places.set(key, { href, top: e.currentTarget.closest("main")?.scrollTop ?? 0 });
+    const opener = e.target.closest("a");
+    const href = opener?.getAttribute("href");
+    if (!opener || !href?.startsWith("/") || href.split("?")[0] === pathname) return;
+    places.set(key, { href, top: e.currentTarget.closest("main")?.scrollTop ?? 0, rowTop: opener.getBoundingClientRect().top });
     if (places.size > 12) places.delete(places.keys().next().value!);
   }
 
@@ -162,13 +167,13 @@ export function ItemRow({ item }: { item: Schemas["ActivityItem"] }) {
 }
 
 export function WaitInfo({ night }: { night: Schemas["DigestWait"] }) {
-  if (night.wait_began == null && night.cutoff == null) return null;
+  if (night.wait_began == null) return null;
   return (
     <div className="activity-note">
       <strong>Digest wait for text passes</strong>
       <div className="activity-meta">
-        {night.wait_began && `Began ${dateTime(night.wait_began)}`}
-        {night.cutoff && `${night.wait_began ? " · cutoff" : "Cutoff"} ${dateTime(night.cutoff)}`}
+        Began {dateTime(night.wait_began)}
+        {night.cutoff && ` · cutoff ${dateTime(night.cutoff)}`}
         {night.waited_seconds != null && ` · ${duration(night.waited_seconds)} waited`}
         {night.left != null && ` · ${night.left} left`}
         {night.next_check && ` · next check ${dateTime(night.next_check)}`}
