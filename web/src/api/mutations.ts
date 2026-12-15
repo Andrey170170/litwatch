@@ -7,6 +7,7 @@
  */
 import { useMutation, useMutationState, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { activityChanged } from "./activity";
 import { ApiError, api, ok, type Schemas } from "./client";
 import { digestQuery, patchRead, qualityQuery, refreshSummary, replayOfferQuery, RESORT_POLL, resortingAny, resortingQuery, sessionQuery, sessionsQuery, settingsReads } from "./queries";
 import { type Job, type JobMove, underWay } from "@/lib/jobs";
@@ -172,12 +173,12 @@ export function useProcess() {
     mutationFn: async (id: string) => ok(await api.POST("/api/jobs/process", { body: { paper_id: id } })),
     onSuccess: (job, id) => {
       // no job with the schedule off: the paper is fetched for the next run, as the page then says
-      toast(job ? "Processing it now; Settings › Runs and cost › Jobs shows how it goes" : "Fetched into the collection; it is processed on the next run");
+      toast(job ? "Processing it now; Settings › Jobs shows how it goes" : "Fetched into the collection; it is processed on the next run");
       return Promise.all([jobsChanged(qc), qc.invalidateQueries({ queryKey: ["paper", id] })]);
     },
     onError: (e, id) => {
       toast(said(e, "Could not process it"), "error");
-      if (e instanceof ApiError && e.status === 409) return qc.invalidateQueries({ queryKey: ["paper", id] });
+      if (e instanceof ApiError && e.status === 409) return Promise.all([jobsChanged(qc), qc.invalidateQueries({ queryKey: ["paper", id] })]);
     },
   });
 }
@@ -200,8 +201,30 @@ export function useProcessAgain(paperId: string) {
 /** The jobs pages' reads after a write that changed the jobs: read again, never patched from an answer, which may
  * arrive after a later action's and would undo it. */
 function jobsChanged(qc: QueryClient) {
-  // Runs and cost's and the Jobs page's, and a topic editor's (for the re-run it keeps under Not run).
-  return qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "settings" && q.queryKey[2] === "jobs" });
+  const reads = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[0] === "settings" && q.queryKey[2] === "jobs" };
+  return Promise.all([
+    activityChanged(qc),
+    qc.cancelQueries(reads).then(() => qc.invalidateQueries(reads)),
+  ]);
+}
+
+/** Work owns cancellation and may have finished since the last read. Reconcile either outcome. */
+export function useCancelWork() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ workId }: { workId: number; paperId: string | null }) =>
+      ok(await api.POST("/api/activity/items/{work_id}/cancel", { params: { path: { work_id: workId } } })),
+    onError: (e) => toast(said(e, "Could not cancel the work"), "error"),
+    onSettled: async (_, __, { paperId }) => {
+      refreshSummary(qc);
+      await Promise.all([
+        jobsChanged(qc),
+        qc.invalidateQueries({ queryKey: ["settings", "runs"] }),
+        qc.invalidateQueries({ queryKey: qualityQuery("needs").queryKey }),
+        paperId != null && qc.invalidateQueries({ queryKey: ["paper", paperId] }),
+      ]);
+    },
+  });
 }
 
 /** A replay started, gone on or ended: Overview's offer and then its recall are reread. A replay may end before the
@@ -220,12 +243,15 @@ export function useRerun() {
     onSuccess: (_, body) => {
       toast(
         body.run
-          ? `Re-run started; it stops at $${body.ceiling.toFixed(2)}. Progress in Settings › Runs and cost › Jobs.`
-          : "Not run. It waits in Settings › Runs and cost › Jobs, to run now or with tonight's run.",
+          ? `Re-run started; it stops at $${body.ceiling.toFixed(2)}. Progress in Settings › Jobs.`
+          : "Not run. It waits in Settings › Jobs, to run now or with tonight's run.",
       );
       return jobsChanged(qc);
     },
-    onError: (e) => toast(said(e, "Could not start the re-run"), "error"),
+    onError: (e) => {
+      toast(said(e, "Could not start the re-run"), "error");
+      if (e instanceof ApiError && e.status === 409) return jobsChanged(qc);
+    },
   });
 }
 
@@ -782,7 +808,7 @@ export function useRetryIntegration() {
       toast("Trying again");
       const again = () => {
         refreshSummary(qc);
-        return qc.invalidateQueries(settingsReads("integrations"));
+        return Promise.all([qc.invalidateQueries(settingsReads("integrations")), activityChanged(qc)]);
       };
       for (const ms of [3_000, 10_000, 30_000]) setTimeout(() => void again(), ms);
       return again();
@@ -799,11 +825,11 @@ export function useSkipEvent() {
       ok(await api.POST("/api/settings/integrations/{name}/skip", { params: { path: { name }, query: { event_id: eventId } } })),
     onSuccess: () => {
       refreshSummary(qc);
-      return qc.invalidateQueries(settingsReads("integrations"));
+      return Promise.all([qc.invalidateQueries(settingsReads("integrations")), activityChanged(qc)]);
     },
     onError: (e) => {
       toast(said(e), "error");
-      if (e instanceof ApiError && e.status === 409) void qc.invalidateQueries(settingsReads("integrations"));
+      if (e instanceof ApiError && e.status === 409) return Promise.all([qc.invalidateQueries(settingsReads("integrations")), activityChanged(qc)]);
     },
   });
 }

@@ -385,6 +385,19 @@ recovery and latest 100 attempts. Use `--before-attempt N` with the earliest att
 on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitted` count covers
 all retained attempts outside the page.
 
+Open **Settings → System → Jobs** to see work that needs attention. The count includes
+pending owner decisions and operational warnings. A single nightly occupies one row.
+Open it to inspect its six steps. **Text passes** links to the passes seen during dispatch
+and digest checks, even when they started on another day. A pass can have several work
+items over time. Spend belongs to the work that incurred it. The daily total on **Runs
+and cost** also includes other work outside jobs until the next night.
+
+**My jobs** keeps offers, progress, ceilings and the actions available for each job.
+**Background** groups items by submission day in the schedule's time zone, kind and
+delivery target. Open an item to inspect attempts and gate events. Only an open CLI
+command supports cancellation. If its state changes while the page is open, refresh
+before acting again. Older records can lack timings, individual attempts or pass links.
+
 Use `litwatch work stats` for counts and timings. Select a series with `--gate` (`work`, `queue`,
 `database`, `pressure`, `api` or `telemetry`). Add `--hourly` for UTC hours. Both `stats` and
 `events` accept `--since YYYY-MM-DD` and `--until YYYY-MM-DD`, from midnight UTC up to but

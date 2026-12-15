@@ -349,7 +349,7 @@ function TopicEditor({ tree, cls, current }: { tree: Tree; cls: Class; current: 
             {kept && (
               <>
                 <span className="sp" />
-                <Link to="/settings/runs/jobs" className="lnk">
+                <Link to="/settings/jobs" className="lnk">
                   re-run not run ›
                 </Link>
               </>

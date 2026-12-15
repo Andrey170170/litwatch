@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, type RouterHistory } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, redirect, type RouterHistory } from "@tanstack/react-router";
 import { Shell } from "@/components/Shell";
 import { isIsoDay } from "@/lib/digests";
 import { flag, listSearch, parseSearch, str, stringifySearch } from "@/lib/search";
@@ -9,7 +9,9 @@ import { SettingsIndex, SettingsPage } from "@/routes/settings";
 import { SharePage } from "@/routes/share";
 import { SessionPage } from "@/routes/settings/calibrate";
 import { EventsPage } from "@/routes/settings/integrations";
-import { JobsPage } from "@/routes/settings/runs";
+import { JobsPage, JobGroupPage, NightPassesPage } from "@/routes/settings/jobs";
+import { WorkItemPage } from "@/routes/settings/work-item";
+import type { ActivityView } from "@/api/activity";
 import { TopicEditorPage } from "@/routes/settings/topics";
 import { TopicPage } from "@/routes/topic";
 import { TopicsPage } from "@/routes/topics";
@@ -100,10 +102,32 @@ export const settingsSessionRoute = createRoute({
   },
   component: SessionPage,
 });
-export const settingsJobsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/runs/jobs", component: JobsPage });
+export const settingsJobsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/jobs",
+  validateSearch: (s: Record<string, unknown>): { view?: ActivityView; open?: string; filter?: "all" | "failed" } => ({
+    view: s.view === "jobs" || s.view === "nights" || s.view === "background" ? s.view : undefined,
+    open: str(s.open),
+    filter: s.filter === "all" || s.filter === "failed" ? s.filter : undefined,
+  }),
+  component: JobsPage,
+});
+const oldJobsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/runs/jobs",
+  beforeLoad: () => { throw redirect({ to: "/settings/jobs", replace: true }); },
+});
+export const settingsJobGroupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/jobs/groups/$key",
+  validateSearch: (s: Record<string, unknown>): { filter?: "all" | "failed" } => ({ filter: s.filter === "all" || s.filter === "failed" ? s.filter : undefined }),
+  component: JobGroupPage,
+});
+export const settingsWorkItemRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/jobs/items/$id", component: WorkItemPage });
+export const settingsNightPassesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/jobs/nights/$id/passes", component: NightPassesPage });
 export const settingsEventsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/integrations/$name", component: EventsPage });
 
-const routeTree = rootRoute.addChildren([digestRoute, weekRoute, historyRoute, digestOneRoute, topicsRoute, topicRoute, papersRoute, paperRoute, shareRoute, settingsRoute, settingsPageRoute, settingsTopicRoute, settingsSessionRoute, settingsJobsRoute, settingsEventsRoute]);
+const routeTree = rootRoute.addChildren([digestRoute, weekRoute, historyRoute, digestOneRoute, topicsRoute, topicRoute, papersRoute, paperRoute, shareRoute, settingsRoute, settingsPageRoute, settingsTopicRoute, settingsSessionRoute, settingsJobsRoute, oldJobsRoute, settingsJobGroupRoute, settingsWorkItemRoute, settingsNightPassesRoute, settingsEventsRoute]);
 
 export function createAppRouter(history?: RouterHistory) {
   return createRouter({ routeTree, history, scrollRestoration: true, scrollToTopSelectors: [".main", ".screen"], parseSearch, stringifySearch });

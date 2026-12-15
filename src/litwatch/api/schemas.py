@@ -1299,6 +1299,7 @@ class NightRun(BaseModel):
     jobs, its own run's and `after_cost`, other runs' until the next night."""
 
     id: int
+    work_id: int | None = None
     kind: str
     started_at: datetime
     finished_at: datetime | None = None

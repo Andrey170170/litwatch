@@ -68,6 +68,17 @@ SELECT 'nightly',day::timestamp AT TIME ZONE 'UTC', (day+time '01:00') AT TIME Z
 INSERT INTO jobs(kind,scope,state,papers,done)
 SELECT 'process',jsonb_build_object('papers',jsonb_build_array(id)),'done',1,1
 FROM listing WHERE i <= 30;
+INSERT INTO work_items(id,kind,key,state,outcome,ended_at,work_class,submitted_at)
+VALUES (10000,'nightly','fixture','ended','done',now(),'nightly',now());
+INSERT INTO work_items(id,kind,key,state,outcome,ended_at,work_class,submitted_at,parent_id)
+SELECT 10000+i, 'nightly:'||step, '100:'||step,'ended','done',now(),'nightly:'||step,now(),10000
+FROM unnest(ARRAY['intake','classify','analyse','grade','passes','digests'])
+WITH ORDINALITY AS steps(step,i);
+INSERT INTO work_items(kind,key,state,outcome,ended_at,work_class,submitted_at)
+SELECT 'fulltext', i::text,'ended','done',now(),'fulltext/automatic', now()
+FROM generate_series(1000,3499) AS i;
+INSERT INTO night_passes(night_id,pass_id,work_id,dispatched,waited,blocked,drained)
+SELECT 10000,key::bigint,id,true,false,false,false FROM work_items WHERE kind='fulltext';
 INSERT INTO digests(topic,period,day,state,gist,text,counts,run_id,best_rarity)
 SELECT 'cot-faithfulness','day',(started_at AT TIME ZONE 'UTC')::date,
        'written','Latest results.','Three papers.',
@@ -89,6 +100,12 @@ FLOWS = {
     "/papers": (("total",), 50000),
     "/papers/2611.00001": (("id",), "2611.00001"),
     "/jobs": (("done",), 20),
+    "/activity": (("groups",), 25),
+    "/activity/attention": ((), 0),
+    "/activity/pressure": (("waiters",), 0),
+    "/activity/groups/night:10000": (("night", "steps"), 6),
+    "/activity/nights/10000/passes": (("passes",), 25),
+    "/activity/items/10000": (("history", "work_id"), 10000),
     "/settings/schedule": (("jobs", 0, "kind"), "nightly"),
     "/summary": (("status", "papers"), 2500),
     "/settings/quality": (("calibration", 0, "precision_n"), 10),
@@ -106,6 +123,12 @@ BUDGETS = {
     "/papers": 5,
     "/papers/2611.00001": 22,
     "/jobs": 3,
+    "/activity": 5,
+    "/activity/attention": 2,
+    "/activity/pressure": 0,
+    "/activity/groups/night:10000": 5,
+    "/activity/nights/10000/passes": 2,
+    "/activity/items/10000": 6,
     "/settings/schedule": 0,
     "/summary": 17,
     "/settings/quality": 15,

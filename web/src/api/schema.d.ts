@@ -1246,6 +1246,131 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/activity/pressure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Pressure
+         * @description Local signal, available even when every database connection is busy.
+         */
+        get: operations["pressure_api_activity_pressure_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/attention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Attention */
+        get: operations["attention_api_activity_attention_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Activity */
+        get: operations["activity_api_activity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/groups/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Group */
+        get: operations["group_api_activity_groups__key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/nights/{work_id}/passes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Passes */
+        get: operations["passes_api_activity_nights__work_id__passes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/items/{work_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Item */
+        get: operations["item_api_activity_items__work_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/items/{work_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel
+         * @description Only the CLI's own cancellable commands. Keep the gate's child-before-parent lock order.
+         */
+        post: operations["cancel_api_activity_items__work_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/session": {
         parameters: {
             query?: never;
@@ -1314,6 +1439,138 @@ export interface components {
              */
             cards: components["schemas"]["CardSeen"][];
         };
+        /** ActivityDetail */
+        ActivityDetail: {
+            group: components["schemas"]["ActivityGroup"];
+            /** Items */
+            items: components["schemas"]["ActivityItem"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+            night: components["schemas"]["NightActivity"] | null;
+        };
+        /** ActivityEvent */
+        ActivityEvent: {
+            /** Id */
+            id: number;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Gate */
+            gate: string;
+            /** Operation */
+            operation: string;
+            /** Outcome */
+            outcome: string;
+            /** Duration Ms */
+            duration_ms: number;
+            /** Attempt */
+            attempt: number | null;
+            /** Detail */
+            detail: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * ActivityGroup
+         * @description A stable row, even for an offer with no work or a night with six children.
+         */
+        ActivityGroup: {
+            /** Key */
+            key: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "jobs" | "nights" | "background";
+            /** Kind */
+            kind: string;
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Zone */
+            zone: string;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Total */
+            total: number;
+            /** Active */
+            active: number;
+            /** Failed */
+            failed: number;
+            /** Recovered */
+            recovered: boolean;
+            incident: components["schemas"]["Incident"] | null;
+            job: components["schemas"]["Job"] | null;
+            /** Integration */
+            integration: string | null;
+            /** Work Id */
+            work_id: number | null;
+            /** Cost */
+            cost: number | null;
+        };
+        /** ActivityItem */
+        ActivityItem: {
+            /** Work Id */
+            work_id: number;
+            /** Kind */
+            kind: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "running" | "pending" | "ended";
+            /** Outcome */
+            outcome: ("done" | "failed") | null;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /** Ended At */
+            ended_at: string | null;
+            /** Progress */
+            progress: {
+                [key: string]: number;
+            };
+            /** Attempts */
+            attempts: number;
+            /** Failures */
+            failures: number;
+            /** Wait Reason */
+            wait_reason: string | null;
+            /** Recovered At */
+            recovered_at: string | null;
+            incident: components["schemas"]["Incident"] | null;
+            /** Cost */
+            cost: number | null;
+            /** Paper Id */
+            paper_id: string | null;
+            /** Pass Id */
+            pass_id: number | null;
+        };
+        /** ActivityPage */
+        ActivityPage: {
+            /** Groups */
+            groups: components["schemas"]["ActivityGroup"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** ActivityPressure */
+        ActivityPressure: {
+            /** Waiters */
+            waiters: number;
+            /** Oldest Seconds */
+            oldest_seconds: number;
+            /** Dropped */
+            dropped: number;
+        };
         /** Added */
         Added: {
             /** Added */
@@ -1362,6 +1619,45 @@ export interface components {
             value?: ("matters" | "fine" | "not_for_me") | null;
             /** Note */
             note?: string | null;
+        };
+        /**
+         * Attempt
+         * @description One claim, from queue entry to release. An interrupted end is when loss was observed.
+         */
+        Attempt: {
+            /** Attempt */
+            attempt: number;
+            /** Queued At */
+            queued_at: string | null;
+            /**
+             * Due At
+             * Format: date-time
+             */
+            due_at: string;
+            /**
+             * Eligible At
+             * Format: date-time
+             */
+            eligible_at: string;
+            /** Admitted After */
+            admitted_after: string | null;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Batch Until */
+            batch_until: string | null;
+            /** Provider Until */
+            provider_until: string | null;
+            /** Ended At */
+            ended_at: string | null;
+            /** Outcome */
+            outcome: string | null;
+            /** Reason */
+            reason: string | null;
+            /** Next At */
+            next_at: string | null;
         };
         /**
          * Awaiting
@@ -2209,6 +2505,20 @@ export interface components {
             resorting: number;
         };
         /**
+         * Incident
+         * @description One current operational warning. Age is in seconds.
+         */
+        Incident: {
+            /** Work Id */
+            work_id: number;
+            /** Kind */
+            kind: string;
+            /** Code */
+            code: string;
+            /** Age */
+            age: number;
+        };
+        /**
          * IntegrationCard
          * @description One integration under Settings → Integrations.
          */
@@ -2241,6 +2551,33 @@ export interface components {
              */
             answers_card_requests: boolean;
             search?: components["schemas"]["SearchStats"] | null;
+        };
+        /** ItemDetail */
+        ItemDetail: {
+            history: components["schemas"]["WorkHistory"];
+            /** Group Key */
+            group_key: string;
+            /** Job Id */
+            job_id: number | null;
+            /** Pass Id */
+            pass_id: number | null;
+            /** Paper Id */
+            paper_id: string | null;
+            /** Error */
+            error: string | null;
+            incident: components["schemas"]["Incident"] | null;
+            /** Cost */
+            cost: number | null;
+            /** Can Cancel */
+            can_cancel: boolean;
+            /** Cancelling */
+            cancelling: boolean;
+            /** Events */
+            events: components["schemas"]["ActivityEvent"][];
+            /** Next Attempt */
+            next_attempt: number | null;
+            /** Next Event */
+            next_event: number | null;
         };
         /**
          * Job
@@ -2461,6 +2798,29 @@ export interface components {
             /** Links */
             links?: number | null;
         };
+        /** LinkedPass */
+        LinkedPass: {
+            /** Pass Id */
+            pass_id: number;
+            /** Work Id */
+            work_id: number | null;
+            /** Paper Id */
+            paper_id: string | null;
+            /** Dispatched */
+            dispatched: boolean;
+            /** Waited */
+            waited: boolean;
+            /**
+             * Blocked
+             * @default false
+             */
+            blocked: boolean;
+            /**
+             * Drained
+             * @default false
+             */
+            drained: boolean;
+        };
         /** LinksRequested */
         LinksRequested: {
             /** Find Id */
@@ -2562,6 +2922,25 @@ export interface components {
              */
             next: string;
         };
+        /** NightActivity */
+        NightActivity: {
+            /** Steps */
+            steps: components["schemas"]["NightStep"][];
+            /** Wait Began */
+            wait_began: string | null;
+            /** Cutoff */
+            cutoff: string | null;
+            /** Waited Seconds */
+            waited_seconds: number | null;
+            /** Left */
+            left: number | null;
+            /** Pass Count */
+            pass_count: number;
+            /** Next Check */
+            next_check?: string | null;
+            /** Drain Until */
+            drain_until?: string | null;
+        };
         /**
          * NightRun
          * @description A night for Runs and cost (`store.quality.runs`): `cost` is the day's spend outside
@@ -2570,6 +2949,8 @@ export interface components {
         NightRun: {
             /** Id */
             id: number;
+            /** Work Id */
+            work_id?: number | null;
             /** Kind */
             kind: string;
             /**
@@ -2592,6 +2973,19 @@ export interface components {
             inserted: number;
             /** Updated */
             updated: number;
+        };
+        /** NightStep */
+        NightStep: {
+            /** Name */
+            name: string;
+            item: components["schemas"]["ActivityItem"] | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "done" | "failed" | "omitted" | "withheld" | "upcoming" | "unavailable";
+            /** Reason */
+            reason: string | null;
         };
         /**
          * OpenState
@@ -2862,6 +3256,13 @@ export interface components {
             outside?: components["schemas"]["OutsideRow"][];
             /** Left Out */
             left_out?: string[];
+        };
+        /** PassPage */
+        PassPage: {
+            /** Passes */
+            passes: components["schemas"]["LinkedPass"][];
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /**
          * PassSeen
@@ -4138,6 +4539,76 @@ export interface components {
          * @enum {string}
          */
         WordSource: "label" | "reaction" | "miss";
+        /**
+         * WorkHistory
+         * @description Safe item summary and retained claims. Missing claims predate the recording writer.
+         */
+        WorkHistory: {
+            /** Work Id */
+            work_id: number;
+            /** Kind */
+            kind: string;
+            /** Parent Id */
+            parent_id: number | null;
+            /** Run Id */
+            run_id: number | null;
+            /** State */
+            state: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /**
+             * Not Before
+             * Format: date-time
+             */
+            not_before: string;
+            /** Started At */
+            started_at: string | null;
+            /** Ended At */
+            ended_at: string | null;
+            /** Outcome */
+            outcome: string | null;
+            /** Cost */
+            cost: string | null;
+            /** Progress */
+            progress: {
+                [key: string]: number;
+            };
+            /** Progress At */
+            progress_at: string | null;
+            /** Wait Reason */
+            wait_reason: string | null;
+            /** Deadline */
+            deadline: string | null;
+            /** Consecutive Failures */
+            consecutive_failures: number;
+            /** Failure Since */
+            failure_since: string | null;
+            /** Recovered At */
+            recovered_at: string | null;
+            /** Attempts */
+            attempts: number;
+            /** Failures */
+            failures: number;
+            /** Interruptions */
+            interruptions: number;
+            /** Queue Seconds */
+            queue_seconds: number;
+            /** Running Seconds */
+            running_seconds: number;
+            /** Run Ids */
+            run_ids: number[];
+            /** Expired */
+            expired: number;
+            /** Omitted */
+            omitted: number;
+            /** Missing */
+            missing: number;
+            /** Details */
+            details: components["schemas"]["Attempt"][];
+        };
         /**
          * YamlIn
          * @description A taxonomy as YAML, in the format Export YAML writes and `litwatch taxonomy import`
@@ -7209,6 +7680,340 @@ export interface operations {
                 content?: never;
             };
             /** @description The job's state does not allow it, or its paper waits on the owner */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pressure_api_activity_pressure_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityPressure"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    attention_api_activity_attention_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": number;
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    activity_api_activity_get: {
+        parameters: {
+            query?: {
+                view?: "all" | "jobs" | "nights" | "background" | "attention";
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityPage"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    group_api_activity_groups__key__get: {
+        parameters: {
+            query?: {
+                failed?: boolean;
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityDetail"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such activity group */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    passes_api_activity_nights__work_id__passes_get: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                work_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassPage"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such nightly */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    item_api_activity_items__work_id__get: {
+        parameters: {
+            query?: {
+                before_attempt?: number | null;
+                before_event?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                work_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemDetail"];
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such item */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_api_activity_items__work_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Missing or wrong token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The read token, outside reading papers */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Command cannot be cancelled */
             409: {
                 headers: {
                     [name: string]: unknown;

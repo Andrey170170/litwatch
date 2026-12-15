@@ -48,6 +48,21 @@ _RUNNABLE = (
     "SELECT 1 FROM runs n WHERE n.kind = 'nightly' AND n.finished_at >= j.queued_at)))"
 )
 
+_PROCESS_COUNT = """
+WITH counted AS (
+    UPDATE jobs
+    SET counts = counts || jsonb_build_object(
+        %(counter)s::text, coalesce((counts ->> %(counter)s)::bigint, 0) + 1)
+    WHERE id = %(job)s AND state = 'running'
+    RETURNING id
+)
+UPDATE work_items
+SET progress = progress || jsonb_build_object(
+        %(counter)s::text, coalesce((progress ->> %(counter)s)::bigint, 0) + 1),
+    progress_at = CASE WHEN %(failed)s THEN progress_at ELSE clock_timestamp() END
+WHERE id = %(item)s AND EXISTS (SELECT 1 FROM counted)
+"""
+
 
 async def create(
     unit: WriteUnit,
@@ -376,22 +391,40 @@ async def link(unit: WriteUnit, job_id: int, item: WorkItem, run_id: int) -> Non
     await work.link_run(unit, item, run_id)
 
 
+def count_process(unit: WriteUnit, item: WorkItem, counter: str, *, failed: bool) -> None:
+    """Count a Process result with its write, under the chunk's lease fence.
+
+    The job's tally survives replay, and the item keeps what its attempts wrote. Take the
+    rows in job, item order after the paper settles. A failed judgment counts without
+    advancing the progress clock, as before.
+    """
+
+    async def write() -> None:
+        await unit.execute(
+            _PROCESS_COUNT,
+            {"job": int(item.key), "item": item.id, "counter": counter, "failed": failed},
+        )
+
+    unit.at_commit(("process count", item.id), write)
+
+
 async def progress(
     unit: WriteUnit,
     job_id: int,
     done: int,
-    counts: dict[str, int],
+    counts: dict[str, int] | None,
     ladder: dict[str, Any] | None = None,
     deferred: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Record how far the running job got and what its steps recorded so far (a re-run's
     `ladder` and `deferred` papers too, when given); None when it is no longer running (the
-    owner ended it). Its chunk's unit is fenced on its item's lease, so a chunk whose item was
-    taken back writes nothing. Its next chunk is arranged (`arrange`)."""
+    owner ended it). Process results already counted as they committed leave `counts` unset.
+    Its chunk's unit is fenced on its item's lease, so a chunk whose item was taken back
+    writes nothing. Its next chunk is arranged (`arrange`)."""
     row = await (
         await unit.execute(
             """
-            UPDATE jobs SET done = %(done)s, counts = %(counts)s,
+            UPDATE jobs SET done = %(done)s, counts = coalesce(%(counts)s, counts),
                    ladder = coalesce(%(ladder)s, ladder),
                    deferred = coalesce(%(deferred)s, deferred)
             WHERE id = %(id)s AND state = 'running'
@@ -399,7 +432,7 @@ async def progress(
             """,
             {
                 "done": done,
-                "counts": Jsonb(counts),
+                "counts": Jsonb(counts) if counts is not None else None,
                 "ladder": Jsonb(ladder) if ladder is not None else None,
                 "deferred": Jsonb(deferred) if deferred is not None else None,
                 "id": job_id,
@@ -478,7 +511,44 @@ async def fail(unit: WriteUnit, job_id: int, error: str) -> dict[str, Any] | Non
     return row
 
 
-async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, Any]]:
+# The same owner jobs, requested cards and decision states on Runs and cost and Jobs.
+OWNER_ROWS = f"""
+SELECT 'job' AS source, j.id, j.kind, j.state, j.papers, j.done, j.counts,
+       j.error, j.changed_at AS at, j.queued_at, j.ceiling, j.estimate,
+       coalesce(j.scope ->> 'topic', j.scope ->> 'class') AS topic,
+       j.scope ? 'class' AS of_class, j.scope -> 'scopes' AS scopes,
+       j.scope ->> 'revision' AS revision, j.scope ->> 'since' AS since,
+       j.scope ->> 'until' AS until, j.scope ->> 'pin' AS pin,
+       CASE WHEN j.kind = 'process' THEN j.scope -> 'papers' ->> 0 END
+           AS paper_id,
+       (j.scope ->> 'digest')::bigint AS digest_id,
+       j.kind = 'process' AND EXISTS (
+           SELECT 1 FROM step_failures f JOIN papers p ON p.id = f.paper_id
+           WHERE f.paper_id = j.scope -> 'papers' ->> 0
+             AND f.failed_runs >= %(runs)s AND {ACTIONABLE}) AS stuck,
+       (SELECT sum((c.usage ->> 'cost')::numeric) FROM inference_calls c
+        JOIN runs r ON r.id = c.run_id WHERE r.job_id = j.id) AS cost
+FROM jobs j WHERE j.state <> 'discarded'
+UNION ALL
+SELECT 'card', f.id, 'deep',
+       CASE WHEN {STUCK} THEN 'failed'
+            WHEN f.state IN ('awaiting_text', 'ready') THEN 'queued'
+            ELSE f.state END,
+       1, CASE WHEN f.state = 'done' THEN 1 ELSE 0 END, '{{}}'::jsonb,
+       f.last_error, coalesce(f.finished_at, f.tried_at, f.queued_at),
+       f.queued_at, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, NULL,
+       f.paper_id, NULL,
+       {STUCK},
+       NULL
+FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id
+WHERE f.kind = 'deep' AND f.reason = %(requested)s
+  AND (NOT p.dropped OR f.state = 'done' OR {STARTED})
+"""
+
+
+async def listing(
+    unit: ReadUnit, done_limit: int, runs: int, *, keys: list[str] | None = None
+) -> list[dict[str, Any]]:
     """Every job not discarded and every Deep card the owner asked for, as the Jobs page shows
     them: a job with its paper (a Process job's), whether a step of that paper waits on the owner
     (`stuck`, after `runs` failed runs), and what its runs' calls cost, a run whose process died
@@ -493,38 +563,7 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
     return await (
         await unit.execute(
             f"""
-            WITH found AS (
-                SELECT 'job' AS source, j.id, j.kind, j.state, j.papers, j.done, j.counts,
-                       j.error, j.changed_at AS at, j.queued_at, j.ceiling, j.estimate,
-                       coalesce(j.scope ->> 'topic', j.scope ->> 'class') AS topic,
-                       j.scope ? 'class' AS of_class, j.scope -> 'scopes' AS scopes,
-                       j.scope ->> 'revision' AS revision, j.scope ->> 'since' AS since,
-                       j.scope ->> 'until' AS until, j.scope ->> 'pin' AS pin,
-                       CASE WHEN j.kind = 'process' THEN j.scope -> 'papers' ->> 0 END
-                           AS paper_id,
-                       (j.scope ->> 'digest')::bigint AS digest_id,
-                       j.kind = 'process' AND EXISTS (
-                           SELECT 1 FROM step_failures f JOIN papers p ON p.id = f.paper_id
-                           WHERE f.paper_id = j.scope -> 'papers' ->> 0
-                             AND f.failed_runs >= %(runs)s AND {ACTIONABLE}) AS stuck,
-                       (SELECT sum((c.usage ->> 'cost')::numeric) FROM inference_calls c
-                        JOIN runs r ON r.id = c.run_id WHERE r.job_id = j.id) AS cost
-                FROM jobs j WHERE j.state <> 'discarded'
-                UNION ALL
-                SELECT 'card', f.id, 'deep',
-                       CASE WHEN {STUCK} THEN 'failed'
-                            WHEN f.state IN ('awaiting_text', 'ready') THEN 'queued'
-                            ELSE f.state END,
-                       1, CASE WHEN f.state = 'done' THEN 1 ELSE 0 END, '{{}}'::jsonb,
-                       f.last_error, coalesce(f.finished_at, f.tried_at, f.queued_at),
-                       f.queued_at, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, NULL,
-                       f.paper_id, NULL,
-                       {STUCK},
-                       NULL
-                FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id
-                WHERE f.kind = 'deep' AND f.reason = %(requested)s
-                  AND (NOT p.dropped OR f.state = 'done' OR {STARTED})
-            ), ranked AS (
+            WITH found AS ({OWNER_ROWS}), ranked AS (
                 SELECT *, row_number() OVER (PARTITION BY state = 'done' ORDER BY at DESC, id DESC)
                           AS newest
                 FROM found
@@ -534,10 +573,11 @@ async def listing(unit: ReadUnit, done_limit: int, runs: int) -> list[dict[str, 
             FROM ranked x
             LEFT JOIN papers p ON p.id = x.paper_id LEFT JOIN digests d ON d.id = x.digest_id
             LEFT JOIN classes k ON k.slug = coalesce(x.topic, d.topic)
-            WHERE x.state <> 'done' OR x.newest <= %(done)s
+            WHERE CASE WHEN %(keys)s::text[] IS NULL THEN x.state <> 'done' OR x.newest <= %(done)s
+                       ELSE x.source || ':' || x.id = ANY(%(keys)s) END
             ORDER BY x.at DESC, x.id DESC
             """,
-            {"requested": REQUESTED, "done": done_limit} | stuck_params(runs),
+            {"requested": REQUESTED, "done": done_limit, "keys": keys} | stuck_params(runs),
         )
     ).fetchall()
 

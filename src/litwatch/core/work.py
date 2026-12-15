@@ -408,6 +408,7 @@ _REASONS = {
     "schedule",
     "serialization",
     "stopped",
+    "text_passes",
     "turn",
     "unserved",
     "wait",
@@ -449,7 +450,7 @@ class Attempt:
 
 
 @dataclass(frozen=True)
-class History:
+class WorkHistory:
     """Safe item summary and retained claims. Missing claims predate the recording writer."""
 
     work_id: int

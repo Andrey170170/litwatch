@@ -23,6 +23,8 @@ from tests.working import TOKEN, command, served, take, until
 async def test_requests_keep_the_route_and_status_without_the_input(
     db: DatabaseGate, conn: Session, tmp_path, monkeypatch
 ):
+    # The built SPA's catch-all would precede the test route registered below.
+    monkeypatch.setattr("litwatch.api.app.WEB", tmp_path)
     async with served(db, Config()) as app:
 
         @app.get("/api/test/{private}")
@@ -142,6 +144,14 @@ async def test_monitor_observes_a_journal_queue_even_without_database_facts(
             assert any(
                 x["id"] == "database" and x["status"] == "degraded" for x in status["components"]
             )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://app",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                assert (await client.get("/api/activity/attention")).json() == 1
+                local = (await client.get("/api/activity/pressure")).json()
+                assert local["waiters"] >= 1100 and local["oldest_seconds"] >= 5
             tasks.create_task(hold(False))
 
             async def no_facts():
@@ -236,6 +246,21 @@ async def test_third_failure_warns_through_restart_and_recovery_stays_in_history
             current = next(x for x in status["components"] if x["id"] == "work")
             assert "private-canary" not in str(current) + metrics
             expected = int(current["status"] == "degraded")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://app",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                assert (await client.get("/api/activity/attention")).json() == expected
+                page = (await client.get("/api/activity?view=attention")).json()
+                assert "private-canary" not in str(page) and len(page["groups"]) == expected
+                detail = (await client.get(f"/api/activity/items/{item.id}")).json()
+                assert bool(detail["incident"]) == bool(expected)
+                if expected:
+                    assert page["groups"][0]["incident"]["work_id"] == item.id
+                    assert detail["history"]["details"][-1]["reason"] == "pool_timeout"
+                if detail["history"]["outcome"] == "done":
+                    assert detail["history"]["recovered_at"]
             assert f'litwatch_work_incidents{{reason="failures"}} {expected}.0' in metrics
             return expected
 

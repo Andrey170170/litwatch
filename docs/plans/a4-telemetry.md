@@ -464,3 +464,18 @@ For an interrupted P1 nightly, P2 can recover at least the judging successes pro
 judgments. P1 left insufficient evidence to restore every lost failure, harvest or digest count.
 P2 commits these counts with the corresponding writes. The parent's final tally still includes
 deferred counters from earlier steps exactly once.
+
+## P3 handover
+
+Stop `serve` before switching. Leave migrations 0068 and 0069 installed when switching back
+to P2 and when upgrading again. The additional pass associations and indexes do not affect
+admission. Check the open night, pass items, owner jobs, batches, charges and delivery cursors
+before restarting. On re-upgrade, check the same IDs in Jobs and compare the retained attempts.
+
+P2 can finish a night without recording the passes it checked. P3 shows only observed links.
+A missing association cannot prove a pass did not run. A pass can have different work items
+at dispatch and at the digest check. Keep both links and count that pass once.
+
+P3 records Process counts in the transaction that writes each judgment. P2 can still lose
+a partial chunk's counts on restart. A chunk that straddles the switch can have incomplete
+counts for the results a P2 worker committed. Do not replay paid work to reconstruct them.

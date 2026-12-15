@@ -210,7 +210,7 @@ export const runsQuery = (page: "overview" | "runs") => settingsRead(page, "runs
 
 export const scheduleQuery = settingsRead("runs", "schedule", async ({ signal }) => ok(await api.GET("/api/settings/schedule", { signal })));
 
-/** The jobs in their groups, for Runs and cost (`page` "runs"), the Jobs page ("runs/jobs") and a topic's editor
+/** The jobs in their groups, for Runs and cost (`page` "runs") and a topic's editor
  * (`topics/<slug>`, for the re-run it keeps under Not run). */
 export const jobsQuery = (page: string) => settingsRead(page, "jobs", async ({ signal }) => ok(await api.GET("/api/jobs", { signal })));
 

@@ -20,8 +20,8 @@ env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATAB
   Cold refers to the application. PostgreSQL and OS caches stay in place. The clock measures
   the in-process HTTP request through serialization. Each JSON record reports median and p95
   milliseconds and the number of statements through `ReadUnit.execute`, including the replay
-  offer's locks and excluding transaction setup and the independent telemetry writer. The 13 routes include the shared summary
-  and the Settings overview reads. Schedule reads configuration only. Each flow checks its
+  offer's locks and excluding transaction setup and the independent telemetry writer.
+  The routes include Jobs (2,500 pass links), the shared summary and Settings overview reads. Schedule reads configuration only. Each flow checks its
   returned content before accepting the measurement.
 - [Web](../../web/README.md#performance-budgets) uses separate scripted responses to isolate
   the bundle size and React commits from server and network timing.
@@ -43,5 +43,10 @@ for V10. With these settings on local Postgres 17 the pre-A4 reference trial too
 and retained 28,475,392 bytes (10.86 MiB per 1,000 papers). Remeasure the base with each
 comparison. The CI cluster with durability disabled only measures changes under CI conditions.
 
-Query ceilings and the [web budgets](../../web/bench/flows.ts) are measured on the pre-A4 app.
+The pre-A4 routes keep their original query ceilings and [web budgets](../../web/bench/flows.ts).
+P3 adds Jobs reads with their own ceilings. The pressure signal runs entirely in the process.
+The badge reads incidents and counts affected groups. A list including owner jobs also reads
+the selected jobs and taxonomy. Item pages read the summary, retained attempts, warnings,
+context, spend and events. The Jobs render check follows the new canonical URL with the same
+five-commit budget.
 A change to a ceiling needs its own explanation and evidence in the diff. Timings are reports.

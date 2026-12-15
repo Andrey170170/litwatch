@@ -170,7 +170,7 @@ function Phone() {
   const deeper = isDeeper(location);
   const [menu, setMenu] = useState(false);
   useEffect(() => setMenu(false), [location.pathname]);
-  const back = () => (router.history.canGoBack() ? router.history.back() : router.navigate({ to: "/" }));
+  const back = () => goBack(router);
   const els = { root: useRef<HTMLElement | null>(null), page: useRef<HTMLElement | null>(null), main: useRef<HTMLElement | null>(null), under: useRef<HTMLElement | null>(null), panel: useRef<HTMLElement | null>(null), shade: useRef<HTMLElement | null>(null) };
   const { drawerDrag, onRendered } = usePhoneGestures(els, { deeper, menu, setMenu, deeperAt: isDeeper });
   const key = screenKey(location.pathname);
@@ -263,8 +263,14 @@ export function Back() {
   const desktop = useDesktop();
   if (!desktop) return null;
   return (
-    <button className="back" onClick={() => (router.history.canGoBack() ? router.history.back() : router.navigate({ to: "/" }))}>
+    <button className="back" onClick={() => goBack(router)}>
       ‹ Back
     </button>
   );
+}
+
+function goBack(router: ReturnType<typeof useRouter>) {
+  if (router.history.canGoBack()) return router.history.back();
+  const path = router.state.location.pathname.replace(/\/$/, "");
+  return router.navigate({ to: path.startsWith("/settings/jobs/") ? "/settings/jobs" : path === "/settings/jobs" ? "/settings" : "/" });
 }

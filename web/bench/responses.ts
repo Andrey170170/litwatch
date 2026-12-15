@@ -1,5 +1,5 @@
 import type { Schemas } from "@/api/client";
-import { jobFixtures } from "@/test/jobs";
+import { jobActivity, jobFixtures } from "@/test/jobs";
 import type { Call, Responder } from "@/test/harness";
 
 // The mounted route tests' cases with two full open shelves and one saved result.
@@ -58,6 +58,9 @@ export const responses: Record<string, Responder> = {
     publication_by_owner: false, card_requestable: true, finding_links: false, links_findable: true, process_now: false,
   } satisfies Schemas["Paper"],
   "GET /api/jobs": jobFixtures.jobs,
+  ...jobActivity(() => jobFixtures.jobs),
+  "GET /api/activity/attention": 1,
+  "GET /api/activity/pressure": { waiters: 0, oldest_seconds: 0, dropped: 0 },
   "GET /api/settings/schedule": jobFixtures.schedule,
   "GET /api/settings/runs": [{
     id: 6, kind: "nightly", started_at: at, finished_at: "2026-10-14T04:00:00Z", cost: "0.20", after_cost: "0",

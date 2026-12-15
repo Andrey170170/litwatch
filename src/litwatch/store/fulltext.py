@@ -46,11 +46,11 @@ from litwatch.core.fulltext import (
     TextPass,
     TextRead,
 )
-from litwatch.core.work import DEEP_REQUEST, TEXT_REQUEST, pass_work
+from litwatch.core.work import DEEP_REQUEST, TEXT_REQUEST, pass_work, step
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
+from litwatch.store import night_passes, work
 from litwatch.store import runs as runs_store
-from litwatch.store import work
 from litwatch.store.papers import COLUMNS, row_to_paper
 from litwatch.store.taxonomy import require_lock, row_to_class
 from litwatch.store.text import stored
@@ -68,7 +68,12 @@ def work_kind(kind: PassKind) -> str:
 
 
 async def submit(
-    unit: WriteUnit, pass_id: int, at: datetime | None = None, *, ensure: bool = False
+    unit: WriteUnit,
+    pass_id: int,
+    at: datetime | None = None,
+    *,
+    ensure: bool = False,
+    night_id: int | None = None,
 ) -> None:
     """Submit the pass's work item, to run no earlier than `at` (now when not given), of the
     class its pass's kind and priority make it (`core.work.pass_work`), in line as `claim`
@@ -76,16 +81,24 @@ async def submit(
     itself alone, so any due text passes run up to the passes lane's capacity, and Deep passes
     one at a time. Every submission of a pass's item, a Worker's retry after an error included,
     comes through here, so its class comes from one place. With `ensure`, an open item is left
-    as it stands (`store.work.ensure`). A pass gone meanwhile has none."""
+    as it stands (`store.work.ensure`). A pass gone meanwhile has none. A nightly's Text
+    passes step records the text work item it got, including submissions during reconciliation
+    that can finish before the step scans the open queue."""
     row = await (
         await unit.execute("SELECT kind, priority FROM fulltext_passes WHERE id = %s", (pass_id,))
     ).fetchone()
     if row is None:
         return
     deep = PassKind(row["kind"]) == PassKind.DEEP
-    await (work.ensure if ensure else work.submit)(
+    item = await (work.ensure if ensure else work.submit)(
         unit, pass_work(deep, row["priority"]), str(pass_id), not_before=at
     )
+    if not deep:
+        source = current_work()
+        if night_id is None and source is not None and source.item.kind == step("passes").kind:
+            night_id = source.item.parent
+        if night_id is not None:
+            await night_passes.record(unit, night_id, [(pass_id, item.id)], "dispatch")
 
 
 async def night_swept(
@@ -108,7 +121,7 @@ async def night_swept(
     assert row is not None  # the step's parent
     if row["swept"]:
         return
-    retried = await retry_failed(unit, runs)
+    retried = await retry_failed(unit, runs, night_id=night_id)
     await work.merge_scope(unit, night_id, {"swept": True})
     counts = {"fulltext_reconciled": reconciled, "fulltext_retried": retried}
     if step_id is not None:
@@ -181,7 +194,9 @@ async def open_ids(unit: ReadUnit, *, deep: bool = False) -> list[int]:
     return [r["id"] for r in rows]
 
 
-async def submit_open(unit: WriteUnit, pass_id: int, *, deep: bool = False) -> bool:
+async def submit_open(
+    unit: WriteUnit, pass_id: int, *, deep: bool = False, night_id: int | None = None
+) -> bool:
     """Make sure a pass `open_ids` found has a work item, if it is still open: its row is
     locked first and read again under the lock, so a pass worked inline meanwhile (its item
     retired) is not given another, and the unit locks one item alone. An item it has is kept as
@@ -197,7 +212,7 @@ async def submit_open(unit: WriteUnit, pass_id: int, *, deep: bool = False) -> b
     ).fetchone()
     if row is None:
         return False
-    await submit(unit, pass_id, ensure=True)
+    await submit(unit, pass_id, ensure=True, night_id=night_id)
     return True
 
 
@@ -681,7 +696,9 @@ async def release_job(unit: WriteUnit, job_id: int) -> None:
             await submit(unit, r["id"])
 
 
-async def take_back(unit: WriteUnit, lease: timedelta, run_id: int) -> int:
+async def take_back(
+    unit: WriteUnit, lease: timedelta, run_id: int, *, night_id: int | None = None
+) -> int:
     """End the leases on the regular queue's text passes taken for longer than `lease` that no
     item of theirs runs: an image before's batching nightly's, which claimed them inline and is
     dead once a nightly's passes step calls this (a try of this image sent in a night's batches
@@ -703,7 +720,7 @@ async def take_back(unit: WriteUnit, lease: timedelta, run_id: int) -> int:
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order
-        await submit(unit, r["id"])
+        await submit(unit, r["id"], night_id=night_id)
     if rows:
         await runs_store.add_counts(unit, run_id, {"fulltext_taken_back": len(rows)})
     return len(rows)
@@ -1094,7 +1111,7 @@ async def candidates(unit: ReadUnit, lookback: timedelta) -> list[str]:
     return [r["id"] for r in rows]
 
 
-async def retry_failed(unit: WriteUnit, runs: int) -> int:
+async def retry_failed(unit: WriteUnit, runs: int, *, night_id: int | None = None) -> int:
     """Make every failed pass of the regular queue with fewer than `runs` failed runs ready: the
     run tries it again, and the archive what it gave up on. A re-run's failed passes stay its
     own, which come to the queue as it ends (`release_job`). The unit holds the taxonomy lock
@@ -1109,7 +1126,7 @@ async def retry_failed(unit: WriteUnit, runs: int) -> int:
         )
     ).fetchall()
     for r in sorted(rows, key=_by_id):  # items locked in pass order
-        await submit(unit, r["id"])
+        await submit(unit, r["id"], night_id=night_id)
     return len(rows)
 
 

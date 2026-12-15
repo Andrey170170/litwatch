@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from litwatch import events
-from litwatch.api import digests, jobs, mcp, reading, settings, summary
+from litwatch.api import activity, digests, jobs, mcp, reading, settings, summary
 from litwatch.api import integrations as integrations_api
 from litwatch.api.deps import Attributed
 from litwatch.api.recorder import Recorder
@@ -293,6 +293,7 @@ def create_app(
     app.include_router(integrations_api.router)
     app.include_router(summary.router)
     app.include_router(jobs.router)
+    app.include_router(activity.router)
     app.include_router(reading.session)
     # Before the web app's catch-all, which would shadow it.
     app.state.mcp = app.state.mcp_calls = None

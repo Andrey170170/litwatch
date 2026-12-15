@@ -2,8 +2,10 @@
  * Settings, behind the gear (DESIGN.md, "Settings"): the desktop's sidebar with the pages in three groups, the
  * phone's list of them with a line under each, and the page itself by its name.
  */
-import { Link, Navigate, useParams } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
+import { Link, Navigate, useLocation, useParams } from "@tanstack/react-router";
 import { memo } from "react";
+import { attentionQuery } from "@/api/activity";
 import type { Schemas } from "@/api/client";
 import { SideHead } from "@/components/Shell";
 import { Unavailable, useSummary } from "@/components/Summary";
@@ -23,7 +25,7 @@ import { RunsPage } from "./settings/runs";
 import { TaxonomyPage } from "./settings/taxonomy";
 import { TopicsPage } from "./settings/topics";
 
-type Hints = Record<Page, { hint: string; count?: number; tone?: "ask" | "hot" }>;
+type Hints = Record<Exclude<Page, "jobs">, { hint: string; count?: number; tone?: "ask" | "hot" }>;
 
 /** What each page's hint says, and the count beside it in the sidebar (Needs you asks, yellow; a failed integration,
  * red), from the shell's summary: the pages' own reads never feed the sidebar. Empty before the first read, and
@@ -33,6 +35,26 @@ function useHints(): { hints: Hints; unavailable: boolean; retry: () => void } {
   const failing = h?.failing ?? [];
   const empty = () => Object.fromEntries(GROUPS.flatMap((g) => g.pages).map((p) => [p.id, { hint: "" }])) as Hints;
   return { hints: h ? hintsOf(h, failing) : empty(), unavailable, retry };
+}
+
+/** The Jobs badge is read only where Settings has links to it. */
+function JobsNav({ phone }: { phone?: boolean }) {
+  const enabled = useLocation({ select: (l) => l.pathname.startsWith("/settings") });
+  const q = useQuery({ ...attentionQuery, enabled, notifyOnChangeProps: ["data", "isError"] });
+  const count = q.data;
+  const attention = count ? `${count} ${count === 1 ? "needs" : "need"} attention` : undefined;
+  return (
+    <Link to="/settings/jobs" className="it" data-page="jobs" aria-label={q.isError ? "Jobs, attention count unavailable" : attention ? `Jobs, ${attention}` : "Jobs" } activeProps={{ className: "it on" }} activeOptions={{ includeSearch: false }}>
+      <span className="nm">Jobs</span>
+      {phone ? (
+        <span className={`hint${!q.isError && count ? " hot" : ""}`}>{q.isError ? "Count unavailable" : attention ?? "Work and history"}</span>
+      ) : q.isError ? (
+        <span className="k" aria-hidden="true">?</span>
+      ) : count ? (
+        <span className="k hot" aria-hidden="true">{count}</span>
+      ) : null}
+    </Link>
+  );
 }
 
 function hintsOf(h: Schemas["SettingsHints"], failing: string[]): Hints {
@@ -82,7 +104,7 @@ export const SettingsSide = memo(function SettingsSide() {
         {GROUPS.map((g) => (
           <div key={g.name}>
             <div className="sec">{g.name}</div>
-            {g.pages.map((p) => (
+            {g.pages.map((p) => p.id === "jobs" ? <JobsNav key={p.id} /> : (
               <Link key={p.id} to="/settings/$page" params={{ page: p.id }} className="it" activeProps={{ className: "it on" }} activeOptions={{ exact: false }}>
                 <span className="nm">{p.name}</span>
                 {hints[p.id].count ? <span className={`k ${hints[p.id].tone}`}>{hints[p.id].count}</span> : null}
@@ -102,8 +124,11 @@ export const SettingsSide = memo(function SettingsSide() {
 /** The gear's landing: the phone's list of pages; the desktop goes straight to Overview. */
 export function SettingsIndex() {
   const desktop = useDesktop();
+  return desktop ? <Navigate to="/settings/$page" params={{ page: "overview" }} replace /> : <PhoneSettingsIndex />;
+}
+
+function PhoneSettingsIndex() {
   const { hints, unavailable, retry } = useHints();
-  if (desktop) return <Navigate to="/settings/$page" params={{ page: "overview" }} replace />;
   return (
     <>
       <Fill name="title">
@@ -114,7 +139,7 @@ export function SettingsIndex() {
         {GROUPS.map((g) => (
           <div key={g.name}>
             <div className="sec">{g.name}</div>
-            {g.pages.map((p) => (
+            {g.pages.map((p) => p.id === "jobs" ? <JobsNav key={p.id} phone /> : (
               <Link key={p.id} to="/settings/$page" params={{ page: p.id }} className="it" data-page={p.id}>
                 <span className="nm">{p.name}</span>
                 <span className={`hint${hints[p.id].count ? ` ${hints[p.id].tone}` : ""}`}>{hints[p.id].hint}</span>
@@ -131,7 +156,7 @@ export function SettingsIndex() {
   );
 }
 
-const PAGES: Record<Page, () => React.JSX.Element> = {
+const PAGES: Record<Exclude<Page, "jobs">, () => React.JSX.Element> = {
   overview: OverviewPage,
   needs: NeedsPage,
   calibrate: CalibratePage,
@@ -146,6 +171,7 @@ const PAGES: Record<Page, () => React.JSX.Element> = {
 export function SettingsPage() {
   const { page } = useParams({ from: "/settings/$page" });
   if (!isPage(page)) return <p className="empty">There is no such page.</p>;
+  if (page === "jobs") return <Navigate to="/settings/jobs" replace />;
   const Component = PAGES[page];
   return (
     <div className="setpg">

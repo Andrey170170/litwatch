@@ -6,7 +6,7 @@
 import type { Schemas } from "@/api/client";
 import { admits } from "./rarity";
 
-export type Page = "overview" | "needs" | "calibrate" | "misses" | "topics" | "taxonomy" | "runs" | "integrations" | "configuration";
+export type Page = "jobs" | "overview" | "needs" | "calibrate" | "misses" | "topics" | "taxonomy" | "runs" | "integrations" | "configuration";
 
 export const GROUPS: { name: string; pages: { id: Page; name: string }[] }[] = [
   {
@@ -28,6 +28,7 @@ export const GROUPS: { name: string; pages: { id: Page; name: string }[] }[] = [
   {
     name: "System",
     pages: [
+      { id: "jobs", name: "Jobs" },
       { id: "runs", name: "Runs and cost" },
       { id: "integrations", name: "Integrations" },
       { id: "configuration", name: "Configuration" },
@@ -80,7 +81,7 @@ export type Quality = Omit<Schemas["Quality"], "night"> & {
 /** A night on Runs and cost. */
 export type Run = Schemas["NightRun"];
 
-/** A night's cost split, for its hover; none when no run followed it. */
+/** A night's cost split when other runs followed it. */
 export function nightCost(r: Run): string | undefined {
   const after = Number(r.after_cost);
   return after ? `${usd(Number(r.cost) - after)} in the run · ${usd(after)} after it` : undefined;

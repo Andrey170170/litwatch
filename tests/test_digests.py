@@ -1466,7 +1466,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
 
     writing, draining = asyncio.Event(), asyncio.Event()
-    wait, waiting = nightly._waited, digests.waiting
+    wait, waiting = nightly._waited, digests.waiting_pass_links
     boundary = None
 
     class Held(ScriptedProvider):
@@ -1498,7 +1498,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     texts.texts[P.id] = (P.version, briefs.BODY)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: briefs.archive(texts))
     monkeypatch.setattr(nightly, "_waited", at_cutoff)
-    monkeypatch.setattr(digests, "waiting", observe)
+    monkeypatch.setattr(digests, "waiting_pass_links", observe)
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     providers = {n: Held(n, Both().respond) for n in ("anthropic", "openrouter")}
     models = ModelGate(config.models, providers, retry_delays=(0.0,))

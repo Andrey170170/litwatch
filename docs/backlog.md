@@ -15,7 +15,8 @@ The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-ga
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
 built, deployed on 2026-12-07 and checked on the night of 2026-12-08 ([`plans/a3-lanes.md`](plans/a3-lanes.md)).
-A4 is underway. [P1](plans/a4-telemetry.md#p1-handover) shipped in #221 on 2026-12-14. "Live updates in the web app" follows the rework.
+A4 is underway. [P1](plans/a4-telemetry.md#p1-handover) shipped in #221 on 2026-12-14.
+[P2](plans/a4-telemetry.md#p2-handover) shipped in #222 on 2026-12-15. "Live updates in the web app" follows the rework.
 
 ## The rework
 
@@ -70,9 +71,8 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 [Spec](specs/architecture/a4-telemetry.md) and [approved build plan](plans/a4-telemetry.md). Still to build or verify:
 
-- Jobs as the log of all work, with gate events, normal and targeted debug capture, historical statistics,
-  retention and step-by-step CLI diagnosis. Show connection queues, looping work and recovery, including
-  operational degradation in `/status`. Record release-link waits and host requests alongside the first HTTP clients.
+- Jobs links to model and HTTP evidence, targeted debug capture, and step-by-step CLI diagnosis.
+  Record release-link waits and host requests alongside the first HTTP clients.
 - Per-integration event history linked to delivery work, with Retry and Skip on the current blocker.
 - Misses with frozen diagnoses, a current comparison and the owner's independent Resolved mark.
 - Account for billed errors across retries, monthly spend and a job's runs. Verify A2's per-send accounting on

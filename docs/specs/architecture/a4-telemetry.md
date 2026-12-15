@@ -1,6 +1,6 @@
 # A4. Telemetry and the activity log
 
-Status (2026-12-14) — **[build plan approved](../../plans/a4-telemetry.md), P1 deployed.**
+Status (2026-12-15) — **[build plan approved](../../plans/a4-telemetry.md), P1 and P2 deployed.**
 A4 of the [architecture](../architecture.md).
 The [operating conditions](../../agents/envelope.md) stand. The [two sketch rounds](a4-telemetry/sketches/index.html)
 show the alternatives we tried. The decisions below govern the build.

@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import Counter
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -60,6 +59,7 @@ from litwatch.config import Config
 from litwatch.core import FAILED_RUNS
 from litwatch.core.work import WorkItem
 from litwatch.feedback import word
+from litwatch.gates.context import current_work
 from litwatch.gates.database import DatabaseGate, LeaseLostError, WriteUnit
 from litwatch.gates.work import Later, retryable
 from litwatch.jobs import digests as digest_jobs
@@ -294,22 +294,21 @@ class JobWorker:
         no revision committed between the check and the end is missed."""
         papers = job["scope"]["papers"]
         ids = papers[job["done"] : job["done"] + CHUNK]
-        before = run.chunk_began()
+        work = current_work()
+        assert work is not None  # the Process chunk runs under its work item's lease
         async with self.db.read("job: the papers' texts") as unit:
             began = await papers_store.revisions(unit, ids)
-        await steps.classify(self.db, self.config, run, ids=ids)
-        await steps.analyse(self.db, self.config, run, ids=ids)
-        await steps.grade(self.db, self.config, run, ids=ids)
-        counts = Counter(job["counts"]) + (run.tally() - before)
+        await steps.classify(self.db, self.config, run, ids=ids, process_chunk=work.item)
+        await steps.analyse(self.db, self.config, run, ids=ids, process_chunk=work.item)
+        await steps.grade(self.db, self.config, run, ids=ids, process_chunk=work.item)
         last = job["done"] + len(ids) >= len(papers)
         locked = papers if last else ids
         async with self.db.write("job progress", taxonomy="shared", papers=locked) as unit:
             changed = await papers_store.revisions(unit, ids) != began
             done = job["done"] + (0 if changed else len(ids))
-            after = await jobs_store.progress(unit, job["id"], done, dict(counts))
+            after = await jobs_store.progress(unit, job["id"], done, counts=None)
             if after is not None and after["done"] >= after["papers"]:
                 await _ended(unit, job)
-        run.chunk_recorded()
         return after
 
     async def _ceiling(self, job: dict[str, Any], roles: tuple[str, ...]) -> Ceiling:
