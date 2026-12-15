@@ -1469,7 +1469,7 @@ export interface components {
             attempt: number | null;
             /** Detail */
             detail: {
-                [key: string]: number;
+                [key: string]: number | ("read" | "write" | "workers" | "work_gate" | "rest");
             };
         };
         /**
@@ -1514,6 +1514,11 @@ export interface components {
             work_id: number | null;
             /** Cost */
             cost: number | null;
+            /**
+             * Unknown Charges
+             * @default 0
+             */
+            unknown_charges: number;
         };
         /** ActivityItem */
         ActivityItem: {
@@ -1550,6 +1555,11 @@ export interface components {
             incident: components["schemas"]["Incident"] | null;
             /** Cost */
             cost: number | null;
+            /**
+             * Unknown Charges
+             * @default 0
+             */
+            unknown_charges: number;
             /** Paper Id */
             paper_id: string | null;
             /** Pass Id */
@@ -2195,6 +2205,25 @@ export interface components {
          * @enum {string}
          */
         DigestState: "written" | "nothing_new" | "failed";
+        /** DigestWait */
+        DigestWait: {
+            /** Night Id */
+            night_id: number;
+            /** Wait Began */
+            wait_began: string | null;
+            /** Cutoff */
+            cutoff: string | null;
+            /** Waited Seconds */
+            waited_seconds: number | null;
+            /** Left */
+            left: number | null;
+            /** Pass Count */
+            pass_count: number;
+            /** Next Check */
+            next_check?: string | null;
+            /** Drain Until */
+            drain_until?: string | null;
+        };
         /** DrawIn */
         DrawIn: {
             /** Seed */
@@ -2568,6 +2597,17 @@ export interface components {
             incident: components["schemas"]["Incident"] | null;
             /** Cost */
             cost: number | null;
+            /**
+             * Unknown Charges
+             * @default 0
+             */
+            unknown_charges: number;
+            digest_wait?: components["schemas"]["DigestWait"] | null;
+            /**
+             * Possible Gap
+             * @default false
+             */
+            possible_gap: boolean;
             /** Can Cancel */
             can_cancel: boolean;
             /** Cancelling */
@@ -2609,11 +2649,8 @@ export interface components {
             id?: number | null;
             /** Pass Id */
             pass_id?: number | null;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "offered" | "stopped" | "tonight" | "queued" | "running" | "failed" | "done";
+            /** State */
+            state: ("offered" | "stopped" | "tonight" | "queued" | "running" | "failed" | "done") | "discarded";
             paper?: components["schemas"]["JobPaper"] | null;
             topic?: components["schemas"]["JobTopic"] | null;
             /** Of */
@@ -2924,8 +2961,8 @@ export interface components {
         };
         /** NightActivity */
         NightActivity: {
-            /** Steps */
-            steps: components["schemas"]["NightStep"][];
+            /** Night Id */
+            night_id: number;
             /** Wait Began */
             wait_began: string | null;
             /** Cutoff */
@@ -2940,6 +2977,8 @@ export interface components {
             next_check?: string | null;
             /** Drain Until */
             drain_until?: string | null;
+            /** Steps */
+            steps: components["schemas"]["NightStep"][];
         };
         /**
          * NightRun

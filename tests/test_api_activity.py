@@ -190,6 +190,8 @@ async def test_history_pages_reconcile_spend_and_never_expose_capture_bodies(
         top["cost"] == 0.75
         and (await activity.get(f"/api/activity/items/{other.id}")).json()["cost"] is None
     )
+    group = (await activity.get(f"/api/activity/groups/{top['group_key']}")).json()["group"]
+    assert group["cost"] == 0.75 and group["unknown_charges"] == 1
     assert [a["attempt"] for a in top["history"]["details"]] == [2, 3]
     assert [e["duration_ms"] for e in top["events"]] == [3, 2]
     older = (
@@ -230,6 +232,12 @@ async def test_multiple_items_observed_for_one_pass_survive_queue_changes(activi
     key = f"night:{night.id}"
     detail = (await activity.get(f"/api/activity/groups/{key}")).json()["night"]
     assert detail["left"] == 2 and detail["pass_count"] == 1
+    await in_write(conn, queue.merge_scope, night.id, {"waited": {"seconds": 120, "left": 0}})
+    child = await in_write(conn, queue.submit, work.step("digests"), "digests", parent=night.id)
+    for item in (night, child):
+        wait = (await activity.get(f"/api/activity/items/{item.id}")).json()["digest_wait"]
+        assert wait["waited_seconds"] == 120 and wait["left"] == 0
+        assert wait["next_check"] is None and wait["pass_count"] == 1
     path = f"/api/activity/nights/{night.id}/passes"
     first = (await activity.get(path, params={"limit": 1})).json()
     second = (await activity.get(path, params={"cursor": first["next_cursor"]})).json()
@@ -295,3 +303,88 @@ async def test_open_clocks_include_the_current_unfinished_interval(activity, con
     restored = (await activity.get(path)).json()
     assert restored["incident"] is None and restored["history"]["recovered_at"]
     assert (await activity.get("/api/activity/attention")).json() == 0
+
+
+async def test_discarded_chunk_keeps_its_job_and_failed_history_is_quiet(activity, conn: Session):
+    job = await in_write(conn, jobs.create, "replay", {}, 1, "stopped", ceiling=2)
+    await in_write(conn, jobs.create, "rerun", {"class": "retired"}, 1, "failed")
+    assert (await activity.get("/api/activity/attention")).json() == 1
+    await conn.execute(
+        "INSERT INTO work_items(kind,key,state,outcome,ended_at,work_class) "
+        "VALUES ('job',%s,'ended','done',now(),'job')",
+        (str(job),),
+    )
+    await conn.execute("UPDATE jobs SET state='discarded' WHERE id=%s", (job,))
+    group = (await activity.get(f"/api/activity/groups/job:{job}")).json()
+    assert group["group"]["job"]["state"] == "discarded" and group["group"]["job"]["actions"] == []
+    assert len(group["items"]) == 1
+    assert (await activity.get("/api/activity/attention")).json() == 0
+    assert not (await activity.get("/api/jobs")).json()["done"]
+
+
+async def test_night_date_and_cost_follow_the_run_and_failed_result(activity, conn: Session):
+    night = await in_write(
+        conn,
+        queue.submit,
+        work.NIGHTLY,
+        "future",
+        turns=True,
+        not_before=datetime(2027, 1, 12, 10, tzinfo=UTC),
+    )
+    path = f"/api/activity/groups/night:{night.id}"
+    assert (await activity.get(path)).json()["group"]["day"] == "2027-01-12"
+    run = await (
+        await conn.execute(
+            "INSERT INTO runs(kind,work_id,started_at) "
+            "VALUES ('nightly',%s,'2026-12-08T11:00Z') RETURNING id",
+            (night.id,),
+        )
+    ).fetchone()
+    assert run
+    await conn.execute("UPDATE work_items SET run_id=%s WHERE id=%s", (run["id"], night.id))
+    await conn.execute(
+        """INSERT INTO inference_calls(run_id,operation,usage,responded_at) VALUES
+        (%s,'analyse','{"cost":0.5}',now()),(%s,'analyse','{}',now())""",
+        (run["id"], run["id"]),
+    )
+    group = (await activity.get(path)).json()["group"]
+    assert group["day"] == "2026-12-08" and group["cost"] == 0.5 and group["unknown_charges"] == 1
+    await conn.execute(
+        "UPDATE runs SET finished_at=now(),error='no digests written' WHERE id=%s", (run["id"],)
+    )
+    await conn.execute(
+        "UPDATE work_items SET state='ended',outcome='done',ended_at=now() WHERE id=%s", (night.id,)
+    )
+    assert (await activity.get(path)).json()["group"]["failed"] == 1
+    item = (await activity.get(f"/api/activity/items/{night.id}")).json()
+    assert item["history"]["outcome"] == "done" and item["error"] == "no digests written"
+
+
+async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
+    activity, conn: Session, db
+):
+    from litwatch.fulltext.worker import TextPassWorker
+    from litwatch.gates.context import Work, working
+    from litwatch.store import papers
+    from tests import briefs, seed
+    from tests.conftest import INTERP
+    from tests.fakes_http import FakeArchive
+
+    await in_write(conn, papers.upsert, [briefs.P])
+    await seed.classify(conn, briefs.P, INTERP.slug)
+    await briefs.graded(conn, "central")
+    item = await take(WorkGate(db), ["fulltext"])
+    assert item
+    fake = FakeArchive()
+    fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
+    writer = briefs.Writer()
+    writer.answers = ["malformed"] * 12
+    with working(Work(item)):
+        worker = TextPassWorker(db, briefs.CONFIG, briefs.archive(fake), writer.gate(briefs.CONFIG))
+        assert await worker(item) is None
+    assert await in_write(conn, queue.end, item, work.Outcome.DONE)
+    await conn.execute("UPDATE fulltext_passes SET last_error=NULL WHERE id=%s", (int(item.key),))
+    detail = (await activity.get(f"/api/activity/items/{item.id}")).json()
+    assert detail["error"] and detail["history"]["outcome"] == "done"
+    group = (await activity.get(f"/api/activity/groups/{detail['group_key']}?failed=true")).json()
+    assert group["group"]["failed"] == 1 and group["items"][0]["outcome"] == "failed"

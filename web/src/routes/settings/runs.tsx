@@ -110,7 +110,7 @@ export function RunsPage() {
       )}
       <div className="caprow">
         <div className="cap">Jobs</div>
-        <Link to="/settings/jobs" className="inl">
+        <Link to="/settings/jobs" search={{ view: "jobs" }} className="inl">
           All jobs ›
         </Link>
       </div>

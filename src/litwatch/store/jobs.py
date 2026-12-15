@@ -528,7 +528,7 @@ SELECT 'job' AS source, j.id, j.kind, j.state, j.papers, j.done, j.counts,
              AND f.failed_runs >= %(runs)s AND {ACTIONABLE}) AS stuck,
        (SELECT sum((c.usage ->> 'cost')::numeric) FROM inference_calls c
         JOIN runs r ON r.id = c.run_id WHERE r.job_id = j.id) AS cost
-FROM jobs j WHERE j.state <> 'discarded'
+FROM jobs j
 UNION ALL
 SELECT 'card', f.id, 'deep',
        CASE WHEN {STUCK} THEN 'failed'
@@ -566,7 +566,7 @@ async def listing(
             WITH found AS ({OWNER_ROWS}), ranked AS (
                 SELECT *, row_number() OVER (PARTITION BY state = 'done' ORDER BY at DESC, id DESC)
                           AS newest
-                FROM found
+                FROM found WHERE state <> 'discarded' OR %(keys)s::text[] IS NOT NULL
             )
             SELECT x.*, p.title, d.topic AS digest_topic, d.period, d.day,
                    k.name AS topic_name

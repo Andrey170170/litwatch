@@ -6,7 +6,7 @@ import type { Schemas } from "@/api/client";
 import { useCancelWork } from "@/api/mutations";
 import { dateTime, plural } from "@/lib/format";
 import { settingsWorkItemRoute } from "@/router";
-import { ActivityLoad, activityName, costText, duration, IncidentLine, itemState, JobsScreen, progressText, validWorkId, WorkLink } from "./activity-parts";
+import { WaitInfo, ActivityLoad, activityName, costText, duration, IncidentLine, itemState, JobsScreen, progressText, validWorkId, WorkLink } from "./activity-parts";
 import { PaperLink } from "./parts";
 
 export function WorkItemPage() {
@@ -40,11 +40,11 @@ function WorkItem({ id }: { id: number }) {
       <ActivityLoad q={q} what="this work item" />
       {d && h && (
         <>
-          <div className="activity-note" data-tone={d.incident || h.outcome === "failed" ? "alert" : h.state !== "ended" ? "active" : undefined}>
+          <div className="activity-note" data-tone={d.incident || d.error || h.outcome === "failed" ? "alert" : h.state !== "ended" ? "active" : undefined}>
             <div className="activity-note-head">
-              <strong>{d.cancelling ? "Cancelling" : itemState(h.state, h.outcome)}</strong>
+              <strong>{d.cancelling ? "Cancelling" : d.error && h.outcome === "done" ? "Failed" : itemState(h.state, h.outcome)}</strong>
               {h.recovered_at && !d.incident && <span className="activity-recovered">Recovered</span>}
-              <span className="mono">{costText(d.cost)}</span>
+              <span className="mono">{costText(d.cost, d.unknown_charges)}</span>
             </div>
             {d.incident && <p><IncidentLine incident={d.incident} /></p>}
             {d.error && <p className="badt">{d.error}</p>}
@@ -74,10 +74,16 @@ function WorkItem({ id }: { id: number }) {
                 {cancel.isPending ? "Requesting cancellation…" : "Cancel work"}
               </button>
             )}
-            {d.pass_id != null && h.outcome === "failed" && (
+            {d.pass_id != null && (d.error || h.outcome === "failed") && (
               <Link className="activity-link" to="/settings/$page" params={{ page: "needs" }}>Needs you ›</Link>
             )}
           </div>
+          {d.digest_wait && <>
+            <WaitInfo night={d.digest_wait} />
+            <Link className="activity-link" to="/settings/jobs/nights/$id/passes" params={{ id: String(d.digest_wait.night_id) }}>
+              Recorded full-text passes · {d.digest_wait.pass_count} ›
+            </Link>
+          </>}
           <History detail={d} stream="attempts" />
           <History detail={d} stream="events" />
         </>
@@ -134,6 +140,10 @@ function History({ detail, stream }: { detail: Schemas["ItemDetail"]; stream: "a
   return (
     <section aria-labelledby={`activity-${stream}`}>
       <h2 className="cap" id={`activity-${stream}`}>{title}</h2>
+      {!attempts && <>
+        <p className="activity-meta">Slow and failed events are kept for 30 days. Debug details expire after 7 days.</p>
+        {detail.possible_gap && <p className="activity-note" data-tone="alert">Recording was interrupted or lost events during a session that overlapped this item. History may be incomplete.</p>}
+      </>}
       {attempts && <p className="activity-meta">
         {plural(h.attempts, "attempt")} · {plural(h.failures, "failure")} · {plural(h.interruptions, "interruption")}
         {h.expired > 0 && ` · ${h.expired} expired`}{h.omitted > 0 && ` · ${h.omitted} omitted`}{h.missing > 0 && ` · ${h.missing} unrecorded`}

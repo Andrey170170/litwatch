@@ -128,7 +128,7 @@ BUDGETS = {
     "/activity/pressure": 0,
     "/activity/groups/night:10000": 5,
     "/activity/nights/10000/passes": 2,
-    "/activity/items/10000": 6,
+    "/activity/items/10000": 7,
     "/settings/schedule": 0,
     "/summary": 17,
     "/settings/quality": 15,

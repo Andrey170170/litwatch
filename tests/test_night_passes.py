@@ -1,20 +1,21 @@
 """The Text passes step and the digest wait keep the queue identities they saw."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from litwatch.core.work import NIGHTLY, Outcome, WorkItem, step
+from litwatch.core.work import NIGHTLY, NIGHTLY_COMMAND, Outcome, WorkItem, step
 from litwatch.feedback import word
 from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import WorkGate
 from litwatch.jobs import nightly
-from litwatch.store import fulltext, work
+from litwatch.store import fulltext, night_progress, work
 from tests import briefs, settling
 from tests.conftest import TREE, gate_on
 from tests.scripted import CONFIG, Scripted
-from tests.sessions import Session, in_write
+from tests.sessions import Bridge, Session, in_write
 from tests.test_nightly_steps import (
     ALONE,
     OLDER,
@@ -45,6 +46,55 @@ async def pass_item(db: DatabaseGate, pass_id: int) -> WorkItem:
 async def retire(db: DatabaseGate, pass_id: int) -> None:
     async with db.write("test: end the pass's item") as unit:
         await work.done_elsewhere(unit, fulltext.TEXT_WORK, str(pass_id))
+
+
+async def test_dispatch_progress_and_cli_cancellation_both_commit(
+    conn: Session, db: DatabaseGate
+) -> None:
+    await settling.save_tree(conn, TREE)
+    queued = await central(conn, briefs.P)
+    parent = await submit(db, NIGHTLY_COMMAND, "the CLI's nightly", turns=True, lasting=True)
+    kind = step("passes")
+    child = await submit(db, kind, f"{parent.id}:passes", parent=parent.id, lasting=True)
+    running = await take(WorkGate(db), [kind.kind])
+    assert running is not None and running.id == child.id
+    (before,) = await rows(conn, "SELECT progress_at FROM work_items WHERE id = %s", child.id)
+    assert before["progress_at"] is None
+    linked, child_locked = asyncio.Event(), asyncio.Event()
+
+    async def dispatch() -> None:
+        with working(Work(running)):
+            async with db.write("text passes: items") as unit:
+                await unit.execute("SET LOCAL lock_timeout = '5s'")
+                assert await fulltext.submit_open(unit, queued, night_id=parent.id)
+                night_progress.record_progress(unit)
+                linked.set()
+                await child_locked.wait()
+
+    async def cancel() -> None:
+        await linked.wait()
+        async with Bridge(conn).write("cancel the item") as unit:
+            await unit.execute("SET LOCAL lock_timeout = '5s'")
+            # Stage the cancel between its step and parent locks, on its own session.
+            await work.hold(unit, child.id)
+            child_locked.set()
+            asked = await work.cancel(unit, parent.id)
+            assert asked is not None and asked.cancel_asked is not None
+
+    async with asyncio.timeout(12), asyncio.TaskGroup() as race:
+        race.create_task(dispatch())
+        race.create_task(cancel())
+
+    item = await pass_item(db, queued)
+    assert await links(conn, parent.id) == {(queued, item.id): (True, False, False, False)}
+    saved_parent, saved_child = await rows(
+        conn,
+        "SELECT cancel_asked, progress_at FROM work_items WHERE id IN (%s, %s) ORDER BY id",
+        parent.id,
+        child.id,
+    )
+    assert saved_child["cancel_asked"] == saved_parent["cancel_asked"] is not None
+    assert saved_child["progress_at"] is not None
 
 
 async def test_dispatch_links_survive_step_restart_and_pass_deletion(

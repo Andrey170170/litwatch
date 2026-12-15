@@ -1072,6 +1072,13 @@ async def end(
     return True
 
 
+async def service_failed(unit: WriteUnit, item_id: int, error: str) -> None:
+    """Save a service failure even when the worker finishes its turn normally."""
+    await unit.execute(
+        "UPDATE work_items SET service_error = %s WHERE id = %s", (stored(error), item_id)
+    )
+
+
 def _stored(error: str | None) -> str | None:
     """An error as stored: at most 2000 characters, without NULs, which text columns refuse."""
     return None if error is None else stored(error)

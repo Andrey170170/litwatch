@@ -16,14 +16,19 @@ _OWNERS = f"""
 owners AS (
     SELECT source || ':' || id AS name, source, id, kind, state, at,
            state IN ('offered','stopped') OR
-           (state = 'failed' AND (source = 'job' OR stuck)) AS decision
+           (state = 'failed' AND stuck) AS decision
     FROM ({jobs.OWNER_ROWS}) j
+    WHERE state <> 'discarded' OR EXISTS (
+        SELECT FROM work_items w WHERE w.kind='job' AND w.key=j.id::text)
 )
 """
 _MEMBERS = f"""
 SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS last_at,
        w.state, w.outcome, w.recovered_at, w.parent_id,
        w.kind, w.run_id, w.cost,
+       coalesce(w.service_error,r.error) AS service_error,
+       CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN
+           coalesce(r.started_at, w.started_at, w.not_before) END AS night_at,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN 'night:' || w.id
             WHEN w.parent_id IS NOT NULL AND starts_with(w.kind,'nightly:')
                  THEN 'night:' || w.parent_id
@@ -35,6 +40,7 @@ SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS 
        END AS name,
        i.name AS integration
 FROM work_items w
+LEFT JOIN runs r ON w.kind IN ({work._NIGHTLY_KINDS}) AND r.id=w.run_id
 LEFT JOIN owners o ON w.kind = CASE o.source WHEN 'job' THEN 'job' ELSE 'deep' END
     AND w.key=o.id::text
 LEFT JOIN (SELECT name FROM integration_cursors UNION
@@ -135,6 +141,13 @@ def _members(
     return _MEMBERS, {}
 
 
+# Unknown charges never hide other sends with a known price.
+_CHARGES = """
+    sum((usage->>'cost')::numeric)::float AS known,
+    count(*) FILTER (WHERE usage->>'cost' IS NULL) AS unknown_charges
+"""
+
+
 async def groups(
     unit: ReadUnit,
     zone: tzinfo,
@@ -155,8 +168,9 @@ async def groups(
         ), totals AS (
             SELECT name, max(kind) FILTER (WHERE parent_id IS NULL) AS kind,
                    max(integration) AS integration, max(greatest(submitted_at,last_at)) AS at,
+                   max(night_at) AS night_at, array_agg(id) AS ids,
                    count(*) AS total, count(*) FILTER (WHERE state<>'ended') AS active,
-                   count(*) FILTER (WHERE outcome='failed'
+                   count(*) FILTER (WHERE outcome='failed' OR service_error IS NOT NULL
                        OR id=ANY(%(warnings)s::bigint[])) AS failed,
                    bool_or(recovered_at IS NOT NULL) AS recovered,
                    min(id) FILTER (WHERE id=ANY(%(warnings)s::bigint[])) AS warning,
@@ -176,15 +190,35 @@ async def groups(
                coalesce(t.failed,0) AS failed, coalesce(t.recovered,false) AS recovered,
                CASE WHEN t.total=1 OR starts_with(t.name,'night:') THEN t.first_id END AS work_id,
                CASE WHEN starts_with(t.name,'night:') THEN t.run_id END AS night_run,
-               t.cost
+               t.cost, t.night_at, t.ids
             FROM totals t FULL JOIN owners o USING(name)
-        )
-        SELECT f.*, r.cost AS night_cost FROM feed f LEFT JOIN runs r ON r.id=f.night_run
+        ), page AS MATERIALIZED (
+        SELECT f.* FROM feed f
         WHERE (%(key)s::text IS NULL OR f.key=%(key)s)
           AND (%(view)s='all' OR f.category=%(view)s
                OR (%(view)s='attention' AND f.key IN (SELECT name FROM attention)))
           AND (%(at)s::timestamptz IS NULL OR (f.at,f.key)<(%(at)s,%(last)s))
         ORDER BY f.at DESC,f.key DESC LIMIT %(limit)s
+        )
+        SELECT p.key,p.at,p.category,p.kind,p.integration,p.warning,p.total,p.active,p.failed,
+               p.recovered,p.work_id,p.cost,p.night_at,r.cost AS night_cost,
+               spent.known,spent.unknown_charges
+        FROM page p LEFT JOIN runs r ON r.id=p.night_run
+        LEFT JOIN LATERAL (
+            SELECT {_CHARGES} FROM (
+                SELECT usage FROM inference_calls
+                WHERE p.category='nights' AND run_id=p.night_run AND {calls._SENT}
+                UNION ALL
+                SELECT usage FROM inference_calls
+                WHERE p.category='background' AND work_id=ANY(p.ids) AND {calls._SENT}
+                UNION ALL
+                SELECT c.usage FROM runs legacy JOIN (
+                    SELECT run_id,usage FROM inference_calls WHERE work_id IS NULL AND {calls._SENT}
+                ) c ON c.run_id=legacy.id
+                WHERE p.category='background' AND legacy.work_id=ANY(p.ids)
+            ) sends
+        ) spent ON true
+        ORDER BY p.at DESC,p.key DESC
         """,
             _params(zone)
             | bounds
@@ -217,25 +251,36 @@ async def items(
         await unit.execute(
             f"""
         WITH {work._WITH}, {_OWNERS}, selected AS MATERIALIZED (
-            SELECT m.id,m.name FROM ({members}) m
+            SELECT m.id,m.name,m.service_error FROM ({members}) m
             WHERE (%(key)s::text IS NULL OR m.name=%(key)s)
               AND (%(work_id)s::bigint IS NULL OR m.id=%(work_id)s)
-              AND (NOT %(failed)s OR m.outcome='failed' OR m.id=ANY(%(warnings)s::bigint[]))
+              AND (NOT %(failed)s OR m.outcome='failed' OR m.service_error IS NOT NULL
+                   OR m.id=ANY(%(warnings)s::bigint[]))
               AND (%(before)s::bigint IS NULL OR m.id<%(before)s)
             ORDER BY m.id DESC LIMIT %(limit)s
         )
         SELECT w.id AS work_id,w.kind,w.state,w.outcome,w.submitted_at,w.ended_at,
-               w.progress,w.attempts,w.failures,w.recovered_at,w.cost,w.error,
+               w.progress,w.attempts,w.failures,w.recovered_at,w.cost,
+               coalesce(w.error,s.service_error) AS error,
+               s.service_error IS NOT NULL AS service_failed,
+               EXISTS (SELECT FROM telemetry_sessions t WHERE
+                      (t.interrupted OR t.dropped>0) AND t.started_at<=coalesce(w.ended_at,now())
+                      AND coalesce(t.ended_at,now())>=w.submitted_at) AS possible_gap,
                w.cancel_asked IS NOT NULL AS cancelling, s.name AS group_key,
                CASE WHEN work_deadline(w) IS NOT NULL THEN 'provider'
                     ELSE {work_history.wait_reason()} END AS wait_reason,
                f.id AS pass_id, coalesce(f.paper_id,p.id) AS paper_id,
-               CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN jsonb_build_object(
-                    'fetch',w.scope#>'{{inputs,fetch}}','digests',w.scope#>'{{inputs,digests}}',
-                    'withheld',w.scope->'withheld','unrun',w.scope->'unrun',
-                    'wait_began',w.scope->'wait_began','cutoff',w.scope->'cutoff',
-                    'waited',w.scope->'waited','digest_wait',w.scope->'digest_wait') END AS night
+               CASE WHEN n.id IS NOT NULL THEN jsonb_build_object(
+                    'fetch',n.scope#>'{{inputs,fetch}}','digests',n.scope#>'{{inputs,digests}}',
+                    'withheld',n.scope->'withheld','unrun',n.scope->'unrun',
+                    'retired', n.kind='nightly' AND n.state='ended' AND n.outcome='done'
+                               AND n.attempts=0 AND n.run_id IS NULL,
+                    'wait_began',n.scope->'wait_began','cutoff',n.scope->'cutoff',
+                    'waited',n.scope->'waited','digest_wait',n.scope->'digest_wait',
+                    'ended',n.state='ended','id',n.id) END AS night
         FROM selected s JOIN work_items w ON w.id=s.id
+        LEFT JOIN work_items n ON n.id=CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN w.id
+               WHEN w.kind IN ('nightly:digests','nightly:passes') THEN w.parent_id END
         LEFT JOIN fulltext_passes f ON w.kind IN ('deep','fulltext') AND
              f.id=CASE WHEN w.key ~ '^[0-9]{{1,18}}$' THEN w.key::bigint END
         LEFT JOIN papers p ON w.kind='links' AND p.id=w.scope->>'paper_id'
@@ -255,7 +300,7 @@ async def items(
     ).fetchall()
 
 
-async def spend(unit: ReadUnit, ids: list[int]) -> dict[int, float | None]:
+async def spend(unit: ReadUnit, ids: list[int]) -> dict[int, dict[str, Any]]:
     """Count only the send's own work. An old call with no item belongs to its run's opener."""
     rows = await (
         await unit.execute(
@@ -267,13 +312,12 @@ async def spend(unit: ReadUnit, ids: list[int]) -> dict[int, float | None]:
                 WHERE work_id IS NULL AND {calls._SENT}) c
             JOIN runs r ON r.id=c.run_id WHERE r.work_id=ANY(%(ids)s)
         )
-        SELECT work_id, CASE WHEN bool_and(usage->>'cost' IS NOT NULL)
-            THEN sum((usage->>'cost')::numeric)::float END AS cost
+        SELECT work_id, {_CHARGES}
         FROM sends GROUP BY work_id""",
             {"ids": ids},
         )
     ).fetchall()
-    return {r["work_id"]: r["cost"] for r in rows}
+    return {r["work_id"]: r for r in rows}
 
 
 async def pass_count(unit: ReadUnit, night_id: int) -> int:

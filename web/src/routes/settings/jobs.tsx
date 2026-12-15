@@ -6,7 +6,7 @@ import type { Schemas } from "@/api/client";
 import { dateTime, fullDate, plural, rowDate } from "@/lib/format";
 import { jobKind } from "@/lib/jobs";
 import { settingsJobGroupRoute, settingsJobsRoute, settingsNightPassesRoute } from "@/router";
-import { ActivityLoad, activityName, costText, duration, IncidentLine, ItemRow, JobsScreen, More, progressText, validWorkId, WorkLink } from "./activity-parts";
+import { WaitInfo, ActivityLoad, activityName, costText, duration, IncidentLine, ItemRow, JobsScreen, More, progressText, validWorkId, WorkLink } from "./activity-parts";
 import { Failed, PaperLink } from "./parts";
 import { JobRow } from "./runs";
 
@@ -46,7 +46,7 @@ function GroupCard({ group: g, stale }: { group: Group; stale: boolean }) {
       </span>
       <span className="activity-group-status">
         {g.recovered && !g.incident && <span className="activity-recovered">Recovered</span>}
-        {g.cost != null && <span className="activity-meta mono">{costText(g.cost)}</span>}
+        {(g.cost !== 0 || g.unknown_charges > 0) && g.cost != null && <span className="activity-meta mono">{costText(g.cost, g.unknown_charges)}</span>}
       </span>
     </>
   );
@@ -88,11 +88,14 @@ export function JobsPage() {
   const groups = useMemo(() => unique(history.data?.pages.flatMap((p) => p.groups) ?? [], (g) => g.key), [history.data]);
   const [order, setOrder] = useState({ view, groups, keys: groups.map((g) => g.key) });
   if (order.groups !== groups || order.view !== view) {
-    // Keep visible rows in place while polling. A new filter starts in the server's order.
-    const keys = new Set(order.view === view ? order.keys : []);
-    const present = new Set(groups.map((g) => g.key));
-    for (const g of groups) keys.add(g.key);
-    setOrder({ view, groups, keys: [...keys].filter((key) => present.has(key)) });
+    // Keep new rows at their server positions. Fill the other slots in the order already on screen.
+    const serverKeys = groups.map((g) => g.key);
+    const present = new Set(serverKeys);
+    const retained = order.view === view ? order.keys.filter((key) => present.has(key)) : [];
+    const known = new Set(retained);
+    let next = 0;
+    const keys = serverKeys.map((key) => known.has(key) ? retained[next++]! : key);
+    setOrder({ view, groups, keys });
   }
   const byKey = new Map(groups.map((g) => [g.key, g]));
   const rows = order.keys.flatMap((key) => {
@@ -190,7 +193,7 @@ function GroupBody({ groupKey, filter, onFilter, inline }: { groupKey: string; f
   );
   if (inline) return body;
   return (
-    <JobsScreen title={group ? groupTitle(group) : "Work group"} sub={group && <>{fullDate(group.day)} · {costText(group.cost)}{group.category === "nights" && group.cost != null ? " in this run" : ""}</>} ready={!q.isPending}>
+    <JobsScreen title={group ? groupTitle(group) : "Work group"} sub={group && <>{fullDate(group.day)} · {costText(group.cost, group.unknown_charges)}{group.category === "nights" && group.cost != null ? " in this run" : ""}</>} ready={!q.isPending}>
       <Link className="activity-link activity-parent" to="/settings/jobs">Jobs</Link>
       {body}
     </JobsScreen>
@@ -214,23 +217,12 @@ function NightSteps({ night, parent }: { night: Schemas["NightActivity"]; parent
                 <Link className="activity-link" to="/settings/jobs/nights/$id/passes" params={{ id: String(parent.work_id) }}>Full-text passes · {night.pass_count} ›</Link>
               )}
             </div>
-            <span className="activity-step-state">{activityName(step.status)}{step.item?.recovered_at && <span className="activity-recovered">Recovered</span>}</span>
+            <span className="activity-step-state">{activityName(step.status)}{step.item?.recovered_at && !step.item.incident && <span className="activity-recovered">Recovered</span>}</span>
           </li>
         ))}
       </ol>
-      {(night.wait_began != null || night.cutoff != null) && (
-        <div className="activity-note">
-          <strong>Digest wait for text passes</strong>
-          <div className="activity-meta">
-            {night.wait_began && `Began ${dateTime(night.wait_began)}`}
-            {night.cutoff && `${night.wait_began ? " · cutoff" : "Cutoff"} ${dateTime(night.cutoff)}`}
-            {night.waited_seconds != null && ` · ${duration(night.waited_seconds)} waited`}
-            {night.left != null && ` · ${night.left} left`}
-            {night.next_check && ` · next check ${dateTime(night.next_check)}`}
-            {night.drain_until && night.left && night.left > 0 ? ` · drain limit ${dateTime(night.drain_until)}` : null}
-          </div>
-        </div>
-      )}
+      <WaitInfo night={night} />
+      <p className="activity-meta">Pass links reflect recorded checks. Older versions did not collect them.</p>
       {parent && <WorkLink id={parent.work_id}>Nightly work history ›</WorkLink>}
     </>
   );

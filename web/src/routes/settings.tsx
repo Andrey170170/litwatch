@@ -5,7 +5,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, Navigate, useLocation, useParams } from "@tanstack/react-router";
 import { memo } from "react";
-import { attentionQuery } from "@/api/activity";
+import { attentionQuery, pressureQuery } from "@/api/activity";
 import type { Schemas } from "@/api/client";
 import { SideHead } from "@/components/Shell";
 import { Unavailable, useSummary } from "@/components/Summary";
@@ -40,15 +40,27 @@ function useHints(): { hints: Hints; unavailable: boolean; retry: () => void } {
 /** The Jobs badge is read only where Settings has links to it. */
 function JobsNav({ phone }: { phone?: boolean }) {
   const enabled = useLocation({ select: (l) => l.pathname.startsWith("/settings") });
-  const q = useQuery({ ...attentionQuery, enabled, notifyOnChangeProps: ["data", "isError"] });
-  const count = q.data;
+  const pressure = useQuery({
+    ...pressureQuery, enabled, select: (data) => data.waiters > 0, notifyOnChangeProps: ["data", "isError"],
+  });
+  const hasPressure = pressure.data === true && !pressure.isError;
+  const q = useQuery({
+    ...attentionQuery, enabled, notifyOnChangeProps: hasPressure ? ["data", "isError", "isFetching"] : ["data", "isError"],
+  });
+  const partial = hasPressure && (q.isError || q.isFetching || q.data === undefined);
+  const unavailable = q.isError || partial;
+  const count = unavailable ? 0 : (q.data ?? 0) + Number(hasPressure);
   const attention = count ? `${count} ${count === 1 ? "needs" : "need"} attention` : undefined;
+  const warning = partial ? "Database connection pressure · Count unavailable" : undefined;
+  const label = partial ? "database connection pressure, attention count unavailable" : unavailable ? "attention count unavailable" : attention;
   return (
-    <Link to="/settings/jobs" className="it" data-page="jobs" aria-label={q.isError ? "Jobs, attention count unavailable" : attention ? `Jobs, ${attention}` : "Jobs" } activeProps={{ className: "it on" }} activeOptions={{ includeSearch: false }}>
+    <Link to="/settings/jobs" className="it" data-page="jobs" aria-label={label ? `Jobs, ${label}` : "Jobs"} activeProps={{ className: "it on" }} activeOptions={{ includeSearch: false }}>
       <span className="nm">Jobs</span>
       {phone ? (
-        <span className={`hint${!q.isError && count ? " hot" : ""}`}>{q.isError ? "Count unavailable" : attention ?? "Work and history"}</span>
-      ) : q.isError ? (
+        <span className={`hint${partial || count ? " hot" : ""}`}>{warning ?? (unavailable ? "Count unavailable" : attention ?? "Work and history")}</span>
+      ) : partial ? (
+        <span className="k hot" aria-hidden="true" title={warning}>1+</span>
+      ) : unavailable ? (
         <span className="k" aria-hidden="true">?</span>
       ) : count ? (
         <span className="k hot" aria-hidden="true">{count}</span>

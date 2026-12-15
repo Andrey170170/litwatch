@@ -3972,7 +3972,21 @@
           },
           "detail": {
             "additionalProperties": {
-              "type": "number"
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "read",
+                    "write",
+                    "workers",
+                    "work_gate",
+                    "rest"
+                  ]
+                }
+              ]
             },
             "type": "object",
             "title": "Detail"
@@ -4092,6 +4106,11 @@
               }
             ],
             "title": "Cost"
+          },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
           }
         },
         "type": "object",
@@ -4224,6 +4243,11 @@
               }
             ],
             "title": "Cost"
+          },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
           },
           "paper_id": {
             "anyOf": [
@@ -5844,6 +5868,98 @@
         "title": "DigestState",
         "description": "A digest is published once written, or once it says \"Nothing new\"; a failed one is\nwritten again by the next run, over the papers due then."
       },
+      "DigestWait": {
+        "properties": {
+          "night_id": {
+            "type": "integer",
+            "title": "Night Id"
+          },
+          "wait_began": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Began"
+          },
+          "cutoff": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cutoff"
+          },
+          "waited_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waited Seconds"
+          },
+          "left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left"
+          },
+          "pass_count": {
+            "type": "integer",
+            "title": "Pass Count"
+          },
+          "next_check": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Check"
+          },
+          "drain_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drain Until"
+          }
+        },
+        "type": "object",
+        "required": [
+          "night_id",
+          "wait_began",
+          "cutoff",
+          "waited_seconds",
+          "left",
+          "pass_count"
+        ],
+        "title": "DigestWait"
+      },
       "DrawIn": {
         "properties": {
           "seed": {
@@ -6814,6 +6930,26 @@
             ],
             "title": "Cost"
           },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
+          },
+          "digest_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DigestWait"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "possible_gap": {
+            "type": "boolean",
+            "title": "Possible Gap",
+            "default": false
+          },
           "can_cancel": {
             "type": "boolean",
             "title": "Can Cancel"
@@ -6910,15 +7046,23 @@
             "title": "Pass Id"
           },
           "state": {
-            "type": "string",
-            "enum": [
-              "offered",
-              "stopped",
-              "tonight",
-              "queued",
-              "running",
-              "failed",
-              "done"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "offered",
+                  "stopped",
+                  "tonight",
+                  "queued",
+                  "running",
+                  "failed",
+                  "done"
+                ]
+              },
+              {
+                "type": "string",
+                "const": "discarded"
+              }
             ],
             "title": "State"
           },
@@ -7756,12 +7900,9 @@
       },
       "NightActivity": {
         "properties": {
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/NightStep"
-            },
-            "type": "array",
-            "title": "Steps"
+          "night_id": {
+            "type": "integer",
+            "title": "Night Id"
           },
           "wait_began": {
             "anyOf": [
@@ -7836,16 +7977,24 @@
               }
             ],
             "title": "Drain Until"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/NightStep"
+            },
+            "type": "array",
+            "title": "Steps"
           }
         },
         "type": "object",
         "required": [
-          "steps",
+          "night_id",
           "wait_began",
           "cutoff",
           "waited_seconds",
           "left",
-          "pass_count"
+          "pass_count",
+          "steps"
         ],
         "title": "NightActivity"
       },

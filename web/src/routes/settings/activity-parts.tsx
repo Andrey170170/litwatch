@@ -4,7 +4,7 @@ import { Link, useLocation } from "@tanstack/react-router";
 import type { Schemas } from "@/api/client";
 import { Back } from "@/components/Shell";
 import { Fill } from "@/components/slots";
-import { plural } from "@/lib/format";
+import { dateTime, plural } from "@/lib/format";
 import { usd } from "@/lib/settings";
 import { Failed } from "./parts";
 import "./jobs.css";
@@ -119,7 +119,8 @@ export function duration(seconds: number): string {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
-export const costText = (cost: number | null) => cost == null ? "Cost unknown" : usd(cost);
+export const costText = (cost: number | null, unknown = 0) =>
+  cost == null ? "Cost unknown" : unknown ? `At least ${usd(cost)} · ${plural(unknown, "unknown charge")}` : usd(cost);
 export const validWorkId = (id: string) => /^\d+$/.test(id) && Number.isSafeInteger(Number(id)) && Number(id) > 0;
 
 export function IncidentLine({ incident }: { incident: Schemas["Incident"] }) {
@@ -154,8 +155,25 @@ export function ItemRow({ item }: { item: Schemas["ActivityItem"] }) {
       <div className="activity-item-status">
         <span className={item.outcome === "failed" ? "badt" : undefined}>{state}</span>
         {item.recovered_at && !item.incident && <span className="activity-recovered">Recovered</span>}
-        <span className="activity-meta mono">{costText(item.cost)}</span>
+        <span className="activity-meta mono">{costText(item.cost, item.unknown_charges)}</span>
       </div>
     </li>
+  );
+}
+
+export function WaitInfo({ night }: { night: Schemas["DigestWait"] }) {
+  if (night.wait_began == null && night.cutoff == null) return null;
+  return (
+    <div className="activity-note">
+      <strong>Digest wait for text passes</strong>
+      <div className="activity-meta">
+        {night.wait_began && `Began ${dateTime(night.wait_began)}`}
+        {night.cutoff && `${night.wait_began ? " · cutoff" : "Cutoff"} ${dateTime(night.cutoff)}`}
+        {night.waited_seconds != null && ` · ${duration(night.waited_seconds)} waited`}
+        {night.left != null && ` · ${night.left} left`}
+        {night.next_check && ` · next check ${dateTime(night.next_check)}`}
+        {night.drain_until && night.left && night.left > 0 ? ` · drain limit ${dateTime(night.drain_until)}` : null}
+      </div>
+    </div>
   );
 }

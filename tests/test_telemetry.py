@@ -5,6 +5,8 @@ import json
 import logging
 
 import httpx
+import pytest
+from psycopg_pool import PoolTimeout
 
 from litwatch.api import recorder as recording
 from litwatch.api.monitor import create_monitor
@@ -12,7 +14,7 @@ from litwatch.api.recorder import Recorder
 from litwatch.config import Config
 from litwatch.core import work as classes
 from litwatch.gates.context import Work, current_work, journal_context, working
-from litwatch.gates.database import DatabaseGate, Shares, WriteUnit
+from litwatch.gates.database import DatabaseGate, PoolTimeoutError, Shares, WriteUnit
 from litwatch.gates.work import WorkGate
 from litwatch.store import telemetry, work
 from litwatch.store.calls import CallJournal
@@ -85,7 +87,7 @@ async def test_flush_replay_is_idempotent_and_preserves_drops(db: DatabaseGate, 
         assert losses["count"] == 2
 
 
-async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate):
+async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate, monkeypatch):
     async with db.write("submit") as unit:
         item = await work.submit(unit, classes.RECHECK, "hidden-canary")
     claim = await take(WorkGate(db), [item.kind])
@@ -98,10 +100,32 @@ async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate):
     async with Recorder(db, debug=True).running():
         with working(Work(claim)):
             await asyncio.create_task(lookup(), context=journal_context())
+
+            async def timeout(*args, **kwargs):
+                raise PoolTimeout("hidden-canary")
+
+            with monkeypatch.context() as patch, pytest.raises(PoolTimeoutError):
+                patch.setattr(db._pool, "getconn", timeout)
+                await asyncio.create_task(lookup(), context=journal_context())
     async with db.read("inspect") as unit:
-        [event] = await telemetry.events(unit, work_id=item.id)
+        failed, event = await telemetry.events(unit, work_id=item.id)
+        assert failed["outcome"] == "timeout"
         assert event["attempt"] == claim.attempts and event["system_name"] == "model gate"
         assert event["operation"] == "journal: lookup" and "hidden-canary" not in str(event)
+    async with (
+        served(db, Config()) as app,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://app",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client,
+    ):
+        response = await client.get(f"/api/activity/items/{item.id}")
+        timeout_event = response.json()["events"][0]
+        assert timeout_event["outcome"] == "timeout"
+        assert timeout_event["detail"]["share"] == "workers"
+        assert timeout_event["detail"]["kind"] == "read"
+        assert "hidden-canary" not in response.text
 
 
 async def test_monitor_observes_a_journal_queue_even_without_database_facts(
@@ -149,7 +173,7 @@ async def test_monitor_observes_a_journal_queue_even_without_database_facts(
                 base_url="http://app",
                 headers={"Authorization": f"Bearer {TOKEN}"},
             ) as client:
-                assert (await client.get("/api/activity/attention")).json() == 1
+                assert (await client.get("/api/activity/attention")).json() == 0
                 local = (await client.get("/api/activity/pressure")).json()
                 assert local["waiters"] >= 1100 and local["oldest_seconds"] >= 5
             tasks.create_task(hold(False))

@@ -386,13 +386,17 @@ on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitt
 all retained attempts outside the page.
 
 Open **Settings → System → Jobs** to see work that needs attention. The count includes
-pending owner decisions and operational warnings. A single nightly occupies one row.
+pending owner decisions and operational warnings. A red 1+ means the database queue
+is slow and the rest of the count is unavailable. A single nightly occupies one row.
 Open it to inspect its six steps. **Text passes** links to the passes seen during dispatch
 and digest checks, even when they started on another day. A pass can have several work
-items over time. Spend belongs to the work that incurred it. The daily total on **Runs
+items over time. Spend belongs to the work that incurred it. A partial price shows
+the known amount and the number of missing charges. The daily total on **Runs
 and cost** also includes other work outside jobs until the next night.
 
 **My jobs** keeps offers, progress, ceilings and the actions available for each job.
+Discarded jobs with recorded work remain available for inspection. A failed job that no
+longer needs a decision stays in history.
 **Background** groups items by submission day in the schedule's time zone, kind and
 delivery target. Open an item to inspect attempts and gate events. Only an open CLI
 command supports cancellation. If its state changes while the page is open, refresh

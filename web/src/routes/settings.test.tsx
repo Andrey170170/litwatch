@@ -1720,7 +1720,7 @@ describe("Jobs", () => {
     const shown = [...document.querySelectorAll(".job .jw")].map((e) => e.textContent);
     expect(shown).toEqual(["A running paper", "A card that failed", "A processed paper"]);
     expect(screen.queryByRole("button", { name: "Run now" })).toBeNull();
-    expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/jobs");
+    expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/jobs?view=jobs");
   });
 });
 

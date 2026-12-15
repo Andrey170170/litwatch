@@ -47,6 +47,7 @@ The pre-A4 routes keep their original query ceilings and [web budgets](../../web
 P3 adds Jobs reads with their own ceilings. The pressure signal runs entirely in the process.
 The badge reads incidents and counts affected groups. A list including owner jobs also reads
 the selected jobs and taxonomy. Item pages read the summary, retained attempts, warnings,
-context, spend and events. The Jobs render check follows the new canonical URL with the same
+context, spend and events. A nightly parent or digest step also counts its distinct linked passes
+so the wait history can open the right records, bringing that page to seven statements. The Jobs render check follows the new canonical URL with the same
 five-commit budget.
 A change to a ceiling needs its own explanation and evidence in the diff. Timings are reports.

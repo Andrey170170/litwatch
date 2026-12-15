@@ -40,6 +40,7 @@ class ActivityGroup(BaseModel):
     integration: str | None
     work_id: int | None
     cost: float | None
+    unknown_charges: int = 0
 
 
 class ActivityPage(BaseModel):
@@ -61,6 +62,7 @@ class ActivityItem(BaseModel):
     recovered_at: datetime | None
     incident: Incident | None
     cost: float | None
+    unknown_charges: int = 0
     paper_id: str | None
     pass_id: int | None
 
@@ -84,8 +86,8 @@ class LinkedPass(BaseModel):
     drained: bool = False
 
 
-class NightActivity(BaseModel):
-    steps: list[NightStep]
+class DigestWait(BaseModel):
+    night_id: int
     wait_began: datetime | None
     cutoff: datetime | None
     waited_seconds: int | None
@@ -93,6 +95,10 @@ class NightActivity(BaseModel):
     pass_count: int
     next_check: datetime | None = None
     drain_until: datetime | None = None
+
+
+class NightActivity(DigestWait):
+    steps: list[NightStep]
 
 
 class ActivityDetail(BaseModel):
@@ -115,7 +121,7 @@ class ActivityEvent(BaseModel):
     outcome: str
     duration_ms: float
     attempt: int | None
-    detail: dict[str, float]
+    detail: dict[str, float | Literal["read", "write", "workers", "work_gate", "rest"]]
 
 
 class ItemDetail(BaseModel):
@@ -127,6 +133,9 @@ class ItemDetail(BaseModel):
     error: s.Diagnostic | None
     incident: Incident | None
     cost: float | None
+    unknown_charges: int = 0
+    digest_wait: DigestWait | None = None
+    possible_gap: bool = False
     can_cancel: bool
     cancelling: bool
     events: list[ActivityEvent]
@@ -174,7 +183,7 @@ async def attention(request: Request, db: Db) -> int:
         count = await store.attention(
             unit, request.app.state.config.schedule.zone, await _warnings(request, unit)
         )
-    return count + int(db.pressure().oldest_wait_ms >= PRESSURE_MS)
+    return count
 
 
 async def _groups(
@@ -198,9 +207,13 @@ async def _groups(
         day = (
             date.fromisoformat(key.split(":")[1])
             if r["category"] == "background"
-            else r["at"].astimezone(zone).date()
+            else (r["night_at"] or r["at"]).astimezone(zone).date()
         )
-        cost = r["night_cost"] if r["category"] == "nights" else r["cost"]
+        cost = r["known"]
+        if cost is None and not r["unknown_charges"]:
+            cost = r["night_cost"] if r["category"] == "nights" else r["cost"]
+            if cost is None and r["kind"] not in ("deep", "links", "unknown"):
+                cost = 0
         result.append(
             ActivityGroup.model_validate(
                 {
@@ -246,17 +259,26 @@ async def activity(
     return ActivityPage(groups=groups, next_cursor=next_cursor)
 
 
+def _unbilled(row: dict[str, Any]) -> float | None:
+    if row["cost"] is not None or row["kind"] in ("links", "deep", "command:deep"):
+        return row["cost"]
+    return 0
+
+
 def _summary(
-    row: dict[str, Any], warnings: dict[int, Incident], spend: dict[int, float | None]
+    row: dict[str, Any], warnings: dict[int, Incident], spend: dict[int, dict[str, Any]]
 ) -> ActivityItem:
     work_id = row["work_id"]
+    charges = spend.get(work_id)
     return ActivityItem.model_validate(
         {
             **row,
             "kind": work_history.kind(row["kind"]),
             "progress": work_history.progress(row["progress"]),
             "wait_reason": reason_code(row["wait_reason"]),
-            "cost": spend.get(work_id, row["cost"]),
+            "cost": charges["known"] if charges else _unbilled(row),
+            "unknown_charges": charges["unknown_charges"] if charges else 0,
+            "outcome": "failed" if row["service_failed"] else row["outcome"],
             "incident": warnings.get(work_id),
         }
     )
@@ -268,6 +290,8 @@ def _step(
     if child:
         status = child.outcome or ("running" if child.state == "running" else "pending")
         return NightStep(name=name, item=child, status=status, reason=None)
+    if night["retired"]:
+        return NightStep(name=name, item=None, status="omitted", reason="Schedule turned off")
     if night["unrun"]:
         return NightStep(
             name=name, item=None, status="omitted", reason="Scheduled fire did not run"
@@ -293,9 +317,29 @@ def _step(
             status="withheld",
             reason=", ".join(reasons) or "Judging incomplete",
         )
+    if parent.outcome == "failed":
+        return NightStep(
+            name=name, item=None, status="omitted", reason="Night ended before this step"
+        )
     if parent.state == "ended":
         return NightStep(name=name, item=None, status="unavailable", reason="No step recorded")
     return NightStep(name=name, item=None, status="upcoming", reason=None)
+
+
+async def _wait(unit: ReadUnit, inputs: dict[str, Any]) -> DigestWait:
+    check = inputs["digest_wait"] or {}
+    final = inputs["waited"]
+    waited = final if final is not None else check
+    return DigestWait(
+        night_id=inputs["id"],
+        wait_began=inputs["wait_began"],
+        cutoff=inputs["cutoff"],
+        waited_seconds=waited.get("seconds"),
+        left=waited.get("left"),
+        next_check=check.get("next_check") if final is None and not inputs["ended"] else None,
+        drain_until=check.get("drain_until"),
+        pass_count=await store.pass_count(unit, inputs["id"]),
+    )
 
 
 @router.get("/groups/{key}", responses={404: {"description": "No such activity group"}})
@@ -330,18 +374,10 @@ async def group(
         if night:
             parent = next(i for i in items if i.work_id == summary.work_id)
             inputs = next(r["night"] for r in rows if r["work_id"] == parent.work_id)
-            wait = inputs["digest_wait"] or {}
-            waited = inputs["waited"] or wait
             children = {step_of(i.kind): i for i in items if step_of(i.kind)}
             detail = NightActivity(
                 steps=[_step(name, children.get(name), parent, inputs) for name in STEPS],
-                wait_began=inputs["wait_began"],
-                cutoff=inputs["cutoff"],
-                waited_seconds=waited.get("seconds"),
-                left=waited.get("left"),
-                next_check=wait.get("next_check") if parent.state != "ended" else None,
-                drain_until=wait.get("drain_until"),
-                pass_count=await store.pass_count(unit, parent.work_id),
+                **(await _wait(unit, inputs)).model_dump(),
             )
             return ActivityDetail(group=summary, items=[parent], next_cursor=None, night=detail)
     return ActivityDetail(
@@ -370,6 +406,18 @@ async def passes(db: Db, work_id: WorkId, cursor: str | None = None, limit: Limi
     )
 
 
+def _event(row: dict[str, Any]) -> ActivityEvent:
+    # Only Database gate labels and timings belong here, never arbitrary string fields.
+    detail = {
+        k: v
+        for k, v in row["detail"].items()
+        if type(v) in (float, int)
+        or (k == "kind" and v in ("read", "write"))
+        or (k == "share" and v in ("workers", "rest", "work_gate"))
+    }
+    return ActivityEvent.model_validate({**row, "detail": detail})
+
+
 @router.get("/items/{work_id}", responses={404: {"description": "No such item"}})
 async def item(
     request: Request,
@@ -390,6 +438,7 @@ async def item(
             unit, request.app.state.config.schedule.zone, warnings, work_id=work_id
         )
         spend = await store.spend(unit, [work_id])
+        wait = await _wait(unit, row["night"]) if row["night"] else None
         events = await telemetry.events(
             unit, work_id=work_id, before_id=before_event, limit=limit + 1
         )
@@ -404,11 +453,14 @@ async def item(
         pass_id=row["pass_id"],
         paper_id=row["paper_id"],
         error=row["error"],
-        cost=spend.get(work_id, history.cost),
+        cost=spend[work_id]["known"] if work_id in spend else _unbilled(row),
+        unknown_charges=spend[work_id]["unknown_charges"] if work_id in spend else 0,
+        digest_wait=wait,
+        possible_gap=row["possible_gap"],
         incident=warnings.get(work_id),
         can_cancel=work.once(history.kind) and history.state != "ended" and not row["cancelling"],
         cancelling=row["cancelling"] and history.state != "ended",
-        events=[ActivityEvent(**e) for e in events[:limit]],
+        events=[_event(e) for e in events[:limit]],
         next_attempt=history.details[0].attempt if more else None,
         next_event=events[limit - 1]["id"] if len(events) > limit else None,
     )

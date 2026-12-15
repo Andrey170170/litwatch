@@ -8,7 +8,7 @@ const at = "2026-12-14T09:00:00Z";
 const incident = { work_id: 42, kind: "nightly:analyse", code: "failures", age: 420 };
 const nightGroup: Schemas["ActivityGroup"] = {
   key: "night:41", category: "nights", kind: "nightly", day: "2026-12-14", zone: "UTC", at, total: 7, active: 2,
-  failed: 1, recovered: false, incident, job: null, integration: null, work_id: 41, cost: 2.87,
+  failed: 1, recovered: false, incident, job: null, integration: null, work_id: 41, unknown_charges: 0, cost: 2.87,
 };
 const dayGroup: Schemas["ActivityGroup"] = {
   ...nightGroup, key: "day:2026-12-14:link-check", category: "background", kind: "link check", total: 3,
@@ -17,13 +17,13 @@ const dayGroup: Schemas["ActivityGroup"] = {
 const activityItem: Schemas["ActivityItem"] = {
   work_id: 41, kind: "nightly", state: "pending", outcome: null, submitted_at: at, ended_at: null,
   progress: {}, attempts: 3, failures: 1, wait_reason: "children", recovered_at: null, incident: null,
-  cost: 0, paper_id: null, pass_id: null,
+  cost: 0, unknown_charges: 0, paper_id: null, pass_id: null,
 };
 const night: Schemas["NightActivity"] = {
-  steps: [
+  night_id: 41, steps: [
     { name: "intake", item: null, status: "omitted", reason: "Disabled for this run" },
     { name: "classify", item: { ...activityItem, work_id: 44, kind: "nightly:classify", state: "ended", outcome: "done", progress: { classified: 1128 } }, status: "done", reason: null },
-    { name: "analyse", item: { ...activityItem, work_id: 42, kind: "nightly:analyse", wait_reason: "pool_timeout", incident }, status: "pending", reason: null },
+    { name: "analyse", item: { ...activityItem, work_id: 42, kind: "nightly:analyse", wait_reason: "pool_timeout", recovered_at: at, incident }, status: "pending", reason: null },
     { name: "grade", item: null, status: "upcoming", reason: null },
     { name: "passes", item: null, status: "done", reason: null },
     { name: "digests", item: null, status: "withheld", reason: "Judging incomplete" },
@@ -40,7 +40,7 @@ const detail: Schemas["ItemDetail"] = {
     missing: 0, details: [],
   },
   group_key: dayGroup.key, job_id: null, pass_id: null, paper_id: null, error: null, incident, cost: null,
-  can_cancel: true, cancelling: false, events: [], next_attempt: null, next_event: null,
+  unknown_charges: 0, possible_gap: false, can_cancel: true, cancelling: false, events: [], next_attempt: null, next_event: null,
 };
 const base = {
   "GET /api/summary": {
@@ -92,6 +92,7 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
   expect(screen.getByRole("list").children).toHaveLength(6);
   expect(screen.getByText("Omitted")).toBeVisible();
   expect(screen.getByText("Upcoming")).toBeVisible();
+  expect(screen.queryByText("Recovered")).toBeNull();
   expect(screen.getByText("Withheld")).toBeVisible();
   expect(screen.getByText(/cutoff.*0 ms waited · 0 left/)).toBeVisible();
   expect(calls.find((c) => c.url.includes("/groups/"))?.url).not.toContain("failed=true");
@@ -260,6 +261,24 @@ it("shows item cost and pages attempts and gate events independently", async () 
   fireEvent.click(within(events).getByRole("button", { name: "Older gate events" }));
   expect(await within(events).findByText("Database · Connect")).toBeVisible();
   expect(within(attempts).getByText("Attempt #1")).toBeVisible();
+});
+
+it("keeps the known part of spend and explains evidence gaps on a completed night", async () => {
+  viewport(false);
+  scriptFetch({
+    ...base,
+    "GET /api/activity/items/41": {
+      ...detail, incident: null, cost: 0.25, unknown_charges: 1, possible_gap: true,
+      history: { ...detail.history, work_id: 41, kind: "nightly", state: "ended", outcome: "done" },
+      can_cancel: false, error: "No digests written", digest_wait: night,
+    },
+  });
+  renderApp("/settings/jobs/items/41");
+  expect(await screen.findByText("At least $0.25 · 1 unknown charge")).toBeVisible();
+  expect(screen.getByText("Failed")).toBeVisible();
+  expect(screen.getByText(/History may be incomplete/)).toBeVisible();
+  expect(screen.getByText(/cutoff.*0 ms waited · 0 left/)).toBeVisible();
+  expect(screen.getByRole("link", { name: /Recorded full-text passes/ })).toHaveAttribute("href", "/settings/jobs/nights/41/passes");
 });
 
 it("confirms cancellation, then replaces a stale outcome even with an older read still in flight", async () => {

@@ -21,10 +21,10 @@ export const GROUPS: [keyof Jobs, string][] = [
 
 /** The row's colour: yellow while it waits on the owner, cyan while it runs or waits its turn, red failed, faded
  * done. */
-export const jobTone = (s: JobState) => ({ offered: "ask", stopped: "ask", tonight: "run", queued: "run", running: "run", failed: "fail", done: "settled" })[s];
+export const jobTone = (s: JobState) => ({ offered: "ask", stopped: "ask", tonight: "run", queued: "run", running: "run", failed: "fail", done: "settled", discarded: "settled" })[s];
 
 export const jobStatus = (s: JobState) =>
-  ({ offered: "not run", stopped: "stopped", tonight: "with tonight's run", queued: "queued", running: "running", failed: "failed", done: "done" })[s];
+  ({ offered: "not run", stopped: "stopped", tonight: "with tonight's run", queued: "queued", running: "running", failed: "failed", done: "done", discarded: "discarded" })[s];
 
 export const jobKind = (j: Job) => ({ deep: "Deep card", process: "Process", rerun: j.of === "class" ? "Class re-run" : "Re-run", replay: "Replay", digest: "Digest" })[j.kind];
 
