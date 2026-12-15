@@ -476,7 +476,9 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     private = NOTE | {
         "note": f"Could not download https://host/a'b?sig={SECRET} or {url}. Checked {PUBLIC}"
     }
-    original = {"process_notes": [note, private]}
+    relative = NOTE | {"note": f"See //cdn.example/file?sig={SECRET} or ../file?key={SECRET} now."}
+    credentials = NOTE | {"note": f"Access via //user:{SECRET}@cdn.example/file was denied."}
+    original = {"process_notes": [note, private, relative, credentials]}
     await in_write(
         conn,
         integrations.put_card,
@@ -503,3 +505,7 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
         "Could not download [private detail withheld] or [private detail withheld]. "
         f"Checked {PUBLIC}"
     )
+    assert after["process_notes"][2]["note"] == (
+        "See [private detail withheld] or [private detail withheld] now."
+    )
+    assert after["process_notes"][3]["note"] == "Access via [private detail withheld] was denied."

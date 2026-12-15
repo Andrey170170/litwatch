@@ -13,7 +13,7 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
         |\m(user|account|org|organi[sz]ation|project|workspace)[_-]id\s+\S
         |\mbearer\s+\S
         |\msk-[\w-]{8,}
-        |\m[a-z][a-z0-9+.-]*://[^\s/]*@
+        |(?:\m[a-z][a-z0-9+.-]*:)?//[^\s/]*@
         |(?<=Error[ ]code:[ ][0-9]{3})[ ]-
         |\m(PermissionDenied|Authentication|NotFound|UnprocessableEntity|BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{3})
         |\m(proj|org|acct)[_-][a-z0-9_-]{5,}
@@ -148,7 +148,11 @@ BEGIN
             -- a prefix of another, so a repeated query cannot leave a private tail.
             message := n->>'note';
             FOR link IN SELECT m[1] FROM regexp_matches(message,
-                    $re$https?(?:://|%(?:25)*3a%(?:25)*2f)[^\s<>"]+(?<![.,;!?)\]'])$re$, 'gi') AS m
+                    $re$(?x)
+                    (?: https?(?:://|%(?:25)*3a%(?:25)*2f) | //
+                      | (?<![^\s<>"'(])[^\s<>"]*(?:[?&]|%(?:25)*(?:3f|26)) )
+                    [^\s<>"]+(?<![.,;!?)\]'])
+                    $re$, 'gi') AS m
                     WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP
                 message := replace(message, link, '[private detail withheld]');
             END LOOP;

@@ -190,7 +190,7 @@ def _parts(output: Any) -> tuple[list[dict[str, Any]], bool]:
 
 def _account(usage: Usage, value: Any, served: str, batch: bool) -> None:
     """Publish counts together. Reasoning tokens are optional and do not affect price."""
-    if value is None or value == {}:
+    if value is None:
         return
     u = _sdk.fields(value)
     prompt = _sdk.tokens(u.get("input_tokens"))

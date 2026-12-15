@@ -24,7 +24,7 @@ _PRIVATE = re.compile(
     | \b(?:user|account|org|organi[sz]ation|project|workspace)[_-]id\s+\S
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
-    | \b[a-z][a-z0-9+.-]*://[^\s/]*@
+    | (?:\b[a-z][a-z0-9+.-]*:)?//[^\s/]*@
     | (?<=Error[ ]code:[ ][0-9]{{3}})[ ]-
     | \b(?:PermissionDenied|Authentication|NotFound|UnprocessableEntity
           |BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{{3}})
@@ -38,7 +38,13 @@ _PRIVATE = re.compile(
 
 # Model notes can quote a redirect. Only the link is diagnostic, never the rest
 # of the sentence. Keep this expression in sync with 0065's safe_notes.
-_LINK = re.compile(r"""(?i)https?(?:://|%(?:25)*3a%(?:25)*2f)[^\s<>"]+(?<![.,;!?)\]'])""")
+_LINK = re.compile(
+    r"""(?ix)
+    (?: https?(?:://|%(?:25)*3a%(?:25)*2f) | //
+      | (?<![^\s<>"'(])[^\s<>"]*(?:[?&]|%(?:25)*(?:3f|26)) )
+    [^\s<>"]+(?<![.,;!?)\]'])
+    """
+)
 
 
 def note_links(text: str) -> str:
