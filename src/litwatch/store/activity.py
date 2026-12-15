@@ -15,8 +15,7 @@ from litwatch.store.fulltext import stuck_params
 _OWNERS = f"""
 owners AS (
     SELECT source || ':' || id AS name, source, id, kind, state, at,
-           state IN ('offered','stopped') OR
-           (state = 'failed' AND stuck) AS decision
+           state IN ('offered','stopped') AS decision
     FROM ({jobs.OWNER_ROWS}) j
     WHERE state <> 'discarded' OR EXISTS (
         SELECT FROM work_items w WHERE w.kind='job' AND w.key=j.id::text)

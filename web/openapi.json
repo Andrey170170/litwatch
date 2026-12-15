@@ -4074,6 +4074,10 @@
               }
             ]
           },
+          "needs_you": {
+            "type": "boolean",
+            "title": "Needs You"
+          },
           "integration": {
             "anyOf": [
               {
@@ -4127,6 +4131,7 @@
           "recovered",
           "incident",
           "job",
+          "needs_you",
           "integration",
           "work_id",
           "cost"

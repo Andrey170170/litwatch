@@ -7,7 +7,7 @@ import { freshClient, json, renderApp, scriptFetch, viewport, type Call } from "
 const at = "2026-12-14T09:00:00Z";
 const incident = { work_id: 42, kind: "nightly:analyse", code: "failures", age: 420 };
 const nightGroup: Schemas["ActivityGroup"] = {
-  key: "night:41", category: "nights", kind: "nightly", day: "2026-12-14", zone: "UTC", at, total: 7, active: 2,
+  key: "night:41", category: "nights", kind: "nightly", needs_you: false, day: "2026-12-14", zone: "UTC", at, total: 7, active: 2,
   failed: 1, recovered: false, incident, job: null, integration: null, work_id: 41, unknown_charges: 0, cost: 2.87,
 };
 const dayGroup: Schemas["ActivityGroup"] = {

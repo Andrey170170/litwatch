@@ -27,8 +27,8 @@ table of nights, latest three jobs and All jobs link. Each night opens its work 
 - **Needs attention comes first.** Show blockers, repeated failures, suspected stalls and decisions waiting on the
   owner, including deferred re-run offers and jobs stopped at their ceiling. A red count beside Jobs calls out
   what needs attention. A single background failure that blocks nothing stays in history. A recovered problem
-  leaves the top automatically and keeps a **Recovered** mark and its history. Needs you still owns paper-level
-  decisions and failures. Link to the existing action when the same problem is visible in both places.
+  leaves the top automatically and keeps a **Recovered** mark and its history. Only Needs you counts paper-level
+  failures. Keep their history in Jobs and link to Needs you, including after acknowledgement.
 - **All work** follows, most recent first, with My jobs, Nights and Background filters. Include every kind of
   work the Work gate serves, including commands, settling, scheduled work, passes and deliveries. A job is what
   the owner asked for. Its offers, progress and actions survive even when it has no work item yet. Keep a job's

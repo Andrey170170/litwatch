@@ -38,6 +38,7 @@ class ActivityGroup(BaseModel):
     recovered: bool
     incident: Incident | None
     job: s.Job | None
+    needs_you: bool
     integration: str | None
     work_id: int | None
     cost: float | None
@@ -204,11 +205,11 @@ async def _groups(
         live = None if tree is None else steps.fingerprint(tree, config.classification.thresholds)
         for r in found:
             job = jobs._job(r, tree, live)
-            owners[job.key] = job
+            owners[job.key] = (job, job.state == "failed" and r["stuck"])
     result = []
     for r in rows:
         key = r["key"]
-        job = owners.get(key)
+        job, needs_you = owners.get(key, (None, False))
         day = (
             date.fromisoformat(key.split(":")[1])
             if r["category"] == "background"
@@ -226,6 +227,7 @@ async def _groups(
                     "zone": str(zone),
                     "incident": warnings.get(r["warning"]),
                     "job": job,
+                    "needs_you": needs_you,
                     "cost": job.cost if job else cost,
                 }
             )

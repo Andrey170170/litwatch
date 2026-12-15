@@ -1508,6 +1508,8 @@ export interface components {
             recovered: boolean;
             incident: components["schemas"]["Incident"] | null;
             job: components["schemas"]["Job"] | null;
+            /** Needs You */
+            needs_you: boolean;
             /** Integration */
             integration: string | null;
             /** Work Id */

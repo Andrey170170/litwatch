@@ -60,7 +60,7 @@ function GroupCard({ group: g, stale }: { group: Group; stale: boolean }) {
   return (
     <article className="activity-group" data-tone={g.incident ? "alert" : g.failed ? "failed" : g.active ? "active" : undefined}>
       {g.job ? (
-        <JobRow job={g.job} zone={g.zone} full stale={stale}>
+        <JobRow job={g.job} zone={g.zone} needsYou={g.needs_you} full stale={stale}>
           {g.incident && <div className="activity-meta"><IncidentLine incident={g.incident} /></div>}
           {g.recovered && !g.incident && <span className="activity-recovered">Recovered</span>}
           {control}
@@ -173,7 +173,7 @@ function GroupBody({ groupKey, filter, onFilter, inline }: { groupKey: string; f
   const body = (
     <>
       <ActivityLoad q={q} what="this group" />
-      {group && !inline && group.job && <JobRow job={group.job} zone={group.zone} full stale={q.isError || q.isPending} />}
+      {group && !inline && group.job && <JobRow job={group.job} zone={group.zone} needsYou={group.needs_you} full stale={q.isError || q.isPending} />}
       {group?.incident && !inline && <p className="activity-note" data-tone="alert"><IncidentLine incident={group.incident} /></p>}
       {group?.recovered && !group.incident && !inline && <p className="activity-recovered">Recovered</p>}
       {first?.night ? <NightSteps night={first.night} parent={items[0]} /> : group && (

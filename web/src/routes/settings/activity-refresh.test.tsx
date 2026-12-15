@@ -91,7 +91,7 @@ it("marks the badge partial while a cached durable count is waiting to refresh",
 const nightly = (id: number): Schemas["ActivityGroup"] => {
   const day = `2026-12-${id}`;
   return {
-    key: `night:${id}`, category: "nights", kind: "nightly", day, zone: "UTC", at: `${day}T09:00:00Z`,
+    key: `night:${id}`, category: "nights", kind: "nightly", needs_you: false, day, zone: "UTC", at: `${day}T09:00:00Z`,
     total: 1, active: 0, failed: 0, recovered: false, incident: null, job: null, integration: null,
     work_id: id, cost: null, unknown_charges: 0,
   };

@@ -1485,6 +1485,8 @@ describe("Jobs", () => {
     expect(row("A card that failed")).toHaveClass("fail");
     expect(within(row("A card that failed")).getByText("Deep card")).toBeInTheDocument();
     expect(row("A card that failed")).toHaveTextContent("no valid card");
+    expect(within(row("A card that failed")).getByRole("link", { name: "Needs you ›" })).toHaveAttribute("href", "/settings/needs");
+    expect(within(row("A running paper")).queryByText("Needs you ›")).toBeNull();
     expect(row("A processed paper")).toHaveTextContent("1 paper · $0.04 · 22 Oct, 09:00");
   });
 

@@ -17,7 +17,7 @@ export function jobActivity(read: () => Record<keyof Schemas["Jobs"], unknown[]>
     const jobs = read() as Schemas["Jobs"];
     return [...jobs.not_run, ...jobs.running, ...jobs.failed, ...jobs.done].map((job): Schemas["ActivityGroup"] => ({
       key: job.key, category: "jobs", kind: job.kind, day: job.at.slice(0, 10), zone: schedule.zone, at: job.at,
-      total: 0, active: 0, failed: 0, recovered: false, incident: null, job, integration: null,
+      total: 0, active: 0, failed: 0, recovered: false, incident: null, needs_you: job.key === card.key && job.state === "failed", job, integration: null,
       work_id: null, unknown_charges: 0, cost: job.cost ?? null,
     }));
   };
