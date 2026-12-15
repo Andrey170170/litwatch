@@ -1,16 +1,19 @@
 """Safe diagnostic text. Provider adapters first select the fields safe to disclose.
 
 Never try to guess the end of a secret in a truncated error, a nested repr or a traceback.
-Keep the context before the first private field, including retry and fallback markers.
+Keep operational markers. An account error can repeat a secret before its labelled field.
 """
 
 import re
 from typing import Any
 
 WITHHELD = "[private detail withheld]"
-_FIELD = (
+_ACCOUNT = (
     r"(?:user|account|org|organi[sz]ation|project|workspace)[ _-]?id|"
-    r"openai-(?:organization|project)|anthropic-workspace|"
+    r"openai-(?:organization|project)|anthropic-workspace"
+)
+_FIELD = (
+    rf"{_ACCOUNT}|"
     r"(?:proxy[ _-]?)?authorization|(?:x[ _-]?)?api[ _-]?key|"
     r"(?:access|refresh|auth|api|bearer|id)[ _-]?token|cookie|set-cookie"
 )
@@ -29,7 +32,7 @@ _PRIVATE = re.compile(
     | (?<=Error[ ]code:[ ][0-9]{{3}})[ ]-
     | \b(?:PermissionDenied|Authentication|NotFound|UnprocessableEntity
           |BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{{3}})
-    | \b(?:proj|org|acct)[_-][a-z0-9_-]{{5,}}
+    | \b(?:(?:proj|org)[_-][a-z0-9_-]{{5,}}|acct[_-][a-z0-9_-]+)
     | https?%(?:25)*3a%(?:25)*2f
     | (?:[?&]|%(?:25)*(?:3f|26))(?:x-amz-[\w-]+|x-goog-[\w-]+
           |{_FIELD}|signature|sig|token|key|secret|password|awsaccesskeyid)(?:=|%(?:25)*3d)
@@ -54,10 +57,15 @@ _CREDENTIAL = re.compile(
 )
 
 
+# Match cookie pairs, including quoted values and multiple cookies on one line.
+_COOKIE_PAIR = r"""[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])"""
+_COOKIE = re.compile(rf"(?i)\b(?:set-)?cookie[ \t]*:[ \t]*{_COOKIE_PAIR}(?:;[ \t]*{_COOKIE_PAIR})*")
+
+
 def model_note(text: str) -> str:
     """Keep public links and prose, including ordinary discussion of credentials."""
     text = _LINK.sub(lambda m: WITHHELD if _PRIVATE.search(m[0]) else m[0], text)
-    return _CREDENTIAL.sub(WITHHELD, text)
+    return _CREDENTIAL.sub(WITHHELD, _COOKIE.sub(WITHHELD, text))
 
 
 def deep_failure(text: str) -> str:
@@ -88,9 +96,22 @@ def diagnostic(text: str) -> str:
     if text.startswith("FindError: "):
         return "FindError: " + deep_failure(text.removeprefix("FindError: "))
     if match := _PRIVATE.search(text):
-        # An SDK body may repeat the private value in a message before its labelled field.
-        prefix = text[: match.start()].partition("{")[0]
-        return prefix + WITHHELD
+        # A provider can repeat the identifier before the labelled field. Retain
+        # only the outcome and status for these errors, even without a JSON body.
+        if re.search(rf"(?:\b|_)(?:provider:|account:|(?:{_ACCOUNT})\b)", text, re.I):
+            kind = re.match(
+                r"^(?:(?:provider|account|refused|timeout|invalid|serve stopped while it ran):"
+                r"|(?:classify|analyse|judge|check|area_check|field_grade|brief|writer)"
+                r" refused [1-5][0-9]{2}\b)",
+                text,
+            )
+            status = re.search(r"\b(?:HTTP |Error code: )([1-5][0-9]{2})\b", text[: match.start()])
+            return (
+                (kind[0] + " " if kind else "")
+                + (f"HTTP {status[1]} " if status else "")
+                + WITHHELD
+            )
+        return text[: match.start()].partition("{")[0] + WITHHELD
     return text
 
 

@@ -42,13 +42,14 @@ CHAT = {
 }
 
 
-def gateway(role: RoleConfig, client: SdkClient, record=None) -> Gateway:
+def gateway(role: RoleConfig, client: SdkClient, record=None, *, debug=False) -> Gateway:
     provider = AnthropicProvider if role.provider == "anthropic" else OpenRouterProvider
     return door(
         Models(classify=role),
         {role.provider: provider(client=client)},
         record,
         retry_delays=(0.0,),
+        debug=debug,
     )
 
 
@@ -197,3 +198,15 @@ async def test_a_malformed_choice_distribution_leaves_the_choice_without_a_proba
     )  # fmt: skip
     answer = await gateway(JEV, client).decide("classify", REQUEST)
     assert answer.value.choices["primary_class"] == Chosen(option="Circuits", probability=None)
+
+
+async def test_unexpected_reply_keys_are_not_validation_labels(conn: Session, journal):
+    reply = CHAT | {"unexpected-name": 0, "acct-7f92": "extra", "circuits": 1.1}
+    client = SdkClient(anthropic_message(json.dumps(reply)))
+    with pytest.raises(CallError) as caught:
+        await gateway(HAIKU, client, journal, debug=True).decide("classify", REQUEST)
+    [row] = await calls(conn)
+    assert caught.value.kind == "invalid"
+    assert row["error"] == str(caught.value)
+    assert "acct-7f92" not in str(row) and "unexpected-name" not in row["error"]
+    assert "circuits:" in row["error"] and "unexpected field:" in row["error"]

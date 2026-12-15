@@ -146,7 +146,12 @@ async def test_upgrade_scrubs_old_copies_without_changing_work_or_charges(
         "SELECT error,reply FROM inference_calls",
     ):
         assert SECRET not in str(await (await conn.execute(query)).fetchall())
-    [(_, body), (_, progress)] = await in_read(conn, work.results, item["id"])
+    body, progress = [
+        row["body"]
+        for row in await (
+            await conn.execute("SELECT body FROM work_results ORDER BY id")
+        ).fetchall()
+    ]
     assert SECRET not in str(progress)
     record = json.loads(progress["line"])
     assert record["reason"] == REASON and record["output"] == OUTPUT
@@ -481,7 +486,10 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     labelled = NOTE | {
         "note": f"Could not verify [OpenWebText](https://cdn.example/f?sig={SECRET}) for overlap."
     }
-    original = {"process_notes": [note, private, relative, credentials, labelled]}
+    cookie = NOTE | {
+        "note": f"Received Cookie: session={SECRET}; next=123. Ordinary cookies were disabled."
+    }
+    original = {"process_notes": [note, private, relative, credentials, labelled, cookie]}
     await in_write(
         conn,
         integrations.put_card,
@@ -515,6 +523,9 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     assert after["process_notes"][4]["note"] == (
         "Could not verify [OpenWebText]([private detail withheld]) for overlap."
     )
+    assert after["process_notes"][5]["note"] == (
+        "Received [private detail withheld]. Ordinary cookies were disabled."
+    )
 
 
 async def test_old_opaque_provider_errors_are_removed_without_a_label(conn: Session):
@@ -539,6 +550,8 @@ async def test_old_opaque_provider_errors_are_removed_without_a_label(conn: Sess
     "private",
     [
         "Authorization: Bearer " + SECRET,
+        "Cookie: session=" + SECRET,
+        'Set-Cookie: session="' + SECRET + '"; Path=/; HttpOnly',
         "https://host/to?next=%2Ffile%3Faccess_token%3D" + SECRET,
     ],
 )
@@ -556,3 +569,13 @@ async def test_private_note_spans_keep_the_rest_of_the_sentence(conn: Session, p
     assert old and old["card"] == after
     assert SECRET not in str(after)
     assert after["process_notes"][0]["note"].endswith(". The dataset remains unchecked.")
+
+
+@pytest.mark.parametrize("prefix", ["", "provider: HTTP 403 ", "account: ", "writer refused 403 "])
+async def test_provider_cannot_repeat_account_before_the_private_field(conn: Session, prefix):
+    error = f"{prefix}Service rejected {SECRET} (account_id: {SECRET})"
+    await conn.execute("INSERT INTO runs(kind,error) VALUES ('test',%s)", (error,))
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    row = await (await conn.execute("SELECT error FROM runs WHERE kind='test'")).fetchone()
+    assert row["error"] == stored(error) == prefix + "[private detail withheld]"

@@ -17,7 +17,7 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
         |(?<=response[ ]failed:[ ])\{
         |(?<=Error[ ]code:[ ][0-9]{3})[ ]-
         |\m(PermissionDenied|Authentication|NotFound|UnprocessableEntity|BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{3})
-        |\m(proj|org|acct)[_-][a-z0-9_-]{5,}
+        |\m((proj|org)[_-][a-z0-9_-]{5,}|acct[_-][a-z0-9_-]+)
         |https?%(25)*3a%(25)*2f
         |([?&]|%(25)*(3f|26))(x-amz-[\w-]+|x-goog-[\w-]+
           |(user|account|org|organi[sz]ation|project|workspace)[\s_-]?id
@@ -55,6 +55,15 @@ CREATE OR REPLACE FUNCTION pg_temp.safe_detail(s text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT CASE WHEN starts_with(s, 'FindError: ') THEN 'FindError: ' ||
             pg_temp.deep_failure(substr(s, length('FindError: ') + 1))
+        WHEN pos > 0 AND s ~* $re$(?x)(\m|_)(provider:|account:|
+              (user|account|org|organi[sz]ation|project|workspace)[\s_-]?id\M|
+              openai-(organization|project)\M|anthropic-workspace\M)$re$
+        THEN coalesce(substring(s FROM $re$(?x)^(
+                (?:provider|account|refused|timeout|invalid|serve[ ]stopped[ ]while[ ]it[ ]ran):
+                |(?:classify|analyse|judge|check|area_check|field_grade|brief|writer)
+                 [ ]refused[ ][1-5][0-9]{2}\M)$re$) || ' ', '')
+          || coalesce('HTTP ' || substring(left(s, pos - 1) FROM '\m(?:HTTP |Error code: )([1-5][0-9]{2})\M') || ' ', '')
+          || '[private detail withheld]'
         WHEN pos > 0 THEN split_part(left(s, pos - 1), '{', 1)
         || '[private detail withheld]' ELSE s END
     FROM (SELECT pg_temp.private_at(s) AS pos) p
@@ -162,6 +171,10 @@ BEGIN
                     WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP
                 message := replace(message, link, '[private detail withheld]');
             END LOOP;
+            message := regexp_replace(message, $re$(?ix)\m(?:set-)?cookie[ \t]*:[ \t]*
+                [^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)])
+                (?:;[ \t]*[^\s=;,:"]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^\s;,"]*)(?<![.!?)]))*
+                $re$, '[private detail withheld]', 'g');
             message := regexp_replace(message, $re$(?ix)\m
                 (?:(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+|
                 (?:x-|zotero-)?api[-_]key\s*[:=]\s*)[\w.+/~-]+=*(?<!\.)

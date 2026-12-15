@@ -410,4 +410,11 @@ debug setting or working-directory `.env`. Starting its workers can resume unfin
 and recover batches even with scheduling off. Leave that work untouched until a sanitized
 image is available. If an older writer ran, stop it, remove **only** version 65 from
 `schema_migrations` and run `litwatch db migrate` with P1 to scrub intervening writes.
-Check open work, charges, delivery cursors and access to diagnostics before starting `serve`.
+Before starting `serve`, check open work, charges, delivery cursors and access to diagnostics.
+
+Migration 0065 cannot change files already exported by an older CLI, including during rollback.
+`work follow` skips results already in a file. Check the JSONL outputs from `eval classify`,
+`eval briefs` and `eval ladders`, including custom `--out` paths and packed `.jsonl.gz` copies.
+Before restarting, isolate affected files from reporting and resume. Remove private detail from
+their `error` and `detail` fields before reuse. Preserve `work_result` IDs, answers, charges and
+the `.item` sidecars so recovery can recognize paid work.

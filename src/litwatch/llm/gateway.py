@@ -139,8 +139,16 @@ def _validate(request: Request, reply: Reply) -> Any:
     except json.JSONDecodeError:
         detail = "not JSON"
     except ValidationError as exc:
-        errors = [(".".join(map(str, e["loc"])) or "reply", e["msg"]) for e in exc.errors()]
-        said = "; ".join(f"{where}: {msg}" for where, msg in errors)
+        # For a forbidden extra, the location is a provider-chosen key.
+        errors = []
+        for error in exc.errors(include_input=False):
+            where = (
+                "unexpected field"
+                if error["type"] == "extra_forbidden"
+                else ".".join(map(str, error["loc"]))
+            )
+            errors.append(f"{where or 'reply'}: {error['msg']}")
+        said = "; ".join(errors)
         detail = f"{exc.error_count()} validation errors: {said}"
     raise CallError("invalid", detail, reply.usage)
 
