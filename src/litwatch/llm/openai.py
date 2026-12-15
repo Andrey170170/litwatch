@@ -17,6 +17,7 @@ from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
+from litwatch.llm import _sdk
 from litwatch.llm._sdk import billing, created_id, errors, label, service_tier
 from litwatch.llm._sdk import reason as failure_reason
 from litwatch.llm.batches import Answered, Staged
@@ -112,35 +113,38 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     tier = "batch" if batch else service_tier(body.get("service_tier"))
     u = body.get("usage")
     cost = None
-    cache_read = cache_write = reasoning = None
-    if u:
-        details = u.get("input_tokens_details") or {}
-        cache_read = details.get("cached_tokens", 0)
-        cache_write = details.get("cache_write_tokens", 0)
-        reasoning = (u.get("output_tokens_details") or {}).get("reasoning_tokens")
+    cache_read = cache_write = None
+    prompt = completion = 0
+    if u is not None:
+        u = _sdk.fields(u)
+        prompt = _sdk.tokens(u.get("input_tokens"))
+        completion = _sdk.tokens(u.get("output_tokens"))
+        details = _sdk.optional_fields(u.get("input_tokens_details"))
+        cache_read = _sdk.tokens(details.get("cached_tokens", 0))
+        cache_write = _sdk.tokens(details.get("cache_write_tokens", 0))
         if batch or tier == TIER:
-            cost = openai_cost(
-                served, u["input_tokens"], cache_read, cache_write, u["output_tokens"], batch=batch
-            )
+            cost = openai_cost(served, prompt, cache_read, cache_write, completion, batch=batch)
         else:
             log.warning("%s served at the %s tier, its cost is not recorded", model, tier)
     usage = Usage(
         model=model,
         via="openai",
         effort=role.effort if role else None,
-        prompt_tokens=u["input_tokens"] if u else 0,
-        completion_tokens=u["output_tokens"] if u else 0,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
         cost=cost,
         generation_id=label(body.get("id"), r"resp_[a-zA-Z0-9_-]+"),
         provider="openai",
         service_tier=tier,
         cached_tokens=cache_read,
         cache_write_tokens=cache_write,
-        reasoning_tokens=reasoning,
     )
+    if u is not None:
+        output = _sdk.optional_fields(u.get("output_tokens_details"), usage)
+        usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
     status = body.get("status")
     if status == "failed":
-        error = body.get("error") or {}
+        error = _sdk.optional_fields(body.get("error"), usage)
         if refused := _refusal(error, usage):
             return refused
         code = error.get("code")
@@ -149,18 +153,22 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
         raise ProviderError(f"response failed: {detail}", transient=transient, usage=usage)
     parts = [
         part
-        for item in body.get("output") or []
+        for item in _sdk.objects(body.get("output") or [], usage)
         if item.get("type") == "message"
-        for part in item.get("content") or []
+        for part in _sdk.objects(item.get("content"), usage)
     ]
-    text = "".join(p.get("text") or "" for p in parts if p.get("type") == "output_text")
-    if refusals := [p.get("refusal") or "" for p in parts if p.get("type") == "refusal"]:
+    text = "".join(
+        _sdk.string(p.get("text"), usage) for p in parts if p.get("type") == "output_text"
+    )
+    if refusals := [
+        _sdk.string(p.get("refusal"), usage) for p in parts if p.get("type") == "refusal"
+    ]:
         said = "\n\n".join(filter(None, (text, *refusals)))
         return Reply(
             diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
         )
     if status == "incomplete":
-        reason = (body.get("incomplete_details") or {}).get("reason")
+        reason = _sdk.optional_fields(body.get("incomplete_details"), usage).get("reason")
         if reason == "content_filter":
             return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
         return Reply(text, Stop.TRUNCATED, usage)
@@ -188,7 +196,7 @@ def _answer(line: dict[str, Any], batch_id: str, model: str) -> Answered:
     body = response.get("body") or {}
     if code == 200:
         try:
-            return reply_of(body, None, batch=True)
+            return reply_of(_sdk.fields(body), None, batch=True)
         except ProviderError as exc:
             return exc
     error = body.get("error") or line.get("error") or {}
@@ -223,7 +231,7 @@ class OpenAIProvider:
                 if (refused := _refusal(exc.body, usage)) is None:  # an answered error, not billed
                     raise
                 return refused
-        return reply_of(response.model_dump(), role)
+        return reply_of(_sdk.fields(response), role)
 
     # The Batch API (models.md, batches): `custom_id` is the gateway's request key.
 

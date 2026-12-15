@@ -432,3 +432,63 @@ async def test_a_prior_deep_provider_failure_is_summarized_with_its_copies(conn:
     ).fetchone()
     assert row["error"] == row["card"] == "Deep job failed"
     assert row["usage"]["list_cost"] == 0.42
+
+
+async def test_reuse_and_cleanup_keep_charges_but_drop_unsafe_sdk_labels(conn: Session, journal):
+    client = SdkClient(anthropic_message('{"yes": true, "why": "fine"}'))
+    original = await gateway(MODELS, client, journal=journal).ask("writer", REQUEST)
+    [row] = await calls(conn)
+    sdk_message = (
+        "account: PermissionDeniedError: Error code: 403 - Project proj_CANARY does not have access"
+    )
+    private = {
+        "provider": "org-canary",
+        "service_tier": "proj_canary",
+        "generation_id": "msg_user_canary",
+    }
+    await conn.execute("UPDATE inference_calls SET usage = usage || %s", (Jsonb(private),))
+    await conn.execute("UPDATE runs SET error = %s", (sdk_message,))
+    assert "CANARY" not in stored(sdk_message)
+    reused = await gateway(MODELS, client, journal=journal).ask("writer", REQUEST)
+    assert reused.usage.reused and reused.usage.source_call_id == row["id"]
+    assert "canary" not in reused.usage.model_dump_json()
+    assert reused.usage.original_cost == original.usage.cost
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    [updated] = await calls(conn)
+    assert "canary" not in str(updated["usage"])
+    assert updated["usage"]["cost"] == original.usage.cost
+    assert updated["usage"]["model"] == original.usage.model
+    for r in await (await conn.execute("SELECT error FROM runs")).fetchall():
+        assert (
+            r["error"].startswith("account:") and "403" in r["error"] and "CANARY" not in r["error"]
+        )
+
+
+async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: Session):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    url = "https://host.example/to?url=https%3A%2F%2Fstore.example%2Ffile%3Fsig%3D" + SECRET
+    note = NOTE | {"note": "The gated dataset needs an access token: not checked.", "url": url}
+    original = {"process_notes": [note]}
+    await in_write(
+        conn,
+        integrations.put_card,
+        P.id,
+        original,
+        "writer",
+        {},
+        revision=1,
+        version=1,
+        source="latex",
+        pass_id=None,
+    )
+    new = (await (await conn.execute("SELECT card FROM deep_cards")).fetchone())["card"]
+    await conn.execute("UPDATE deep_cards SET card = %s", (Jsonb(original),))
+    old = await in_read(conn, integrations.card, P.id)
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    after = (await (await conn.execute("SELECT card FROM deep_cards")).fetchone())["card"]
+    assert old and old["card"] == new == after
+    assert SECRET not in str(after)
+    assert after["process_notes"][0]["note"] == note["note"]
+    assert "url" not in after["process_notes"][0]

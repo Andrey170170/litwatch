@@ -14,7 +14,11 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
         |\mbearer\s+\S
         |\msk-[\w-]{8,}
         |\m[a-z][a-z0-9+.-]*://[^\s/]*@
-        |[?&](x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)=
+        |(?<=Error[ ]code:[ ][0-9]{3})[ ]-
+        |\m(PermissionDenied|Authentication|NotFound|UnprocessableEntity|BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{3})
+        |\m(proj|org|acct)[_-][a-z0-9_-]{5,}
+        |https?%(25)*3a%(25)*2f
+        |([?&]|%(25)*(3f|26))(x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)(=|%(25)*3d)
     $re$)
 $$;
 
@@ -134,16 +138,43 @@ BEGIN
                 n := jsonb_set(n, '{note}', to_jsonb(split_part(message, stopped || ':', 1)
                     || stopped || '.'));
             END IF;
+            IF pg_temp.private_detail(n->>'note') THEN
+                n := jsonb_set(n, '{note}', to_jsonb(pg_temp.safe_detail(n->>'note')));
+            END IF;
         END IF;
         IF pg_temp.private_detail(n->>'url') THEN n := n - 'url'; END IF;
-        kept := kept || jsonb_build_array(pg_temp.safe_result(n));
+        kept := kept || jsonb_build_array(n);
     END LOOP;
     RETURN kept;
 END
 $$;
 
-UPDATE inference_calls SET error = pg_temp.safe_detail(error), reply = pg_temp.safe_detail(reply)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply);
+-- Old usage labels were copied from the provider. Keep all numerical fields, configured
+-- model identity, routing and reuse links. Match the SDK label policy on replay.
+CREATE OR REPLACE FUNCTION pg_temp.safe_usage(u jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+    k text;
+    v text;
+BEGIN
+    FOREACH k IN ARRAY ARRAY['generation_id','provider','service_tier'] LOOP
+        v := u->>k;
+        IF v IS NULL THEN CONTINUE; END IF;
+        IF length(v) > 128
+           OR v ~* '(^|[_. /:-])(user|acct|account|org|organi[sz]ation|proj(ect)?|workspace|tenant|key|sk|token|bearer|secret)(id)?([_. /:-]|$)'
+           OR (k = 'generation_id' AND v !~ '^(msg_|resp_|gen-)[a-zA-Z0-9_-]+$')
+           OR (k = 'provider' AND v !~ '^[A-Za-z0-9][a-zA-Z0-9_./-]*( [A-Z0-9][a-zA-Z0-9_./-]*)*( \([a-zA-Z0-9_.-]+\))?$')
+           OR (k = 'service_tier' AND v NOT IN ('auto','default','flex','scale','priority','fast','ultrafast','standard','batch'))
+        THEN u := u - k; END IF;
+    END LOOP;
+    RETURN u;
+END
+$$;
+
+UPDATE inference_calls SET error = pg_temp.safe_detail(error), reply = pg_temp.safe_detail(reply),
+    usage = pg_temp.safe_usage(usage)
+WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply)
+    OR usage IS DISTINCT FROM pg_temp.safe_usage(usage);
 UPDATE provider_observations SET account_error = pg_temp.safe_detail(account_error)
 WHERE pg_temp.private_detail(account_error);
 UPDATE work_items SET error = pg_temp.safe_detail(error), result = pg_temp.safe_completion(result)

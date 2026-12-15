@@ -503,10 +503,10 @@ async def test_a_dead_runs_batch_refused_for_the_account_fails_the_provider_with
     if refused == "the read":
 
         async def unauthorized(batch_id):
-            raise ProviderError("AuthenticationError: invalid x-api-key", account=True)
+            raise ProviderError("AuthenticationError (HTTP 401)", account=True)
 
         monkeypatch.setattr(anthropic, "status", unauthorized)
-        said = "account: AuthenticationError: invalid x-api-key"
+        said = "account: AuthenticationError (HTTP 401)"
     else:
         anthropic.end("msgbatch_1")
         said = "account: authentication_error in batch"
@@ -713,6 +713,19 @@ async def test_anthropic_batch_usage_and_price_warnings_do_not_repeat_account_la
     reply = (await provider.results(batch))["key"]
     assert isinstance(reply, Reply) and reply.usage.cost is None
     assert "canary" not in repr(reply.usage) + caplog.text
+
+
+async def test_an_unreadable_message_is_a_billed_failure_only_for_its_batch_entry():
+    message = anthropic_message(["private-account"])
+    message.model = "claude-haiku-5-5"
+    batches = Batches(message)
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    batch = await provider.submit([("key", BRIEF, ask(1))], Staged())
+    results = await provider.results(batch)
+    error = results["key"]
+    assert isinstance(error, ProviderError) and str(error) == "unreadable reply"
+    assert error.usage is not None and error.usage.cost == pytest.approx(0.000085)
+    assert results["expired"] is None
 
 
 # -- the journal -----------------------------------------------------------------------------------
@@ -1811,10 +1824,17 @@ async def test_an_anthropic_batch_that_may_not_have_been_made_sends_its_calls_no
     await gw.close()
 
 
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (openai_body(status="failed", error=FAILED), "provider: response failed"),
+        (openai_body() | {"output": ["private-account"]}, "provider: unreadable reply"),
+    ],
+)
 async def test_an_openai_batch_line_billed_and_failed_is_settled_on_its_row_and_asked_again(
-    conn: Session, db
+    conn: Session, db, body, error
 ):
-    client = OpenAIBatches(lambda body: openai_body(status="failed", error=FAILED))
+    client = OpenAIBatches(lambda request: body)
     client.responses = SimpleNamespace(create=SdkClient(openai_response(GOOD)).responses.create)
     gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
@@ -1823,7 +1843,7 @@ async def test_an_openai_batch_line_billed_and_failed_is_settled_on_its_row_and_
     assert (await asked).value.yes
     batched, normal = await calls(conn)
     assert (batched["batch_id"], batched["cost"]) == ("batch_1", pytest.approx(SOL_BATCHED))
-    assert batched["error"].startswith("provider: response failed")
+    assert batched["error"].startswith(error)
     assert (normal["batch_id"], normal["error"], normal["answered"]) == (None, None, True)
     assert normal["cost"] == pytest.approx(2 * SOL_BATCHED)  # the normal call's full price
     assert await configured(conn) == [("gpt-6.2-sol", "high")] * 2  # as configured, both
@@ -2095,7 +2115,7 @@ async def test_a_batch_refused_for_the_account_as_it_is_made_is_observed_with_it
 
     async def refused(requests, staged):
         await staged(None)
-        raise ProviderError("AuthenticationError: invalid x-api-key", account=True)
+        raise ProviderError("AuthenticationError (HTTP 401)", account=True)
 
     monkeypatch.setattr(anthropic, "submit", refused)
     tally = calls_store.tally
@@ -2110,8 +2130,8 @@ async def test_a_batch_refused_for_the_account_as_it_is_made_is_observed_with_it
         await gw.ask("brief", ask(1))
     assert found.value.kind == "account"
     seen = (await in_read(conn, calls_store.observations))["anthropic"]
-    assert "invalid x-api-key" in seen["account_error"]
-    assert (await calls(conn))[1]["error"] == "account: AuthenticationError: invalid x-api-key"
+    assert "AuthenticationError (HTTP 401)" in seen["account_error"]
+    assert (await calls(conn))[1]["error"] == "account: AuthenticationError (HTTP 401)"
     await gw.close()
 
 

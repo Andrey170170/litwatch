@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import traceback
 from copy import copy
 from datetime import UTC, datetime
 
@@ -17,9 +18,20 @@ from litwatch.core.privacy import diagnostic, fields
 LEVELS = {"WARNING": "warn", "CRITICAL": "error"}
 
 
+def _diagnostic(text: str, record: logging.LogRecord) -> str:
+    safe = diagnostic(text)
+    if safe != text and record.exc_info and (exc := record.exc_info[1]) is not None:
+        # A source line or cause can cut off the traceback before the final exception.
+        # Recover only that exception, sanitizing its entire message and notes together.
+        summary = diagnostic("".join(traceback.format_exception_only(exc)).rstrip("\n"))
+        if not safe.endswith(summary):
+            return f"{safe}\n{summary}"
+    return safe
+
+
 class TextFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return diagnostic(super().format(record))
+        return _diagnostic(super().format(record), record)
 
 
 class JsonFormatter(logging.Formatter):
@@ -31,9 +43,10 @@ class JsonFormatter(logging.Formatter):
             "component": record.name,
         }
         line |= getattr(record, "fields", {})
+        line = fields(line)
         if record.exc_info:
-            line["error"] = self.formatException(record.exc_info)
-        return json.dumps(fields(line), ensure_ascii=False)
+            line["error"] = _diagnostic(self.formatException(record.exc_info), record)
+        return json.dumps(line, ensure_ascii=False)
 
 
 def _operational(record: logging.LogRecord) -> bool | logging.LogRecord:

@@ -9,6 +9,7 @@ from anthropic import AsyncAnthropic, transform_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
+from litwatch.llm import _sdk
 from litwatch.llm._sdk import created_id, errors, label, service_tier
 from litwatch.llm.batches import Staged
 from litwatch.llm.prices import anthropic_cost
@@ -53,34 +54,36 @@ def messages_request(role: RoleConfig, request: Request) -> dict[str, Any]:
 def reply_of(message: Any, role: RoleConfig | None, *, batch: bool = False) -> Reply:
     """The reply of a message, priced at the batch rate for an answer from a batch. Without the
     role (an answer of a batch no call awaits) the model is the message's and the effort unknown."""
-    model = role.model if role else label(message.model, r"claude-[a-z0-9.-]+") or "unknown"
-    u = message.usage
-    cache_read = u.cache_read_input_tokens or 0
-    cache_write = u.cache_creation_input_tokens or 0
+    body = _sdk.fields(message)
+    model = role.model if role else label(body.get("model"), r"claude-[a-z0-9.-]+") or "unknown"
+    u = _sdk.fields(body.get("usage"))
+    fresh = _sdk.tokens(u.get("input_tokens"))
+    output = _sdk.tokens(u.get("output_tokens"))
+    cache_read = _sdk.optional_tokens(u.get("cache_read_input_tokens")) or 0
+    cache_write = _sdk.optional_tokens(u.get("cache_creation_input_tokens")) or 0
     usage = Usage(
         model=model,
         via="anthropic",
         effort=role.effort if role else None,
-        prompt_tokens=u.input_tokens + cache_read + cache_write,
-        completion_tokens=u.output_tokens,
-        cost=anthropic_cost(
-            model, u.input_tokens, cache_read, cache_write, u.output_tokens, batch=batch
-        ),
-        generation_id=label(message.id, r"msg_[a-zA-Z0-9_-]+"),
+        prompt_tokens=fresh + cache_read + cache_write,
+        completion_tokens=output,
+        cost=anthropic_cost(model, fresh, cache_read, cache_write, output, batch=batch),
+        generation_id=label(body.get("id"), r"msg_[a-zA-Z0-9_-]+"),
         provider="anthropic",
-        service_tier="batch" if batch else service_tier(getattr(u, "service_tier", None)),
+        service_tier="batch" if batch else service_tier(u.get("service_tier")),
         cached_tokens=cache_read,
         cache_write_tokens=cache_write,
     )
-    text = "".join(b.text for b in message.content if b.type == "text")
-    if message.stop_reason == "refusal":
-        details = getattr(message, "stop_details", None)
-        category = getattr(details, "category", None)
+    content = _sdk.objects(body.get("content"), usage)
+    text = "".join(_sdk.string(b.get("text"), usage) for b in content if b.get("type") == "text")
+    if body.get("stop_reason") == "refusal":
+        details = _sdk.optional_fields(body.get("stop_details"), usage)
+        category = details.get("category")
         if isinstance(category, str):
             category = category.replace("\x00", "")
         refusal = category if category in REFUSALS else "unspecified"
         return Reply(diagnostic(text), Stop.REFUSED, usage, refusal=refusal)
-    stop = Stop.TRUNCATED if message.stop_reason == "max_tokens" else Stop.COMPLETE
+    stop = Stop.TRUNCATED if body.get("stop_reason") == "max_tokens" else Stop.COMPLETE
     return Reply(text, stop, usage)
 
 
@@ -141,7 +144,10 @@ class AnthropicProvider:
             async for line in await self.client.messages.batches.results(batch_id):
                 result = line.result
                 if result.type == "succeeded":
-                    found[line.custom_id] = reply_of(result.message, None, batch=True)
+                    try:
+                        found[line.custom_id] = reply_of(result.message, None, batch=True)
+                    except ProviderError as exc:
+                        found[line.custom_id] = exc
                 elif (
                     result.type == "errored" and (kind := result.error.error.type) in BATCH_ACCOUNT
                 ):

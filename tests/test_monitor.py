@@ -21,7 +21,9 @@ from litwatch.store import papers as papers_store
 from litwatch.store.calls import CallJournal
 from tests import settling
 from tests.conftest import FAITH, INTERP, TREE, AppClient, lease_lapses, paper, started
+from tests.deep_service import make
 from tests.fakes import ScriptedProvider, door
+from tests.fakes_http import FakeDeep
 from tests.sessions import Session, in_read, in_write
 
 STOPPED = {
@@ -64,6 +66,25 @@ def sample(text: str, name: str, job: str = "litwatch/nightly") -> float | None:
 
 def component(document: dict, id_: str) -> dict:
     return next(c for c in document["components"] if c["id"] == id_)
+
+
+@pytest.mark.parametrize(
+    ("state", "reported"),
+    [("error", "error"), ("private-canary", "not reported")],
+)
+async def test_deep_sign_in_withholds_oauth_errors(conn: Session, state, reported):
+    deep = FakeDeep({})
+    deep.auth = {"state": state, "detail": "OAuth refresh failed for private-canary"}
+    dsn = f"{conn.test_dsn}?options=-csearch_path%3D{conn.test_schema}"
+    app = create_app(dsn, "t0ken", integrations=[make(deep)])
+    async with AppClient(create_monitor(app), of=app, base_url="http://m") as http:
+        status = await http.get("/status")
+        text = (await http.get("/metrics")).text
+    assert "private-canary" not in status.text + text
+    signin = component(status.json(), "deep")
+    assert signin["status"] == "degraded"
+    assert signin["reason"] == f"sign-in {reported}; expected ok"
+    assert parsed(text)[("litwatch_up", (("dependency", "deep"),))] == 1
 
 
 async def test_a_finished_nightly_is_measured_from_its_record(conn: Session, monitor):
@@ -342,7 +363,7 @@ def answer(role: RoleConfig, request: Request) -> str | Reply | ProviderError:
     usage = Usage(model=role.model, via=role.provider, cost=0.001)
     match request.user:
         case "revoked":
-            return ProviderError("AuthenticationError: invalid x-api-key", account=True)
+            return ProviderError("AuthenticationError (HTTP 401): invalid API key", account=True)
         case "down":
             return ProviderError("InternalServerError: 503", transient=True)
         case "slow":
@@ -361,12 +382,20 @@ def gateway(gate, run: int) -> Gateway:
     return door(models, providers, CallJournal(gate, run), retry_delays=(0.0,))
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        "account: user_id=private-canary",
+        "account: PermissionDeniedError: Error code: 403 - Project proj_private-canary denied",
+    ],
+)
 async def test_status_does_not_echo_an_account_error_written_by_an_older_image(
-    conn: Session, monitor
+    conn: Session, monitor, error
 ):
     await conn.execute(
         "INSERT INTO provider_observations(provider,account_error,account_error_at) "
-        "VALUES ('openrouter','account: user_id=private-canary',now())"
+        "VALUES ('openrouter',%s,now())",
+        (error,),
     )
     status = await monitor.get("/status")
     assert component(status.json(), "provider-openrouter")["status"] == "degraded"
@@ -388,7 +417,9 @@ async def test_an_account_error_fails_its_provider_until_its_next_reply(
     assert found.value.kind == "account"
     failed = await anthropic()
     assert failed["status"] == "degraded"
-    assert failed["reason"].startswith("account: AuthenticationError: invalid x-api-key at ")
+    assert failed["reason"].startswith(
+        "account: AuthenticationError (HTTP 401): invalid API key at "
+    )
     assert failed["reason"].endswith(", no reply since; expected a reply after it")
     # An answer from the journal is not the provider's reply; the other provider's is not either.
     await gw.ask("analyse", question("fine"))

@@ -516,11 +516,16 @@ def _deep(f: Facts) -> list[str]:
     """Why the Deep service is failed, but for not answering: its sign-in when it answered, a
     service failure litwatch saw with no card made since."""
     reasons = []
-    signin = f.signin
-    if signin is not None and signin.get("state") != "ok":
-        said = signin.get("state") or "not reported"
-        detail = f" ({signin['detail']})" if signin.get("detail") else ""
-        reasons.append(f"sign-in {said}{detail}; expected ok")
+    # Deep's auth.detail can be a raw OAuth exception. Only the missing state has fixed guidance.
+    match f.signin:
+        case None | {"state": "ok"}:
+            pass
+        case {"state": "missing"}:
+            reasons.append("sign-in missing (no credential stored; run `login`); expected ok")
+        case {"state": "error"}:
+            reasons.append("sign-in error; expected ok")
+        case _:
+            reasons.append("sign-in not reported; expected ok")
     if failure := f.deep_failure:
         said = f": {failure['error']}" if failure["error"] else ""
         reasons.append(

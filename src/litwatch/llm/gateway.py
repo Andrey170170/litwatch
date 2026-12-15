@@ -1073,6 +1073,23 @@ def _me() -> int | None:
     return work.item.id if work else None
 
 
+def _recorded_usage(record: dict[str, Any]) -> Usage:
+    """An older writer may have trusted labels from the provider. Keep the accounting."""
+    from litwatch.llm._sdk import label, service_tier  # noqa: PLC0415
+    from litwatch.llm.openrouter import PROVIDER  # noqa: PLC0415
+
+    return Usage.model_validate(
+        record
+        | {
+            "generation_id": label(
+                record.get("generation_id"), r"(?:msg_|resp_|gen-)[a-zA-Z0-9_-]+"
+            ),
+            "provider": label(record.get("provider"), PROVIDER),
+            "service_tier": service_tier(record.get("service_tier")),
+        }
+    )
+
+
 def _first_saved(
     found: Mapping[str, Found], keyed: list[tuple[RoleConfig, str]], request: Request
 ) -> Answer[Any] | None:
@@ -1081,7 +1098,7 @@ def _first_saved(
     for role, key in keyed:
         if (saved := found.get(key)) is None or (hit := saved.cached) is None:
             continue
-        original = Usage.model_validate(hit["usage"])
+        original = _recorded_usage(hit["usage"])
         usage = original.model_copy(
             update={
                 "cost": 0.0,
@@ -1097,7 +1114,7 @@ def _first_saved(
 def _stopped(row: dict[str, Any]) -> Reply:
     """The refusal or truncation a batch gave the call on `row`, given again at no cost, on
     that row."""
-    original = Usage.model_validate(row["usage"])
+    original = _recorded_usage(row["usage"])
     usage = original.model_copy(
         update={
             "cost": 0.0,

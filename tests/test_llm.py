@@ -296,6 +296,56 @@ async def test_an_unreadable_success_keeps_the_charge_unknown_and_the_reservatio
     assert room.in_flight == 0 and room.spent == row["reserved"] > 0
 
 
+@pytest.mark.parametrize(
+    ("role", "body", "cost"),
+    [
+        (
+            SOL,
+            openai_body() | {"usage": {"input_tokens": "private-account", "output_tokens": 1}},
+            None,
+        ),
+        (HAIKU, {"usage": {"input_tokens": "private-account", "output_tokens": 1}}, None),
+        (MUSE, {"usage": {"cost": "private-account"}}, None),
+        (SOL, openai_body() | {"output": ["private-account"]}, 0.0043),
+        (
+            HAIKU,
+            {
+                "id": "msg_1",
+                "usage": {"input_tokens": 400, "output_tokens": 200},
+                "content": [{"type": "text", "text": ["private-account"]}],
+            },
+            0.00014,
+        ),
+        (
+            MUSE,
+            {"usage": {"cost": 0.0021}, "choices": [{"message": {"content": ["private-account"]}}]},
+            0.0021,
+        ),
+    ],
+)
+async def test_a_permissively_parsed_reply_keeps_only_the_known_charge(
+    conn: Session, journal, role, body, cost, recwarn
+):
+    sdk = anthropic if role == HAIKU else openai
+    client = anthropic.AsyncAnthropic if role == HAIKU else openai.AsyncOpenAI
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=body))
+    async with client(
+        api_key="k", max_retries=0, http_client=sdk.DefaultAsyncHttpxClient(transport=transport)
+    ) as api:
+        gw = gateway(Models(brief=role), journal=journal, debug=True, **{role.provider: api})
+        with pytest.raises(CallError, match="provider: unreadable reply") as caught:
+            await gw.ask("brief", REQUEST)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ProviderError) and cause.unanswered
+    assert cause.__cause__ is None and cause.__context__ is None
+    (row,) = await calls(conn)
+    assert row["error"] == "provider: unreadable reply"
+    assert (row["responded_at"] is None) == (cost is None)
+    assert row["usage"]["cost"] == (pytest.approx(cost) if cost is not None else None)
+    assert row["reply"] is None and "private-account" not in repr(row)
+    assert all("private-account" not in str(w.message) for w in recwarn)
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 async def test_a_5xx_may_have_been_billed_so_its_reservation_is_kept_and_its_row_stays_its_own(
     conn: Session, journal, provider
@@ -427,7 +477,7 @@ async def test_a_briefly_absent_provider_is_tried_again_and_a_timeout_is_not():
     assert len(timing_out.calls) == 1
 
     def broken(role, request):
-        raise ProviderError("BadRequestError: no")
+        raise ProviderError("BadRequestError (HTTP 400)")
 
     with pytest.raises(CallError, match="provider: BadRequestError"):
         await door(MODELS, {"anthropic": ScriptedProvider("anthropic", broken)}).ask(

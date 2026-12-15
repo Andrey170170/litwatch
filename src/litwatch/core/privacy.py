@@ -25,7 +25,13 @@ _PRIVATE = re.compile(
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
     | \b[a-z][a-z0-9+.-]*://[^\s/]*@
-    | [?&](?:x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)=
+    | (?<=Error[ ]code:[ ][0-9]{{3}})[ ]-
+    | \b(?:PermissionDenied|Authentication|NotFound|UnprocessableEntity
+          |BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{{3}})
+    | \b(?:proj|org|acct)[_-][a-z0-9_-]{{5,}}
+    | https?%(?:25)*3a%(?:25)*2f
+    | (?:[?&]|%(?:25)*(?:3f|26))(?:x-amz-[\w-]+|x-goog-[\w-]+
+          |signature|sig|token|key|awsaccesskeyid)(?:=|%(?:25)*3d)
     """
 )
 

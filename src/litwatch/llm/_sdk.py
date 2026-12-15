@@ -6,13 +6,14 @@ import contextlib
 import json
 import re
 from collections.abc import Generator
+from typing import Any
 
 import anthropic
 import httpx2
 import openai
 
 from litwatch.core.privacy import diagnostic
-from litwatch.llm.types import ACCOUNT_STATUSES, ProviderError
+from litwatch.llm.types import ACCOUNT_STATUSES, ProviderError, Usage
 
 # OpenAI's 429 can mean that the account has used up its credit, spend or usage limit.
 BILLING = frozenset(
@@ -50,6 +51,49 @@ def label(value: object, pattern: str) -> str | None:
 
 def service_tier(value: object) -> str | None:
     return label(value, "auto|default|flex|scale|priority|fast|ultrafast|standard|batch")
+
+
+def unreadable(usage: Usage | None = None) -> ProviderError:
+    """A successful HTTP call may be billed even when its reply cannot be read."""
+    return ProviderError("unreadable reply", unanswered=True, usage=usage)
+
+
+def fields(value: Any, usage: Usage | None = None) -> dict[str, Any]:
+    """Read an object from JSON or a permissively parsed SDK reply. Serializer warnings
+    can quote the provider's input. Check the fields we consume ourselves."""
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump(warnings=False)
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    raise unreadable(usage)
+
+
+def optional_fields(value: Any, usage: Usage | None = None) -> dict[str, Any]:
+    return {} if value is None else fields(value, usage)
+
+
+def tokens(value: object, usage: Usage | None = None) -> int:
+    if type(value) is int and 0 <= value < 2**63:
+        return value
+    raise unreadable(usage)
+
+
+def optional_tokens(value: object, usage: Usage | None = None) -> int | None:
+    return None if value is None else tokens(value, usage)
+
+
+def objects(value: Any, usage: Usage) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise unreadable(usage)
+    return [fields(item, usage) for item in value]
+
+
+def string(value: object, usage: Usage) -> str:
+    if not isinstance(value, str):
+        raise unreadable(usage)
+    return value
 
 
 def created_id(response: object) -> str:

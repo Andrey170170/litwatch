@@ -10,6 +10,7 @@ no reasoning tokens, which is why the lists exist.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import openai
@@ -18,6 +19,7 @@ from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
 from litwatch.core.privacy import diagnostic
+from litwatch.llm import _sdk
 from litwatch.llm._sdk import errors, label, service_tier
 from litwatch.llm.types import (
     Choice,
@@ -119,10 +121,31 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _usage(raw: dict[str, Any], values: dict[str, Any], role: RoleConfig) -> Usage:
+    """OpenRouter reports the price independently. Keep it even if a count is unreadable."""
+    cost = values.get("cost")
+    if cost is not None:
+        try:
+            amount = float(cost)
+        except (TypeError, ValueError, OverflowError):
+            amount = math.nan
+        if isinstance(cost, bool) or not 0 <= amount < math.inf:
+            raise _sdk.unreadable()
+        cost = amount
+    return Usage(
+        model=role.model,
+        via="openrouter",
+        effort=role.effort,
+        cost=cost,
+        generation_id=label(raw.get("id"), GENERATION),
+        provider=label(raw.get("provider"), PROVIDER),
+    )
+
+
 def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Reply:
     """The answers as the JSON a chat model gives for the same request. An answer that is
     missing or of the wrong type is left out, so the gateway rejects the reply as invalid."""
-    raw = _mapping(raw)
+    raw = _sdk.fields(raw)
     answers = _mapping(raw.get("answers"))
     out: dict[str, Any] = {}
     for q in request.questions:
@@ -136,16 +159,10 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
             known = isinstance(option, str)
             probability = probabilities.get(option, a.get("confidence")) if known else None
             out[q.name] = {"option": option, "probability": probability}
-    values = _mapping(raw.get("usage"))
-    usage = Usage(
-        model=role.model,
-        via="openrouter",
-        prompt_tokens=values.get("input_tokens") or 0,
-        completion_tokens=values.get("output_tokens") or 0,
-        cost=values.get("cost"),
-        generation_id=label(raw.get("id"), GENERATION),
-        provider=label(raw.get("provider"), PROVIDER),
-    )
+    values = _sdk.optional_fields(raw.get("usage"))
+    usage = _usage(raw, values, role)
+    usage.prompt_tokens = _sdk.optional_tokens(values.get("input_tokens"), usage) or 0
+    usage.completion_tokens = _sdk.optional_tokens(values.get("output_tokens"), usage) or 0
     # Retain malformed answers for diagnosis without copying the provider's whole envelope.
     labels = {
         "id": usage.generation_id,
@@ -156,52 +173,45 @@ def decision_reply(raw: Any, request: DecisionRequest, role: RoleConfig) -> Repl
     if "answers" in raw:
         sent["answers"] = raw["answers"]
     if "usage" in raw:
-        sent["usage"] = {
-            k: values[k] for k in ("input_tokens", "output_tokens", "cost") if k in values
-        }
+        sent["usage"] = {k: values[k] for k in ("input_tokens", "output_tokens") if k in values}
+        if "cost" in values:
+            sent["usage"]["cost"] = usage.cost
     return Reply(json.dumps(out), Stop.COMPLETE, usage, raw=diagnostic(json.dumps(sent)))
-
-
-def _dict(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, dict):
-        return value
-    return value.model_dump() if hasattr(value, "model_dump") else vars(value)
 
 
 def reply_of(completion: Any, role: RoleConfig) -> Reply:
     """Keep provider-reported billing and cache details, including missing values."""
-    raw = _dict(completion)
-    values = _dict(completion.usage)
-    values = {**(values.get("model_extra") or {}), **values}
-    prompt = _dict(values.get("prompt_tokens_details"))
-    output = _dict(values.get("completion_tokens_details"))
-    usage = Usage(
-        model=role.model,
-        via="openrouter",
-        effort=role.effort,
-        prompt_tokens=values.get("prompt_tokens") or 0,
-        completion_tokens=values.get("completion_tokens") or 0,
-        cost=values.get("cost"),
-        generation_id=label(raw.get("id"), GENERATION),
-        provider=label(raw.get("provider"), PROVIDER),
-        service_tier=service_tier(raw.get("service_tier")),
-        cached_tokens=prompt.get("cached_tokens"),
-        cache_write_tokens=prompt.get("cache_write_tokens"),
-        reasoning_tokens=output.get("reasoning_tokens"),
-    )
-    choices = getattr(completion, "choices", None)
+    raw = _sdk.fields(completion)
+    values = _sdk.optional_fields(raw.get("usage"))
+    values = {**_mapping(values.get("model_extra")), **values}
+    usage = _usage(raw, values, role)
+    prompt = _sdk.optional_fields(values.get("prompt_tokens_details"), usage)
+    output = _sdk.optional_fields(values.get("completion_tokens_details"), usage)
+    usage.prompt_tokens = _sdk.optional_tokens(values.get("prompt_tokens"), usage) or 0
+    usage.completion_tokens = _sdk.optional_tokens(values.get("completion_tokens"), usage) or 0
+    usage.service_tier = service_tier(raw.get("service_tier"))
+    usage.cached_tokens = _sdk.optional_tokens(prompt.get("cached_tokens"), usage)
+    usage.cache_write_tokens = _sdk.optional_tokens(prompt.get("cache_write_tokens"), usage)
+    usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
+    choices = raw.get("choices")
     if not choices:
         raise ProviderError("the completion has no choices", transient=True, usage=usage)
-    choice = choices[0]
-    text = choice.message.content or ""
-    if said := getattr(choice.message, "refusal", None):
+    if not isinstance(choices, list):
+        raise _sdk.unreadable(usage)
+    choice = _sdk.fields(choices[0], usage)
+    message = _sdk.fields(choice.get("message"), usage)
+    text = message.get("content")
+    if text is None:
+        text = ""
+    said = message.get("refusal")
+    if not isinstance(text, str) or (said is not None and not isinstance(said, str)):
+        raise _sdk.unreadable(usage)
+    if said:
         said = "\n\n".join(filter(None, (text, said)))
         return Reply(
             diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
         )
-    finish = getattr(choice, "finish_reason", None)
+    finish = choice.get("finish_reason")
     if finish == "content_filter":
         return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
     return Reply(text, Stop.TRUNCATED if finish == "length" else Stop.COMPLETE, usage)

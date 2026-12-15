@@ -269,7 +269,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   reason a call missed batching. Follow a reused answer to its original send. An unknown charge remains
   unknown. Count `ping` charges in actual spend and exclude them from role-cost estimates. If a role has
   only comparable batch history, convert its mean to normal prices with the applicable provider discount.
-  Keep the estimate distinct from a hard ceiling.
+  Keep the estimate distinct from a hard ceiling. In P4, separate request and reply content from transport
+  metadata before redaction. Test that paper prose about tokens survives alongside a removed credential.
+  P1's fallback for a truncated error string can discard the rest of a prompt.
 - **Evaluation files** retain usable default inputs and the labels shipped for Run replay. Keep historical
   runs separately readable. Point each run and report pair at the same untracked output location, including
   ladders. A fresh run must never inherit archived progress or spending.
@@ -390,12 +392,17 @@ measurements. CI enforcement follows in P10.
 
 Migration 0065 removes private detail from earlier errors, failed captures, command output,
 intake reports and Deep diagnostics. It preserves the schema, unsettled work, charges,
-validated evaluation outputs, cards apart from private process notes and the refusal markers used
+validated evaluation outputs, card content and the refusal markers used
 by recovery. Deep review failures keep the outcome and the draft it applies to. The underlying
-exception is omitted from process notes and trace events. Redaction is permanent in the database.
+exception is omitted from service notes and trace events. Model notes retain their prose.
+Private links are removed from either kind of note. Redaction is permanent in the database.
 Earlier backups are unchanged. Stop `serve` before switching images. Keep the verified P1
-image as the rollback target for later stages. If an emergency return to pre-P1 is necessary,
-disable debug and avoid provider calls there. The older writer can disclose account data again.
-Before resuming P1, stop the older service, remove **only** version 65 from `schema_migrations`
-and run `litwatch db migrate` with P1 to scrub intervening writes. Check the open work, charges,
-delivery cursors and access to diagnostics before starting `serve`.
+image as the rollback target for later stages.
+
+For an emergency rollback across P1 itself, leave `serve` stopped. The older image can inspect
+the schema offline with database access alone. Supply no provider credentials, integrations,
+debug setting or working-directory `.env`. Starting its workers can resume unfinished nightlies
+and recover batches even with scheduling off. Leave that work untouched until a sanitized
+image is available. If an older writer ran, stop it, remove **only** version 65 from
+`schema_migrations` and run `litwatch db migrate` with P1 to scrub intervening writes.
+Check open work, charges, delivery cursors and access to diagnostics before starting `serve`.

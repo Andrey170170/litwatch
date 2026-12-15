@@ -3,11 +3,12 @@ validated the same way, and journalled and reused like any call."""
 
 import json
 
+import httpx2
 import openai
 import pytest
 
 from litwatch.config import Models, RoleConfig
-from litwatch.llm import CallError, Gateway
+from litwatch.llm import CallError, Gateway, ProviderError
 from litwatch.llm.anthropic import AnthropicProvider
 from litwatch.llm.decisions import Chosen
 from litwatch.llm.openrouter import DECISIONS_URL, OpenRouterProvider
@@ -112,6 +113,28 @@ async def test_a_missing_or_malformed_decisions_reply_is_invalid(answers):
         await gateway(JEV, client).decide("classify", REQUEST)
     assert caught.value.kind == "invalid"
     assert caught.value.usage.cost == 0.00005  # billed, though unusable
+
+
+@pytest.mark.parametrize(("field", "cost"), [("cost", None), ("input_tokens", 0.00005)])
+async def test_unreadable_decisions_usage_settles_without_quoting_the_input(
+    conn: Session, journal, field, cost
+):
+    body = decisions_reply({})
+    body["usage"][field] = "private-account"
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=body))
+    async with openai.AsyncOpenAI(
+        api_key="k", max_retries=0, http_client=openai.DefaultAsyncHttpxClient(transport=transport)
+    ) as client:
+        gw = door(Models(classify=JEV), {"openrouter": OpenRouterProvider(client=client)}, journal)
+        gw.debug = True
+        with pytest.raises(CallError, match="provider: unreadable reply") as caught:
+            await gw.decide("classify", REQUEST)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ProviderError) and cause.unanswered
+    assert cause.__cause__ is None and cause.__context__ is None
+    (row,) = await calls(conn)
+    assert row["error"] == "provider: unreadable reply" and row["usage"]["cost"] == cost
+    assert row["reply"] is None and "private-account" not in repr(row)
 
 
 async def test_a_decisions_endpoint_declining_the_content_is_a_refusal():

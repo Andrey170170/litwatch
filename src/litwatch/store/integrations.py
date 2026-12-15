@@ -10,7 +10,7 @@ from typing import Any, Literal
 from psycopg.types.json import Jsonb
 
 from litwatch.core.deepread import Figure
-from litwatch.core.privacy import WITHHELD, deep_failure, fields
+from litwatch.core.privacy import deep_failure, diagnostic, fields
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored, stored_json
 
@@ -97,15 +97,14 @@ def _trace(trace: list[Any] | None) -> list[Any] | None:
 
 def _notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A private link is optional. A redaction marker would make it an invalid URL."""
-    safe = fields(
-        [
-            note | {"note": _review_note(note["note"])} if note.get("source") == "service" else note
-            for note in notes
-        ]
-    )
-    for note in safe:
-        if WITHHELD in (note.get("url") or ""):
+    safe = []
+    for original in notes:
+        note = original.copy()
+        if note.get("source") == "service":
+            note["note"] = diagnostic(_review_note(note["note"]))
+        if (url := note.get("url")) and diagnostic(url) != url:
             del note["url"]
+        safe.append(note)
     return safe
 
 
