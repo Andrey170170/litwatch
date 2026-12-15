@@ -12,6 +12,8 @@ import anthropic
 import httpx2
 import openai
 import pytest
+from openai.types.batch import Errors
+from openai.types.batch_error import BatchError
 from pydantic import BaseModel
 
 from litwatch.config import ROLES, Models, RoleConfig
@@ -741,7 +743,7 @@ async def test_openai_billed_errors_and_declines_keep_the_code_without_the_messa
         assert "private" not in repr(reply)
 
 
-async def test_openai_batch_errors_never_echo_error_fields_or_log_the_error_body(caplog):
+async def test_openai_batch_errors_never_echo_error_fields_or_log_the_error_body(caplog, recwarn):
     client = OpenAIBatches(lambda body: (401, {"code": "private-code"}))
     provider = OpenAIProvider(client=client)
     batch = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
@@ -751,10 +753,11 @@ async def test_openai_batch_errors_never_echo_error_fields_or_log_the_error_body
     assert "private" not in str(error)
     failed = await provider.submit([("key", SOL, REQUEST)], AsyncMock())
     client.end(failed, failed=True)
-    client.made[failed].errors = {
-        "data": [{"code": "invalid_json_line", "message": "private-message"}]
-    }
+    client.made[failed].errors = Errors(
+        data=[BatchError.model_construct(code="invalid_json_line", message={"user_id": "private"})]
+    )
     assert await provider.results(failed) == {}
+    assert all("private" not in str(w.message) for w in recwarn)
     assert "invalid JSON line" in caplog.text and "private" not in caplog.text
 
 
@@ -1233,3 +1236,37 @@ async def test_refusal_survives_unreadable_accounting_and_prose(conn: Session, j
     assert row["error"] == f"refused: {category}"
     assert row["usage"]["cost"] == cost
     assert len(client.sent) == 1 and "private" not in (row["reply"] or "")
+
+
+@pytest.mark.parametrize("role", [SOL, MUSE], ids=lambda r: r.provider)
+async def test_bad_reasoning_counts_keep_transient_failures_and_charges(
+    conn: Session, journal, role
+):
+    if role == SOL:
+        failed = openai_body(status="failed", error={"code": "server_error"})
+        failed["usage"]["output_tokens_details"]["reasoning_tokens"] = -1
+        client = SdkClient(failed, openai_response(GOOD))
+        cost = 0.0043
+    else:
+        empty = openrouter_completion()
+        empty.choices = []
+        empty.usage.completion_tokens_details["reasoning_tokens"] = -1
+        client = SdkClient(empty, openrouter_completion(GOOD))
+        cost = 0.0021
+    gw = gateway(Models(writer=role), journal=journal, **{role.provider: client})
+    assert (await gw.ask("writer", REQUEST)).value.yes
+    first, second = await calls(conn)
+    assert first["error"].startswith("provider:") and second["error"] is None
+    assert first["usage"].get("reasoning_tokens") is None
+    assert [row["usage"]["cost"] for row in (first, second)] == [pytest.approx(cost)] * 2
+
+
+@pytest.mark.parametrize("refusal", [None, "declined"])
+async def test_impossible_cache_counts_never_create_a_credit(conn: Session, journal, refusal):
+    body = openai_body(GOOD, tokens_in=1000, read=2000, output=0, refusal=refusal)
+    client = SdkClient(body)
+    error = "refused: unspecified" if refusal else "provider: unreadable reply"
+    with pytest.raises(CallError, match=error):
+        await gateway(MODELS, openai=client, journal=journal).ask("brief", REQUEST)
+    [call] = await calls(conn)
+    assert call["usage"]["cost"] is None and call["error"] == error

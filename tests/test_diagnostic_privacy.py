@@ -515,3 +515,44 @@ async def test_model_note_prose_survives_and_encoded_signed_links_do_not(conn: S
     assert after["process_notes"][4]["note"] == (
         "Could not verify [OpenWebText]([private detail withheld]) for overlap."
     )
+
+
+async def test_old_opaque_provider_errors_are_removed_without_a_label(conn: Session):
+    run = await started(conn, "nightly")
+    detail = f"Request failed for tenant {SECRET}"
+    error = "provider: response failed: " + str({"code": "server_error", "message": detail})
+    raw = json.dumps({"message": detail, "metadata": {"reasons": ["blocked"]}})
+    await conn.execute(
+        "INSERT INTO inference_calls(run_id,operation,usage,error,reply) VALUES "
+        "(%s,'check','{}',%s,NULL), (%s,'check','{}','refused: moderation',%s)",
+        (run, error, run, raw),
+    )
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    failure, refusal = await calls(conn)
+    assert SECRET not in str(failure) and SECRET not in str(refusal)
+    assert failure["error"] == stored(error) and failure["error"].startswith("provider:")
+    assert refusal["error"] == "refused: moderation"
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        "Authorization: Bearer " + SECRET,
+        "https://host/to?next=%2Ffile%3Faccess_token%3D" + SECRET,
+    ],
+)
+async def test_private_note_spans_keep_the_rest_of_the_sentence(conn: Session, private):
+    await conn.execute("INSERT INTO papers(id,title,abstract) VALUES (%s,'paper','test')", (P.id,))
+    note = NOTE | {"note": f"The example supplied {private}. The dataset remains unchecked."}
+    await conn.execute(
+        "INSERT INTO deep_cards(paper_id,card) VALUES (%s,%s)",
+        (P.id, Jsonb({"process_notes": [note]})),
+    )
+    old = await in_read(conn, integrations.card, P.id)
+    await conn.execute("DELETE FROM schema_migrations WHERE version=65")
+    await store.migrate(conn)
+    after = (await (await conn.execute("SELECT card FROM deep_cards")).fetchone())["card"]
+    assert old and old["card"] == after
+    assert SECRET not in str(after)
+    assert after["process_notes"][0]["note"].endswith(". The dataset remains unchecked.")

@@ -25,19 +25,20 @@ _PRIVATE = re.compile(
     | \bbearer\s+\S
     | \bsk-[\w-]{{8,}}
     | (?:\b[a-z][a-z0-9+.-]*:)?//[^\s/]*@
+    | (?<=response[ ]failed:[ ])\{{
     | (?<=Error[ ]code:[ ][0-9]{{3}})[ ]-
     | \b(?:PermissionDenied|Authentication|NotFound|UnprocessableEntity
           |BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{{3}})
     | \b(?:proj|org|acct)[_-][a-z0-9_-]{{5,}}
     | https?%(?:25)*3a%(?:25)*2f
     | (?:[?&]|%(?:25)*(?:3f|26))(?:x-amz-[\w-]+|x-goog-[\w-]+
-          |signature|sig|token|key|awsaccesskeyid)(?:=|%(?:25)*3d)
+          |{_FIELD}|signature|sig|token|key|secret|password|awsaccesskeyid)(?:=|%(?:25)*3d)
     """
 )
 
 
-# Model notes can quote a redirect. Only the link is diagnostic, never the rest
-# of the sentence. Keep this expression in sync with 0065's safe_notes.
+# A model note can quote a redirect or an authentication header. Remove just
+# that span, preserving ordinary prose. Keep these in sync with 0065's safe_notes.
 _LINK = re.compile(
     r"""(?ix)
     (?: https?(?:://|%(?:25)*3a%(?:25)*2f) | //
@@ -47,9 +48,16 @@ _LINK = re.compile(
 )
 
 
-def note_links(text: str) -> str:
+_CREDENTIAL = re.compile(
+    r"(?i)\b(?:(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+|"
+    r"(?:x-|zotero-)?api[-_]key\s*[:=]\s*)[\w.+/~-]+=*(?<!\.)"
+)
+
+
+def model_note(text: str) -> str:
     """Keep public links and prose, including ordinary discussion of credentials."""
-    return _LINK.sub(lambda m: WITHHELD if _PRIVATE.search(m[0]) else m[0], text)
+    text = _LINK.sub(lambda m: WITHHELD if _PRIVATE.search(m[0]) else m[0], text)
+    return _CREDENTIAL.sub(WITHHELD, text)
 
 
 def deep_failure(text: str) -> str:

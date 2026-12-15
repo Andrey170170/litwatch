@@ -194,7 +194,9 @@ def reply_of(completion: Any, role: RoleConfig) -> Reply:
     try:
         usage = _chat_usage(raw, role)
     except ProviderError as exc:
-        if not (refused or filtered):
+        # A billed empty completion is retryable even if its token breakdown is bad.
+        # An unreadable charge alone does not establish that retryable outcome.
+        if not (refused or filtered) and (choices or exc.usage is None):
             raise
         usage = exc.usage or _usage(raw, {}, role)
     if not choices:

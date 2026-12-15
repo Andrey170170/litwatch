@@ -14,11 +14,17 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
         |\mbearer\s+\S
         |\msk-[\w-]{8,}
         |(?:\m[a-z][a-z0-9+.-]*:)?//[^\s/]*@
+        |(?<=response[ ]failed:[ ])\{
         |(?<=Error[ ]code:[ ][0-9]{3})[ ]-
         |\m(PermissionDenied|Authentication|NotFound|UnprocessableEntity|BadRequest|APIStatus|RateLimit|API|Conflict)Error:(?![ ]Error[ ]code:[ ][0-9]{3})
         |\m(proj|org|acct)[_-][a-z0-9_-]{5,}
         |https?%(25)*3a%(25)*2f
-        |([?&]|%(25)*(3f|26))(x-amz-[\w-]+|x-goog-[\w-]+|signature|sig|token|key|awsaccesskeyid)(=|%(25)*3d)
+        |([?&]|%(25)*(3f|26))(x-amz-[\w-]+|x-goog-[\w-]+
+          |(user|account|org|organi[sz]ation|project|workspace)[\s_-]?id
+          |openai-(organization|project)|anthropic-workspace
+          |(proxy[\s_-]?)?authorization|(x[\s_-]?)?api[\s_-]?key
+          |(access|refresh|auth|api|bearer|id)[\s_-]?token|cookie|set-cookie
+          |signature|sig|token|key|secret|password|awsaccesskeyid)(=|%(25)*3d)
     $re$)
 $$;
 
@@ -144,7 +150,7 @@ BEGIN
                 n := jsonb_set(n, '{note}', to_jsonb(pg_temp.safe_detail(n->>'note')));
             END IF;
         ELSIF n->>'source' = 'model' AND pg_temp.private_detail(n->>'note') THEN
-            -- Match core.privacy.note_links. Replace longer links first when one is
+            -- Match core.privacy.model_note. Replace longer links first when one is
             -- a prefix of another, so a repeated query cannot leave a private tail.
             message := n->>'note';
             FOR link IN SELECT m[1] FROM regexp_matches(message,
@@ -156,6 +162,10 @@ BEGIN
                     WHERE pg_temp.private_detail(m[1]) ORDER BY length(m[1]) DESC LOOP
                 message := replace(message, link, '[private detail withheld]');
             END LOOP;
+            message := regexp_replace(message, $re$(?ix)\m
+                (?:(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+|
+                (?:x-|zotero-)?api[-_]key\s*[:=]\s*)[\w.+/~-]+=*(?<!\.)
+                $re$, '[private detail withheld]', 'g');
             n := jsonb_set(n, '{note}', to_jsonb(message));
         END IF;
         IF pg_temp.private_detail(n->>'url') THEN n := n - 'url'; END IF;
@@ -187,9 +197,17 @@ BEGIN
 END
 $$;
 
-UPDATE inference_calls SET error = pg_temp.safe_detail(error), reply = pg_temp.safe_detail(reply),
-    usage = pg_temp.safe_usage(usage)
-WHERE pg_temp.private_detail(error) OR pg_temp.private_detail(reply)
+-- The old adapters could keep a complete provider error envelope as refusal
+-- prose. Its message and metadata are opaque even when no field names an account.
+CREATE OR REPLACE FUNCTION pg_temp.safe_reply(detail text, reply text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN detail LIKE 'refused%' AND reply ~ '^\s*\{.*"(metadata|code)"\s*:'
+           THEN '[private detail withheld]' ELSE pg_temp.safe_detail(reply) END
+$$;
+
+UPDATE inference_calls SET error = pg_temp.safe_detail(error),
+    reply = pg_temp.safe_reply(error, reply), usage = pg_temp.safe_usage(usage)
+WHERE pg_temp.private_detail(error) OR reply IS DISTINCT FROM pg_temp.safe_reply(error, reply)
     OR usage IS DISTINCT FROM pg_temp.safe_usage(usage);
 UPDATE provider_observations SET account_error = pg_temp.safe_detail(account_error)
 WHERE pg_temp.private_detail(account_error);

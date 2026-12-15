@@ -71,7 +71,7 @@ def fields(value: Any, usage: Usage | None = None) -> dict[str, Any]:
 
 
 def metadata(value: Any) -> dict[str, Any]:
-    """Look for an explicit refusal even if adjacent fields are malformed.
+    """Read diagnostic metadata even if adjacent fields are malformed.
     Answer and accounting parsers still require well-formed fields."""
     try:
         return optional_fields(value)

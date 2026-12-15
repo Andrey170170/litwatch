@@ -131,7 +131,7 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     try:
         _account(usage, body.get("usage"), served, batch)
     except ProviderError:
-        if not (declined or filtered or refusals):
+        if status != "failed" and not (filtered or refusals):
             raise
     if declined:
         return declined
@@ -198,6 +198,8 @@ def _account(usage: Usage, value: Any, served: str, batch: bool) -> None:
     details = _sdk.optional_fields(u.get("input_tokens_details"))
     cache_read = _sdk.tokens(details.get("cached_tokens", 0))
     cache_write = _sdk.tokens(details.get("cache_write_tokens", 0))
+    if cache_read + cache_write > prompt:
+        raise _sdk.unreadable()
     usage.prompt_tokens, usage.completion_tokens = prompt, completion
     usage.cached_tokens, usage.cache_write_tokens = cache_read, cache_write
     if batch or usage.service_tier == TIER:
@@ -339,10 +341,7 @@ class OpenAIProvider:
             if batch is None:
                 raise ProviderError(f"batch {batch_id} is gone")
             if batch.status == "failed":
-                issues = getattr(batch, "errors", None)
-                if hasattr(issues, "model_dump"):
-                    issues = issues.model_dump()
-                entries = issues.get("data") if isinstance(issues, dict) else None
+                entries = _sdk.metadata(getattr(batch, "errors", None)).get("data")
                 why = failure_reason(entries[0]) if isinstance(entries, list) and entries else None
                 log.warning("batch %s failed: %s", batch_id, why or "unknown error")
             model = openai_model(_model(batch.model))

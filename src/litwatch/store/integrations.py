@@ -10,7 +10,7 @@ from typing import Any, Literal
 from psycopg.types.json import Jsonb
 
 from litwatch.core.deepread import Figure
-from litwatch.core.privacy import deep_failure, diagnostic, fields, note_links
+from litwatch.core.privacy import deep_failure, diagnostic, fields, model_note
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored, stored_json
 
@@ -103,7 +103,7 @@ def _notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if note.get("source") == "service":
             note["note"] = diagnostic(_review_note(note["note"]))
         elif note.get("source") == "model":
-            note["note"] = note_links(note["note"])
+            note["note"] = model_note(note["note"])
         if (url := note.get("url")) and diagnostic(url) != url:
             del note["url"]
         safe.append(note)
