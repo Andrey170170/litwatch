@@ -269,7 +269,9 @@ the hot-path, API, migration and integration checks wherever triggered.
   reason a call missed batching. Follow a reused answer to its original send. An unknown charge remains
   unknown. Count `ping` charges in actual spend and exclude them from role-cost estimates. If a role has
   only comparable batch history, convert its mean to normal prices with the applicable provider discount.
-  Keep the estimate distinct from a hard ceiling.
+  Keep the estimate distinct from a hard ceiling. In P4, separate request and reply content from transport
+  metadata before redaction. Test that paper prose about tokens survives alongside a removed credential.
+  P1's fallback for a truncated error string can discard the rest of a prompt.
 - **Evaluation files** retain usable default inputs and the labels shipped for Run replay. Keep historical
   runs separately readable. Point each run and report pair at the same untracked output location, including
   ladders. A fresh run must never inherit archived progress or spending.
@@ -303,6 +305,11 @@ failures that give the same item back, and restart. See the queue before checkou
 by the next read after failure three, and the same warning after restart. Show recovery, cost and the missed
 batch deadline from normal evidence as those surfaces land. Check that healthy holds, scheduled fires
 and batch polls stay quiet, and that repeated unsuccessful archive checks still surface.
+
+In P2, interrupt analysis after some results commit and resume the same nightly. Reconcile progress
+and the final run counts with the stored analyses and judgments. Check that no paid request repeats.
+The P1 sandbox retained all 434 analyses after a restart, but the run counted only the 247 recorded
+after restart. The earlier attempt's in-memory count was lost.
 
 ### V4. Telemetry cannot starve work
 
@@ -382,3 +389,32 @@ or historical event replay.
 A5 completes HTTP coverage and owns retry policy. A6 folds in the archive. A7 owns search relevance.
 General live updates follow the rework. Automated model quality regression checks remain
 [separate work](../backlog.md).
+
+## P1 handover
+
+Use the [benchmark instructions](../../tests/performance/README.md) to reproduce the pre-A4
+measurements. CI enforcement follows in P10.
+
+Migration 0065 removes private detail from earlier errors, failed captures, command output,
+intake reports and Deep diagnostics. It preserves the schema, unsettled work, charges,
+validated evaluation outputs, card content and the refusal markers used
+by recovery. Deep review failures keep the outcome and the draft it applies to. The underlying
+exception is omitted from service notes and trace events. Model notes retain their prose.
+Private links are removed from either kind of note. Redaction is permanent in the database.
+Earlier backups are unchanged. Stop `serve` before switching images. Keep the verified P1
+image as the rollback target for later stages.
+
+For an emergency rollback across P1 itself, leave `serve` stopped. The older image can inspect
+the schema offline with database access alone. Supply no provider credentials, integrations,
+debug setting or working-directory `.env`. Starting its workers can resume unfinished nightlies
+and recover batches even with scheduling off. Leave that work untouched until a sanitized
+image is available. If an older writer ran, stop it, remove **only** version 65 from
+`schema_migrations` and run `litwatch db migrate` with P1 to scrub intervening writes.
+Before starting `serve`, check open work, charges, delivery cursors and access to diagnostics.
+
+Migration 0065 cannot change files already exported by an older CLI, including during rollback.
+`work follow` skips results already in a file. Check the JSONL outputs from `eval classify`,
+`eval briefs` and `eval ladders`, including custom `--out` paths and packed `.jsonl.gz` copies.
+Before restarting, isolate affected files from reporting and resume. Remove private detail from
+their `error` and `detail` fields before reuse. Preserve `work_result` IDs, answers, charges and
+the `.item` sidecars (or `item.json` for ladders) so recovery can recognize paid work.

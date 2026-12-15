@@ -10,6 +10,7 @@ from typing import Any, Literal
 from psycopg.types.json import Jsonb
 
 from litwatch.core.deepread import Figure
+from litwatch.core.privacy import deep_failure, diagnostic, fields, model_note
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored, stored_json
 
@@ -62,17 +63,73 @@ async def set_webdav_file(unit: WriteUnit, paper_id: str, item: str, key: str, s
 # -- deep cards ------------------------------------------------------------------------------------
 
 
+def _diagnostics(value: Any) -> Jsonb | None:
+    return Jsonb(stored_json(fields(value))) if value is not None else None
+
+
+# Deep can quote a provider exception in an otherwise public process note. Retain only
+# the review outcome and which draft it applies to. See migration 0065 for older reads.
+_UNREVIEWED = "The read was not reviewed"
+_REVISION = " It is a revision: the reviews on record are of the drafts before it."
+_STOPPED = "The revision that should have followed was not made"
+
+
+def _review_note(text: str) -> str:
+    if text.startswith(_UNREVIEWED + ":"):
+        return _UNREVIEWED + "." + (_REVISION if text.endswith(_REVISION) else "")
+    if _STOPPED + ":" in text:
+        return text.partition(_STOPPED + ":")[0] + _STOPPED + "."
+    return text
+
+
+def _trace(trace: list[Any] | None) -> list[Any] | None:
+    if trace is None:
+        return None
+    return fields(
+        [
+            event | {"error": "Review failed"}
+            if isinstance(event, dict) and event.get("type") == "review" and event.get("error")
+            else event
+            for event in trace
+        ]
+    )
+
+
+def _notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A private link is optional. A redaction marker would make it an invalid URL."""
+    safe = []
+    for original in notes:
+        note = original.copy()
+        if note.get("source") == "service":
+            note["note"] = diagnostic(_review_note(note["note"]))
+        elif note.get("source") == "model":
+            note["note"] = model_note(note["note"])
+        if (url := note.get("url")) and diagnostic(url) != url:
+            del note["url"]
+        safe.append(note)
+    return safe
+
+
+def _card_content(content: dict[str, Any]) -> dict[str, Any]:
+    if notes := content.get("process_notes"):
+        return content | {"process_notes": _notes(notes)}
+    return content
+
+
 async def card(unit: ReadUnit, paper_id: str) -> dict[str, Any] | None:
     """The paper's deep card row: `card` is null while none has been written, `error` the last
     attempt's failure. A card says what it was written from: the paper revision, the arXiv
     version (null when unknown) and the text's source."""
-    return await (
+    row = await (
         await unit.execute(
             "SELECT paper_id, card, model, stats, error, written_at, paper_revision AS revision, "
             "arxiv_version, text_source AS source FROM deep_cards WHERE paper_id = %s",
             (paper_id,),
         )
     ).fetchone()
+    if row and row["card"]:
+        row["card"] = _card_content(row["card"])
+    return row
 
 
 async def put_card(
@@ -104,8 +161,8 @@ async def put_card(
             text_source = EXCLUDED.text_source, pass_id = EXCLUDED.pass_id,
             notes_acknowledged_at = NULL
         """,
-        (paper_id, Jsonb(stored_json(card)), model, Jsonb(stored_json(stats)), revision, version,
-         source, pass_id),
+        (paper_id, Jsonb(stored_json(_card_content(card))), model, _diagnostics(stats),
+         revision, version, source, pass_id),
     )  # fmt: skip
     await unit.execute("DELETE FROM deep_figures WHERE paper_id = %s", (paper_id,))
     for f in figures:
@@ -153,7 +210,7 @@ async def card_failed(
         """,
         {
             "p": paper_id,
-            "stats": Jsonb(stored_json(stats)) if stats is not None else None,
+            "stats": _diagnostics(stats),
             "error": stored(error),
         },
     )
@@ -211,11 +268,11 @@ async def attempt_ended(
         "WHEN %(failure)s = 'service' THEN now() ELSE service_failed_at END "
         "WHERE id = %(id)s AND ended_at IS NULL",
         {
-            "usage": Jsonb(stored_json(usage)) if usage is not None else None,
+            "usage": _diagnostics(usage),
             "error": error and stored(error),
             "failure": failure,
-            "trace": Jsonb(stored_json(trace)) if trace is not None else None,
-            "reviews": Jsonb(stored_json(reviews)) if reviews is not None else None,
+            "trace": Jsonb(stored_json(_trace(trace))) if trace is not None else None,
+            "reviews": _diagnostics(reviews),
             "id": attempt_id,
         },
     )
@@ -277,7 +334,7 @@ async def attempts(unit: ReadUnit, paper_id: str) -> list[dict[str, Any]]:
     """The paper's Deep attempts, oldest first, without their traces: when each was submitted
     and ended, its job, error, whose failure it was and usage, whether it kept a trace
     (`traced`), and whether it wrote the paper's card (`wrote_card`)."""
-    return await (
+    attempts = await (
         await unit.execute(
             """
             SELECT a.id, a.at, a.ended_at, a.job_id, a.error, a.failure, a.usage, a.automatic,
@@ -291,6 +348,18 @@ async def attempts(unit: ReadUnit, paper_id: str) -> list[dict[str, Any]]:
             (paper_id,),
         )
     ).fetchall()
+    # The CLI also reads pre-migration attempts. A finished job supplied its own error,
+    # except when Litwatch rejected the returned document locally.
+    for attempt in attempts:
+        if (
+            attempt["job_id"]
+            and attempt["failure"]
+            and attempt["usage"] is not None
+            and (error := attempt["error"])
+            and not error.startswith("the deep service returned a job litwatch cannot store:")
+        ):
+            attempt["error"] = deep_failure(error)
+    return fields(attempts)
 
 
 async def attempt_trace(unit: ReadUnit, attempt_id: int) -> list[Any] | None:
@@ -298,21 +367,21 @@ async def attempt_trace(unit: ReadUnit, attempt_id: int) -> list[Any] | None:
     row = await (
         await unit.execute("SELECT trace FROM deep_attempts WHERE id = %s", (attempt_id,))
     ).fetchone()
-    return row["trace"] if row else None
+    return _trace(row["trace"]) if row else None
 
 
 async def attempt_reviews(unit: ReadUnit, attempt_id: int) -> list[Any] | None:
-    """The attempt's review rounds, as the service returned them; None when no review ran."""
+    """The attempt's review rounds, with private fields removed. None when no review ran."""
     row = await (
         await unit.execute("SELECT reviews FROM deep_attempts WHERE id = %s", (attempt_id,))
     ).fetchone()
-    return row["reviews"] if row else None
+    return fields(row["reviews"]) if row else None
 
 
 async def process_notes(unit: ReadUnit, since: datetime | None = None) -> list[dict[str, Any]]:
     """The cards with process notes, newest first, written since `since` if given: the paper,
     its title, when the card was written and its notes."""
-    return await (
+    rows = await (
         await unit.execute(
             """
             SELECT c.paper_id, p.title, c.written_at, c.card->'process_notes' AS notes
@@ -325,6 +394,7 @@ async def process_notes(unit: ReadUnit, since: datetime | None = None) -> list[d
             {"since": since},
         )
     ).fetchall()
+    return [row | {"notes": _notes(row["notes"])} for row in rows]
 
 
 # A card with process notes, as Needs you's Deep notes list it: of `deep_cards c`, its paper (`p`)
@@ -345,7 +415,7 @@ async def deep_notes(unit: ReadUnit) -> list[dict[str, Any]]:
     title, when it was written, which names the card, and when the owner acknowledged its
     notes; acknowledged ones only for `NOTES_KEPT_DAYS` after. They wait on nothing, and count
     in no run status."""
-    return await (
+    rows = await (
         await unit.execute(
             "SELECT c.paper_id, p.title, c.written_at, c.card->'process_notes' AS notes, "
             "c.notes_acknowledged_at AS acknowledged_at "
@@ -356,6 +426,7 @@ async def deep_notes(unit: ReadUnit) -> list[dict[str, Any]]:
             (NOTES_KEPT_DAYS,),
         )
     ).fetchall()
+    return [row | {"notes": _notes(row["notes"])} for row in rows]
 
 
 async def acknowledge_notes(

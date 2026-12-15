@@ -45,6 +45,7 @@ from pydantic import BaseModel, ValidationError
 
 from litwatch.config import Models, RoleConfig, secret
 from litwatch.core.budget import CallStart, Found
+from litwatch.core.privacy import diagnostic
 from litwatch.gates.context import current_work
 from litwatch.gates.database import attributed_call, outside_unit
 from litwatch.gates.work import retryable
@@ -119,7 +120,7 @@ class CallError(Exception):
     ) -> None:
         # Provider text can carry a NUL, which Postgres text cannot hold; the message is
         # stored as a paper's last error.
-        detail = detail.replace("\x00", "") if detail else detail
+        detail = diagnostic(detail.replace("\x00", "")) if detail else detail
         self.kind, self.detail, self.usage, self.model = kind, detail, usage, model
         super().__init__(f"{kind}: {detail}" if detail else kind)
 
@@ -129,6 +130,27 @@ class CallError(Exception):
         question to the same model. A timeout, a provider or account error or missing
         credentials say nothing about the paper."""
         return self.kind in ("invalid", "refused", "truncated")
+
+
+def _validate(request: Request, reply: Reply) -> Any:
+    """Raise outside the handler. Validation exceptions retain the entire model reply."""
+    try:
+        return request.output.model_validate(_without_nul(json.loads(reply.text)))
+    except json.JSONDecodeError:
+        detail = "not JSON"
+    except ValidationError as exc:
+        # For a forbidden extra, the location is a provider-chosen key.
+        errors = []
+        for error in exc.errors(include_input=False):
+            where = (
+                "unexpected field"
+                if error["type"] == "extra_forbidden"
+                else ".".join(map(str, error["loc"]))
+            )
+            errors.append(f"{where or 'reply'}: {error['msg']}")
+        said = "; ".join(errors)
+        detail = f"{exc.error_count()} validation errors: {said}"
+    raise CallError("invalid", detail, reply.usage)
 
 
 class Journal(Protocol):
@@ -877,16 +899,7 @@ class Gateway:
                 raise CallError("refused", reply.refusal, reply.usage)
             if reply.stop == Stop.TRUNCATED:
                 raise CallError("truncated", usage=reply.usage)
-            try:
-                value = request.output.model_validate(_without_nul(json.loads(reply.text)))
-            except json.JSONDecodeError as exc:
-                raise CallError("invalid", "not JSON", reply.usage) from exc
-            except ValidationError as exc:
-                # Where it failed and what the validator said there; never the reply's text.
-                errors = [(".".join(map(str, e["loc"])) or "reply", e["msg"]) for e in exc.errors()]
-                said = "; ".join(f"{where}: {msg}" for where, msg in errors)
-                detail = f"{exc.error_count()} validation errors: {said}"
-                raise CallError("invalid", detail, reply.usage) from exc
+            value = _validate(request, reply)
         except CallError as exc:
             exc.model = role.label
             # No cost is invented for transport failures. A refusal keeps its category, so
@@ -1068,6 +1081,23 @@ def _me() -> int | None:
     return work.item.id if work else None
 
 
+def _recorded_usage(record: dict[str, Any]) -> Usage:
+    """An older writer may have trusted labels from the provider. Keep the accounting."""
+    from litwatch.llm._sdk import label, service_tier  # noqa: PLC0415
+    from litwatch.llm.openrouter import PROVIDER  # noqa: PLC0415
+
+    return Usage.model_validate(
+        record
+        | {
+            "generation_id": label(
+                record.get("generation_id"), r"(?:msg_|resp_|gen-)[a-zA-Z0-9_-]+"
+            ),
+            "provider": label(record.get("provider"), PROVIDER),
+            "service_tier": service_tier(record.get("service_tier")),
+        }
+    )
+
+
 def _first_saved(
     found: Mapping[str, Found], keyed: list[tuple[RoleConfig, str]], request: Request
 ) -> Answer[Any] | None:
@@ -1076,7 +1106,7 @@ def _first_saved(
     for role, key in keyed:
         if (saved := found.get(key)) is None or (hit := saved.cached) is None:
             continue
-        original = Usage.model_validate(hit["usage"])
+        original = _recorded_usage(hit["usage"])
         usage = original.model_copy(
             update={
                 "cost": 0.0,
@@ -1092,7 +1122,7 @@ def _first_saved(
 def _stopped(row: dict[str, Any]) -> Reply:
     """The refusal or truncation a batch gave the call on `row`, given again at no cost, on
     that row."""
-    original = Usage.model_validate(row["usage"])
+    original = _recorded_usage(row["usage"])
     usage = original.model_copy(
         update={
             "cost": 0.0,

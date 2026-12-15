@@ -12,6 +12,7 @@ from litwatch import events
 from litwatch.api import create_app, monitor
 from litwatch.config import Config
 from litwatch.core import SearchHit
+from litwatch.core.privacy import WITHHELD
 from litwatch.integrations.deep import Deep, DeepClient
 from litwatch.integrations.webhook import Webhook
 from litwatch.store import integrations as state
@@ -209,9 +210,15 @@ async def test_search_adds_what_providers_find_outside_the_collection(conn: Sess
     assert "no answer within" in cards["slow"]["search"]["last_error"]
     assert "index is rebuilding" in cards["broken"]["search"]["last_error"]
 
+    # A failure can repeat a secret before its label, even beyond the display limit.
+    detail = '{"message":"search-canary' + "x" * 300 + '","user_id":"search-canary"}'
     # The window goes to the providers as it is.
     window = {"q": "hidden", "since": "2025-03-01", "until": "2026-02-28"}
-    await client.get("/api/papers", params=window)
+    for suffix in (detail, "(api_key: search-canary)"):
+        broken.error = RuntimeError("Service rejected search-canary " + suffix)
+        await client.get("/api/papers", params=window)
+        cards = {c["name"]: c for c in (await client.get("/api/settings/integrations")).json()}
+        assert cards["broken"]["search"]["last_error"] == WITHHELD
     asked = archive.asked[-1]
     assert (str(asked.since), str(asked.until)) == ("2025-03-01", "2026-02-28")
     # Topic, saved and code are the collection's: no outside band with them, even code=false;

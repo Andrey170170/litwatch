@@ -24,6 +24,7 @@ from litwatch.archive import ArchiveError
 from litwatch.core import FAILED_RUNS, Cause, SearchFilters, SearchHit, SearchProvider
 from litwatch.core.fulltext import REQUESTED
 from litwatch.core.links import Find
+from litwatch.core.privacy import diagnostic
 from litwatch.feedback import misses, word
 from litwatch.fulltext import deep as deep_passes
 from litwatch.gates.database import DatabaseGate, ReadUnit
@@ -485,7 +486,7 @@ async def search_outside(
             record["last_error"] = (
                 f"no answer within {timeout:g}s"
                 if isinstance(answer, TimeoutError)
-                else f"{type(answer).__name__}: {answer}"[:300]
+                else diagnostic(f"{type(answer).__name__}: {answer}")[:300]
             )
             record["last_error_at"] = datetime.now(UTC)
             continue

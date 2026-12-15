@@ -28,6 +28,7 @@ condition `take` reads (`NEEDS`). Claims run one at a time, under the claim lock
 
 from __future__ import annotations
 
+import json
 from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -38,6 +39,7 @@ from psycopg.types.json import Jsonb
 
 from litwatch.core import work as classes
 from litwatch.core.fulltext import TEXT_PRIORITY
+from litwatch.core.privacy import deep_failure, diagnostic
 from litwatch.core.work import (
     NIGHTLIES,
     Child,
@@ -256,9 +258,9 @@ def _item(row: dict[str, Any]) -> WorkItem:
         lease_token=row["lease_token"],
         lease_until=row["lease_until"],
         outcome=Outcome(row["outcome"]) if row["outcome"] else None,
-        error=row["error"],
+        error=diagnostic(row["error"]) if row["error"] else row["error"],
         priority=row["priority"],
-        result=row["result"],
+        result=_completion(row["result"]),
         cancel_asked=row["cancel_asked"],
         level=row["level"],
         parent=row["parent_id"],
@@ -930,7 +932,7 @@ async def end(
         return False
     if held["cancel_asked"] is not None and (error or "").startswith(STOPPED):
         error = CANCELLED  # the owner's cancel, committed first, is what ended it
-    kept = None if result is None else Jsonb(result)
+    kept = None if result is None else Jsonb(_completion(result))
     await unit.execute(
         "UPDATE work_items SET state = 'ended', outcome = %s, error = %s, cost = %s, "
         "result = %s, ended_at = %s, lease_token = NULL, lease_until = NULL, "
@@ -1193,11 +1195,37 @@ async def asked_to_cancel(unit: ReadUnit, item_ids: Collection[int]) -> list[int
     return [r["id"] for r in rows]
 
 
+def _completion(result: Any) -> Any:
+    """Only command output and nightly summaries carry messages. Steps keep their state."""
+    if isinstance(result, list):
+        return [_result(entry) if isinstance(entry, dict) else entry for entry in result]
+    return result
+
+
+def _result(body: dict[str, Any]) -> dict[str, Any]:
+    """Redact command messages and the link finder's failure on write and on replay."""
+    if isinstance(message := body.get("failed"), str):
+        return body | {"failed": deep_failure(message)}
+    if isinstance(message := body.get("say"), str):
+        return body | {"say": diagnostic(message)}
+    if "to" not in body:
+        return body
+    # Only the error (classifier or Brief) and detail (ladder) are diagnostics.
+    # Keep the research output, destination and resume keys intact.
+    record = json.loads(body["line"])
+    changed = False
+    for key in ("error", "detail"):
+        if isinstance(value := record.get(key), str) and (safe := diagnostic(value)) != value:
+            record[key] = safe
+            changed = True
+    return body | {"line": json.dumps(record, ensure_ascii=False)} if changed else body
+
+
 async def put_result(unit: WriteUnit, item: WorkItem, body: dict[str, Any]) -> None:
     """Add `body` to the item's results, in the item's own unit (fenced on its lease, so a
     result of a lost lease never commits), notifying its follower on `RESULTS`."""
     await unit.execute(
-        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(body))
+        "INSERT INTO work_results (work_id, body) VALUES (%s, %s)", (item.id, Jsonb(_result(body)))
     )
     await unit.execute("SELECT pg_notify(%s, %s)", (RESULTS, str(item.id)))
 
@@ -1210,7 +1238,7 @@ async def results(unit: ReadUnit, item_id: int, after: int = 0) -> list[tuple[in
             (item_id, after),
         )
     ).fetchall()
-    return [(r["id"], r["body"]) for r in rows]
+    return [(r["id"], _result(r["body"])) for r in rows]
 
 
 # -- the processes that serve work items -----------------------------------------------------------

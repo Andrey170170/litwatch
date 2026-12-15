@@ -503,10 +503,10 @@ async def test_a_dead_runs_batch_refused_for_the_account_fails_the_provider_with
     if refused == "the read":
 
         async def unauthorized(batch_id):
-            raise ProviderError("AuthenticationError: invalid x-api-key", account=True)
+            raise ProviderError("AuthenticationError (HTTP 401)", account=True)
 
         monkeypatch.setattr(anthropic, "status", unauthorized)
-        said = "account: AuthenticationError: invalid x-api-key"
+        said = "account: AuthenticationError (HTTP 401)"
     else:
         anthropic.end("msgbatch_1")
         said = "account: authentication_error in batch"
@@ -702,6 +702,30 @@ async def test_anthropic_batches_carry_the_request_key_and_are_priced_at_half():
     usage = reply.usage
     full = anthropic_cost("claude-haiku-5-5", 400, 3000, 0, 200)
     assert (usage.cost, usage.service_tier) == (pytest.approx(full / 2), "batch")
+
+
+async def test_anthropic_batch_usage_and_price_warnings_do_not_repeat_account_labels(caplog):
+    message = anthropic_message(GOOD)
+    message.model, message.id = "org-canary", "project_canary"
+    batches = Batches(message)
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    batch = await provider.submit([("key", BRIEF, ask(1))], Staged())
+    reply = (await provider.results(batch))["key"]
+    assert isinstance(reply, Reply) and reply.usage.cost is None
+    assert "canary" not in repr(reply.usage) + caplog.text
+
+
+async def test_an_unreadable_message_is_a_billed_failure_only_for_its_batch_entry():
+    message = anthropic_message(["private-account"])
+    message.model = "claude-haiku-5-5"
+    batches = Batches(message)
+    provider = AnthropicProvider(client=SimpleNamespace(messages=SimpleNamespace(batches=batches)))
+    batch = await provider.submit([("key", BRIEF, ask(1))], Staged())
+    results = await provider.results(batch)
+    error = results["key"]
+    assert isinstance(error, ProviderError) and str(error) == "unreadable reply"
+    assert error.usage is not None and error.usage.cost == pytest.approx(0.000085)
+    assert results["expired"] is None
 
 
 # -- the journal -----------------------------------------------------------------------------------
@@ -1472,6 +1496,38 @@ async def test_openai_batch_lines_that_failed_are_asked_again_refused_or_fail_on
         assert isinstance(error, ProviderError) and error.account
 
 
+@pytest.mark.parametrize(
+    ("body", "category"),
+    [
+        (
+            openai_body(status="failed", error={"code": "invalid_prompt"}) | {"usage": {}},
+            "invalid_prompt",
+        ),
+        (openai_body(refusal="declined") | {"usage": {"input_tokens": "bad"}}, "unspecified"),
+        (
+            openai_body(status="incomplete", incomplete="content_filter") | {"usage": []},
+            "content_filter",
+        ),
+    ],
+)
+async def test_unknown_usage_never_resends_a_batch_refusal(conn: Session, db, body, category):
+    client = OpenAIBatches(lambda request: body)
+    normal = SdkClient(openai_response(GOOD))
+    client.responses = normal.responses
+    gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
+    try:
+        asked = asyncio.create_task(gw.ask("brief", ask(1)))
+        await until(lambda: len(client.made) == 1)
+        client.end("batch_1")
+        with pytest.raises(CallError, match=f"refused: {category}"):
+            await asked
+        assert not normal.sent
+        [row] = await calls(conn)
+        assert row["error"] == f"refused: {category}" and row["cost"] is None
+    finally:
+        await gw.close()
+
+
 def lost() -> Exception:
     return openai.APIConnectionError(request=httpx2.Request("POST", "https://x.org"))
 
@@ -1498,6 +1554,60 @@ async def test_an_openai_batch_is_found_by_its_file_through_every_page_of_the_sd
     assert await provider.find("file-1") == "batch_1"
     assert await provider.find("file-9") is None  # no batch was made of it
     assert await provider.find(None) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "strict"),
+    [(b'{"private":', False), (b'{"private":true}', True), (b"{}", False)],
+)
+async def test_an_unreadable_creation_reply_adopts_the_batch_by_its_staged_file(
+    conn: Session, db, content, strict
+):
+    client = OpenAIBatches()
+    create = client.batches.create
+    normal = SdkClient(openai_response(GOOD))
+    client.responses = normal.responses
+
+    async def accepted(request: httpx2.Request):
+        batch = await create(**json.loads(request.content))
+        client.end(batch.id)
+        return httpx2.Response(200, content=content, headers={"content-type": "application/json"})
+
+    async with openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        _strict_response_validation=strict,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(accepted)),
+    ) as sdk:
+        client.batches.create = sdk.batches.create
+        gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
+        try:
+            answer = await asyncio.wait_for(gw.ask("brief", ask(1)), 5)
+        finally:
+            await gw.close()
+    assert client.listings == 1 and normal.sent == []
+    assert answer.usage.service_tier == "batch"
+    (row,) = await calls(conn)
+    assert (row["batch_id"], row["cost"], row["answered"]) == (
+        "batch_1",
+        pytest.approx(SOL_BATCHED),
+        True,
+    )
+
+
+async def test_an_unreadable_upload_reply_cannot_have_created_a_batch():
+    def unreadable(request):
+        return httpx2.Response(200, content=b"{", headers={"content-type": "application/json"})
+
+    staged = Staged()
+    async with openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(unreadable)),
+    ) as sdk:
+        with pytest.raises(ProviderError) as caught:
+            await OpenAIProvider(client=sdk).submit([("key", SOL, ask(1))], staged)
+    assert staged == [] and not caught.value.unanswered and not caught.value.timeout
 
 
 @pytest.mark.parametrize("failure", ["server", "lost", "hang"])
@@ -1746,10 +1856,22 @@ async def test_an_anthropic_batch_that_may_not_have_been_made_sends_its_calls_no
     await gw.close()
 
 
-async def test_an_openai_batch_line_billed_and_failed_is_settled_on_its_row_and_asked_again(
-    conn: Session, db
+@pytest.mark.parametrize(
+    ("body", "error", "cost"),
+    [
+        (openai_body(status="failed", error=FAILED), "provider: response failed", SOL_BATCHED),
+        (
+            openai_body() | {"output": ["private-account"]},
+            "provider: unreadable reply",
+            SOL_BATCHED,
+        ),
+        (openai_body() | {"output": [], "usage": {}}, "provider: unreadable reply", None),
+    ],
+)
+async def test_an_openai_batch_line_that_failed_is_settled_on_its_row_and_asked_again(
+    conn: Session, db, body, error, cost
 ):
-    client = OpenAIBatches(lambda body: openai_body(status="failed", error=FAILED))
+    client = OpenAIBatches(lambda request: body)
     client.responses = SimpleNamespace(create=SdkClient(openai_response(GOOD)).responses.create)
     gw, _, _ = openai_batching(CallJournal(db, await started(conn, "nightly")), client)
     asked = asyncio.create_task(gw.ask("brief", ask(1)))
@@ -1757,8 +1879,9 @@ async def test_an_openai_batch_line_billed_and_failed_is_settled_on_its_row_and_
     client.end("batch_1")
     assert (await asked).value.yes
     batched, normal = await calls(conn)
-    assert (batched["batch_id"], batched["cost"]) == ("batch_1", pytest.approx(SOL_BATCHED))
-    assert batched["error"].startswith("provider: response failed")
+    assert batched["batch_id"] == "batch_1"
+    assert batched["cost"] == (pytest.approx(cost) if cost is not None else None)
+    assert batched["error"].startswith(error)
     assert (normal["batch_id"], normal["error"], normal["answered"]) == (None, None, True)
     assert normal["cost"] == pytest.approx(2 * SOL_BATCHED)  # the normal call's full price
     assert await configured(conn) == [("gpt-6.2-sol", "high")] * 2  # as configured, both
@@ -2030,7 +2153,7 @@ async def test_a_batch_refused_for_the_account_as_it_is_made_is_observed_with_it
 
     async def refused(requests, staged):
         await staged(None)
-        raise ProviderError("AuthenticationError: invalid x-api-key", account=True)
+        raise ProviderError("AuthenticationError (HTTP 401)", account=True)
 
     monkeypatch.setattr(anthropic, "submit", refused)
     tally = calls_store.tally
@@ -2045,8 +2168,8 @@ async def test_a_batch_refused_for_the_account_as_it_is_made_is_observed_with_it
         await gw.ask("brief", ask(1))
     assert found.value.kind == "account"
     seen = (await in_read(conn, calls_store.observations))["anthropic"]
-    assert "invalid x-api-key" in seen["account_error"]
-    assert (await calls(conn))[1]["error"] == "account: AuthenticationError: invalid x-api-key"
+    assert "AuthenticationError (HTTP 401)" in seen["account_error"]
+    assert (await calls(conn))[1]["error"] == "account: AuthenticationError (HTTP 401)"
     await gw.close()
 
 

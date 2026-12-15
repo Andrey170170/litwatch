@@ -59,7 +59,9 @@ job's usage and records it with the attempt (unknown when the job was lost befor
 A failed job says whose failure it was: the paper's (no card submitted within the job's budget, an invalid card) or
 the service's (its model call failed: a sign-in expired, a usage limit, the provider); an error submitting or following
 a job is the service's, except a submission turned down for what it is (a 4xx other than 404, 408 and 429, an
-unknown extension included), which is the paper's ([pipeline.md](pipeline.md), section 6). A submission carries its
+unknown extension included), which is the paper's ([pipeline.md](pipeline.md), section 6). For Deep reads and
+release-link finds, Litwatch keeps known failure causes and limits. An unfamiliar provider message becomes
+a generic failure, with the reported usage still attached. A submission carries its
 attempt as an idempotency key, which `deep` answers with the job it already started for it, so a submission retried
 after a lost reply never starts a second job. Only the paper's counts
 against it; the service's pauses the queue and shows on the status
@@ -81,7 +83,8 @@ JavaScript. Each attempt keeps the job's trace (its turns, cells, host calls wit
 by `litwatch deep trace`; `litwatch deep notes` lists the cards' process notes (decision 81). A card may carry **process notes**: what the
 agent could not do because of its tools, access or budget, written by the model or added by the service for a fetch
 refused or failed on the network, the fetch budget used up, or a cell timeout (decision 82). They go to neither
-Zotero nor Notion.
+Zotero nor Notion. Litwatch removes credentials, signed URLs and account metadata from the
+trace, reviews and process notes before storing or displaying them.
 
 A card's automatic reasons are its own, not the library's: picks are not saved (decision 3) and still get cards. When
 the pass is about to start, `deep` checks its reason still holds: for a Focus must read, the effective grade is still

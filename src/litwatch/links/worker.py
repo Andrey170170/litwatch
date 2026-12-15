@@ -41,6 +41,7 @@ from litwatch.archive import (
 from litwatch.core import Paper
 from litwatch.core.fulltext import TEXT_WAIT
 from litwatch.core.links import RECHECK_EVERY, ReleaseLink, rechecked_again
+from litwatch.core.privacy import deep_failure
 from litwatch.core.work import WorkItem
 from litwatch.gates.database import DatabaseGate
 from litwatch.gates.work import Done, Later, TerminalError
@@ -106,7 +107,7 @@ class FindWorker:
             return Later(datetime.now(UTC) + PAUSE)
         paid = {"model": found.model, "usage": found.usage}
         if found.answer is None:
-            result = {"failed": found.error or "the find gave no answer"} | paid
+            result = {"failed": deep_failure(found.error or "the find gave no answer")} | paid
         else:
             result = {"links": len(found.answer.links)} | paid
         async with self.db.write("record a find", taxonomy="shared", papers=[paper_id]) as unit:

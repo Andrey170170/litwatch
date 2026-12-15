@@ -982,12 +982,14 @@ async def test_an_attempt_no_review_ran_for_prints_none(db: Session, tmp_path, m
 async def test_a_service_failure_counts_against_nothing_and_pauses_the_whole_queue(db: Session):
     await grade(db, Fit.CENTRAL)
     await grade(db, Fit.CENTRAL, Q.id)
-    signed_out = {"error": "not running on the ChatGPT subscription", "failure": "service"}
+    cause = "not running on the ChatGPT subscription"
+    signed_out = {"error": cause + ": private refresh detail", "failure": "service"}
     fake = FakeDeep(signed_out | {"stats": USAGE, "trace": []})
     d = make(fake)
     assert await work(db, with_text(P, Q), d) == {"card_service_failed": 1}
     (failed,) = await attempts(db)
     assert (failed["failure"], failed["usage"]) == ("service", USAGE)
+    assert failed["error"] == cause
     assert failed["service_failed_at"] is not None
     (tried,) = await deep_rows(db, failed["paper_id"])
     assert (tried["state"], tried["failed_runs"]) == ("ready", 0)  # back in the queue, uncounted
@@ -1032,7 +1034,9 @@ async def deep_status(conn: Session, d: Deep) -> dict:
 
 async def test_the_deep_component_reads_the_sign_in_and_a_service_failure_until_a_card(db: Session):
     await grade(db, Fit.CENTRAL)
-    fake = FakeDeep({"error": "usage limit reached", "failure": "service", "trace": []})
+    fake = FakeDeep(
+        {"error": "usage limit reached for private-canary", "failure": "service", "trace": []}
+    )
     d = make(fake)
     assert (await deep_status(db, d))["status"] == "healthy"
     fake.auth = {"state": "missing", "detail": "no credential stored; run `login`"}
@@ -1046,6 +1050,8 @@ async def test_the_deep_component_reads_the_sign_in_and_a_service_failure_until_
     failed = await deep_status(db, d)
     assert failed["status"] == "degraded"
     assert "service failure at" in failed["reason"] and "usage limit reached" in failed["reason"]
+    assert "private-canary" not in failed["reason"]
+    assert "private-canary" not in str(await attempts(db))
     # It holds after the pause, until the service makes a card again.
     await unpause(db)
     assert (await deep_status(db, d))["status"] == "degraded"

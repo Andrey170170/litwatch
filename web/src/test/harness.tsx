@@ -5,6 +5,7 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
+import { Profiler, type ProfilerOnRenderCallback } from "react";
 import { vi } from "vitest";
 import { createAppRouter } from "@/router";
 
@@ -41,13 +42,14 @@ export function freshClient() {
   return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } });
 }
 
-export function renderApp(path: string, client = freshClient()) {
+export function renderApp(path: string, client = freshClient(), onRender?: ProfilerOnRenderCallback) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
-  const view = render(
+  const app = (
     <QueryClientProvider client={client}>
       <RouterProvider router={router} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(onRender ? <Profiler id={path} onRender={onRender}>{app}</Profiler> : app);
   return { ...view, router };
 }
 

@@ -19,6 +19,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any, TypedDict
 
+from litwatch.core.privacy import diagnostic
 from litwatch.core.work import SETTLE, SETTLE_KEY, ItemState, WorkItem
 from litwatch.feedback import word
 from litwatch.gates.database import DatabaseGate, LeaseLostError
@@ -50,7 +51,9 @@ def failing(item: WorkItem | None) -> Failing | None:
     failures = scope.get("failures", 0)
     if not isinstance(failures, int) or failures < SHOWN:
         return None
-    return Failing(failures=failures, error=str(scope.get("error")), failed_at=scope["failed_at"])
+    return Failing(
+        failures=failures, error=diagnostic(str(scope.get("error"))), failed_at=scope["failed_at"]
+    )
 
 
 class SettleWorker:

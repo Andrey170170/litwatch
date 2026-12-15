@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hmac
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -49,20 +49,23 @@ def token_ok(request: Request, given: str | None) -> bool:
     return _same(given, request.app.state.token)
 
 
-def authorised(request: Request) -> None:
+def authorised(request: Request) -> Literal["owner", "read"]:
     """The token as a bearer header or the cookie. Either is enough, so a stale cookie does
     not block a good header. The read token, as a bearer header only, is good for reading
     papers (`READABLE`, GET) and answers 403 everywhere else."""
     scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
     bearer = bearer if scheme.lower() == "bearer" else None
     if any(token_ok(request, g) for g in (request.cookies.get(COOKIE), bearer)):
-        return
+        return "owner"
     if _same(bearer, request.app.state.read_token):
         route = request.scope.get("route")
         if request.method == "GET" and getattr(route, "path", None) in READABLE:
-            return
+            return "read"
         raise HTTPException(status_code=403, detail="the read token only reads papers")
     raise HTTPException(status_code=401, detail="missing or wrong token")
+
+
+Access = Annotated[Literal["owner", "read"], Depends(authorised)]
 
 
 async def _db(request: Request) -> DatabaseGate:

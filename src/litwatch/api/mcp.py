@@ -481,7 +481,7 @@ def build(state: State) -> MCPServer:
             ) from exc
         except ArchiveError as exc:
             raise ToolError(
-                f"The archive failed to give arXiv:{pid}'s {what} ({exc}); try again in a minute."
+                f"The archive failed to give arXiv:{pid}'s {what}; try again in a minute."
             ) from exc
 
     async def _text(paper_id: str) -> tuple[Paper, PaperText, bool]:
@@ -586,7 +586,7 @@ def build(state: State) -> MCPServer:
         except pages.NoSuchPage as exc:
             raise NotFoundError(f"arXiv:{paper.id}v{paper.version}: {exc}.") from exc
         except pages.UnreadablePdf as exc:
-            raise ToolError(f"The PDF of arXiv:{paper.id} cannot be read ({exc}).") from exc
+            raise ToolError(f"The PDF of arXiv:{paper.id} cannot be read.") from exc
         except TimeoutError as exc:
             raise ToolError(
                 f"Rendering arXiv:{paper.id}'s page did not finish in time; try again."
@@ -888,8 +888,6 @@ def _digest_answer(d: s.Digest) -> str:
         f"{_words(d.state)} · {c.papers} papers, {c.picks} picks, {c.central} central, "
         f"{c.related} related, {c.must_read} must read, {c.updated} updated"
     )
-    if d.error:
-        out.append(f"It failed: {d.error}")
     if d.gist:
         out += ["", "## Gist", d.gist]
     if d.text:

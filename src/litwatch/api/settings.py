@@ -72,7 +72,7 @@ class Resort(BaseModel):
     `feedback.resort.SHOWN` times in a row: it is tried again, its papers still re-sorting."""
 
     failures: int
-    error: str
+    error: s.Diagnostic
     failed_at: datetime
 
 
@@ -610,7 +610,7 @@ class GradedOut(BaseModel):
 
     graded: bool
     fit: Fit | None = None
-    error: str | None = None
+    error: s.Diagnostic | None = None
 
 
 @router.post("/grading/{topic}/{paper_id:path}/now", responses=WAITING)

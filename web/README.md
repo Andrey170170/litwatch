@@ -12,6 +12,8 @@ paper's page, Settings, the Digest, and on the phone the gestures, the PWA and i
 - `pnpm generate:read` regenerates `src/deepread/read.d.ts` from `src/deepread/read.schema.json`; the deep service
   writes that file from its schema with `npm run read-schema` in `deep/`. CI runs both and fails on a difference.
 - `pnpm typecheck`, `pnpm test`.
+- `pnpm perf` checks the [A4 V9](../docs/plans/a4-telemetry.md#v9-regressions-are-measurable) web budgets
+  separately from the ordinary tests. Run it in `web/` with the locked dependencies and Node 24. It needs no server.
 
 The build has a second page, `render.html` (`src/deepread/render.tsx`), served at `/render.html`: the Deep read's
 components with no app around them and no API call. The deep service's browser opens it and calls
@@ -19,6 +21,19 @@ components with no app around them and no API call. The deep service's browser o
 `data-render="ready"` on `<html>` (`"error"` with `data-render-error` when it cannot be). `figures` maps a figure's
 name to a URL, a data URL there; `topics` maps a lens's topic slug to its colour; `theme` is `"light"` or `"dark"`.
 A section is `#dr-<section id>`, a block `[data-block="<section id>.<index>"]`.
+
+## Performance budgets
+
+The check builds in memory and sums gzip bytes per file for the app's JavaScript and CSS, counting shared
+imports once. It excludes HTML, fonts, images and code used only by `render.html`. Every route currently loads
+in the initial bundle, so each costs the same on first load and zero extra on navigation. A dynamic import
+fails the check until its route has a budget. The ceiling is the largest whole byte count within 5% above baseline.
+
+Each URL gets a fresh desktop mount with the app router, an empty query cache, a fixed clock and scripted
+responses. React Profiler counts commits of the whole mounted tree through the loaded page, including the
+Settings redirect and dependent reads, before polling. Searches open directly on results. These counts measure
+updates to the tree, independent of how many components render in one commit. Review and justify any increase
+in [the budgets](bench/flows.ts) in the same change. The runner never updates them.
 
 ## Layout
 

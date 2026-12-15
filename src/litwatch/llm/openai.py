@@ -7,18 +7,19 @@ its charge unknown."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-from collections.abc import Generator
 from typing import Any
 
-import httpx2  # the HTTP client this SDK is built on
 import openai
 from openai import AsyncOpenAI
 from openai.lib._pydantic import to_strict_json_schema
 
 from litwatch.config import RoleConfig
+from litwatch.core.privacy import diagnostic
+from litwatch.llm import _sdk
+from litwatch.llm._sdk import billing, created_id, errors, label, service_tier
+from litwatch.llm._sdk import reason as failure_reason
 from litwatch.llm.batches import Answered, Staged
 from litwatch.llm.prices import openai_cost, openai_model
 from litwatch.llm.types import ACCOUNT_STATUSES, ProviderError, Reply, Request, Stop, Usage
@@ -30,17 +31,6 @@ BASE_URL = "https://api.openai.com/v1"
 ENDPOINT = "/v1/responses"
 # Normal calls ask for it, so a reply is priced only at the rate it was served at.
 TIER = "default"
-# A 429 that is the account's rather than the rate's: its credit, spend or usage limit used up
-# (OpenAI's error codes guide). Asking again does not help.
-BILLING = frozenset(
-    {
-        "credit_balance_exhausted",
-        "organization_spend_limit_exceeded",
-        "project_spend_limit_exceeded",
-        "organization_usage_limit_exceeded",
-        "insufficient_quota",
-    }
-)
 # A request declined for its content, by its error's code (the SDK's `ResponseError` lists
 # them): a refusal, which goes down the role's list, rather than a provider's failure.
 DECLINED = frozenset({"invalid_prompt", "bio_policy", "misalignment_policy_violation"})
@@ -56,6 +46,10 @@ STATUSES = {
     "failed": "ended",  # its input was refused: nothing is answered
 }
 LISTED = 100  # batches per page, looking for the one made from a file (`find`)
+
+
+def _model(value: object) -> str:
+    return label(value, r"(?:gpt-|o[0-9])[a-z0-9.-]*") or "unknown"
 
 
 def _status(status: str) -> str:
@@ -104,14 +98,7 @@ def responses_request(role: RoleConfig, request: Request) -> dict[str, Any]:
 def _declined(error: Any) -> str | None:
     """The refusal category of an error about the request's content, else None."""
     code = error.get("code") if isinstance(error, dict) else None
-    return code if code in DECLINED else None
-
-
-def _billing(error: Any) -> bool:
-    """Whether a 429's error is the account's limit rather than the rate's."""
-    if not isinstance(error, dict):
-        return False
-    return error.get("code") in BILLING or error.get("type") == "insufficient_quota"
+    return code if isinstance(code, str) and code in DECLINED else None
 
 
 def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = False) -> Reply:
@@ -121,62 +108,108 @@ def reply_of(body: dict[str, Any], role: RoleConfig | None, *, batch: bool = Fal
     call awaits) the model is the response's and the effort unknown. A response that failed is
     a provider error that carries its usage, but for one declined for its content, which is a
     refusal. The reply keeps the role's model, and is priced as the response's."""
-    served = body.get("model") or (role.model if role else "")
+    served = _model(body.get("model") or (role.model if role else ""))
     model = role.model if role else openai_model(served)
-    tier = "batch" if batch else body.get("service_tier")
-    u = body.get("usage")
-    cost = None
-    cache_read = cache_write = reasoning = None
-    if u:
-        details = u.get("input_tokens_details") or {}
-        cache_read = details.get("cached_tokens", 0)
-        cache_write = details.get("cache_write_tokens", 0)
-        reasoning = (u.get("output_tokens_details") or {}).get("reasoning_tokens")
-        if batch or tier == TIER:
-            cost = openai_cost(
-                served, u["input_tokens"], cache_read, cache_write, u["output_tokens"], batch=batch
-            )
-        else:
-            log.warning("%s served at the %s tier, its cost is not recorded", model, tier)
+    tier = "batch" if batch else service_tier(body.get("service_tier"))
     usage = Usage(
         model=model,
         via="openai",
         effort=role.effort if role else None,
-        prompt_tokens=u["input_tokens"] if u else 0,
-        completion_tokens=u["output_tokens"] if u else 0,
-        cost=cost,
-        generation_id=body.get("id"),
+        generation_id=label(body.get("id"), r"resp_[a-zA-Z0-9_-]+"),
         provider="openai",
         service_tier=tier,
-        cached_tokens=cache_read,
-        cache_write_tokens=cache_write,
-        reasoning_tokens=reasoning,
     )
     status = body.get("status")
+    error = body.get("error")
+    declined = _refusal(error, usage) if status == "failed" else None
+    filtered = (
+        status == "incomplete"
+        and _sdk.metadata(body.get("incomplete_details")).get("reason") == "content_filter"
+    )
+    parts, malformed = _parts(body.get("output"))
+    refusals = [p.get("refusal") for p in parts if p.get("type") == "refusal"]
+    try:
+        _account(usage, body.get("usage"), served, batch)
+    except ProviderError:
+        if status != "failed" and not (filtered or refusals):
+            raise
+    if declined:
+        return declined
+    texts = [p.get("text") for p in parts if p.get("type") == "output_text"]
+    if refusals or filtered:
+        text = "".join(t for t in texts if isinstance(t, str))
+        if refusals:
+            said = "\n\n".join(s for s in (text, *refusals) if isinstance(s, str) and s)
+            return Reply(
+                diagnostic(text), Stop.REFUSED, usage, refusal="unspecified", raw=diagnostic(said)
+            )
+        return Reply(diagnostic(text), Stop.REFUSED, usage, refusal="content_filter")
     if status == "failed":
-        error = body.get("error") or {}
-        if refused := _refusal(error, usage):
-            return refused
-        transient = error.get("code") in ("server_error", "rate_limit_exceeded")
-        raise ProviderError(f"response failed: {error}", transient=transient, usage=usage)
-    parts = [
-        part
-        for item in body.get("output") or []
-        if item.get("type") == "message"
-        for part in item.get("content") or []
-    ]
-    text = "".join(p.get("text") or "" for p in parts if p.get("type") == "output_text")
-    if refusals := [p.get("refusal") or "" for p in parts if p.get("type") == "refusal"]:
-        said = "\n\n".join(filter(None, (text, *refusals)))
-        return Reply(text, Stop.REFUSED, usage, refusal="unspecified", raw=said)
+        error = _sdk.optional_fields(error, usage)
+        code = error.get("code")
+        transient = code in ("server_error", "rate_limit_exceeded")
+        detail = failure_reason(error) or "unknown error"
+        raise ProviderError(f"response failed: {detail}", transient=transient, usage=usage)
+    if malformed:
+        raise _sdk.unreadable(usage)
+    text = "".join(_sdk.string(t, usage) for t in texts)
     if status == "incomplete":
-        reason = (body.get("incomplete_details") or {}).get("reason")
-        if reason == "content_filter":
-            return Reply(text, Stop.REFUSED, usage, refusal="content_filter")
+        _sdk.optional_fields(body.get("incomplete_details"), usage)
         return Reply(text, Stop.TRUNCATED, usage)
     if status != "completed":
-        raise ProviderError(f"the response is {status}", transient=True, usage=usage)
+        state = status if status in ("cancelled", "queued", "in_progress") else "unknown"
+        raise ProviderError(f"the response is {state}", transient=True, usage=usage)
     return Reply(text, Stop.COMPLETE, usage)
+
+
+def _parts(output: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Keep explicit refusals even among broken siblings. Reject malformed answers."""
+    if output is None:
+        return [], False
+    if not isinstance(output, list):
+        return [], True
+    parts = []
+    malformed = False
+    for item in output:
+        if not isinstance(item, dict):
+            malformed = True
+            continue
+        if item.get("type") != "message":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            malformed = True
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(part)
+            else:
+                malformed = True
+    return parts, malformed
+
+
+def _account(usage: Usage, value: Any, served: str, batch: bool) -> None:
+    """Publish counts together. Reasoning tokens are optional and do not affect price."""
+    if value is None:
+        return
+    u = _sdk.fields(value)
+    prompt = _sdk.tokens(u.get("input_tokens"))
+    completion = _sdk.tokens(u.get("output_tokens"))
+    details = _sdk.optional_fields(u.get("input_tokens_details"))
+    cache_read = _sdk.tokens(details.get("cached_tokens", 0))
+    cache_write = _sdk.tokens(details.get("cache_write_tokens", 0))
+    if cache_read + cache_write > prompt:
+        raise _sdk.unreadable()
+    usage.prompt_tokens, usage.completion_tokens = prompt, completion
+    usage.cached_tokens, usage.cache_write_tokens = cache_read, cache_write
+    if batch or usage.service_tier == TIER:
+        usage.cost = openai_cost(served, prompt, cache_read, cache_write, completion, batch=batch)
+    else:
+        log.warning(
+            "%s served at the %s tier, its cost is not recorded", usage.model, usage.service_tier
+        )
+    output = _sdk.optional_fields(u.get("output_tokens_details"), usage)
+    usage.reasoning_tokens = _sdk.optional_tokens(output.get("reasoning_tokens"), usage)
 
 
 def _refusal(error: Any, usage: Usage) -> Reply | None:
@@ -184,33 +217,7 @@ def _refusal(error: Any, usage: Usage) -> Reply | None:
     HTTP 400's, a failed response's, a batch's error line's alike."""
     if (category := _declined(error)) is None:
         return None
-    return Reply("", Stop.REFUSED, usage, refusal=category, raw=json.dumps(error, default=str))
-
-
-@contextlib.contextmanager
-def _errors() -> Generator[None]:
-    """The SDK's failures as provider errors, for the gateway's retries and the batcher."""
-    try:
-        yield
-    except openai.APITimeoutError as exc:
-        if isinstance(exc.__cause__, httpx2.ConnectTimeout):
-            # The connection never opened, so nothing was sent: worth another attempt.
-            raise ProviderError("APITimeoutError while connecting", transient=True) from exc
-        raise ProviderError(type(exc).__name__, timeout=True) from exc
-    except openai.APIConnectionError as exc:
-        if isinstance(exc.__cause__, httpx2.ConnectError):  # never opened: nothing was sent
-            raise ProviderError("APIConnectionError while connecting", transient=True) from exc
-        # It may have been sent: billed or not.
-        raise ProviderError(type(exc).__name__, transient=True, unanswered=True) from exc
-    except openai.RateLimitError as exc:
-        if _billing(exc.body):
-            raise ProviderError(f"{type(exc).__name__}: {exc}", account=True) from exc
-        raise ProviderError(type(exc).__name__, transient=True) from exc
-    except openai.InternalServerError as exc:  # any 5xx: it may have run, billed or not
-        raise ProviderError(type(exc).__name__, transient=True, unanswered=True) from exc
-    except openai.APIError as exc:
-        account = getattr(exc, "status_code", None) in ACCOUNT_STATUSES
-        raise ProviderError(f"{type(exc).__name__}: {exc}", account=account) from exc
+    return Reply("", Stop.REFUSED, usage, refusal=category, raw=json.dumps({"code": category}))
 
 
 def _answer(line: dict[str, Any], batch_id: str, model: str) -> Answered:
@@ -223,7 +230,7 @@ def _answer(line: dict[str, Any], batch_id: str, model: str) -> Answered:
     body = response.get("body") or {}
     if code == 200:
         try:
-            return reply_of(body, None, batch=True)
+            return reply_of(_sdk.fields(body), None, batch=True)
         except ProviderError as exc:
             return exc
     error = body.get("error") or line.get("error") or {}
@@ -231,8 +238,9 @@ def _answer(line: dict[str, Any], batch_id: str, model: str) -> Answered:
     unbilled = Usage(model=model, via="openai", cost=0.0, service_tier="batch")
     if refused := _refusal(error, unbilled):
         return refused
-    if code in ACCOUNT_STATUSES or (code == 429 and _billing(error)):
-        return ProviderError(f"{error.get('code') or code} in batch {batch_id}", account=True)
+    if code in ACCOUNT_STATUSES or (code == 429 and billing(error)):
+        why = failure_reason(error) or "account error"
+        return ProviderError(f"HTTP {code} in batch {batch_id}: {why}", account=True)
     return None
 
 
@@ -249,7 +257,7 @@ class OpenAIProvider:
 
     async def complete(self, role: RoleConfig, request: Request) -> Reply:
         body: dict[str, Any] = {**responses_request(role, request), "service_tier": TIER}
-        with _errors():
+        with errors():
             try:
                 response = await self.client.responses.create(**body)
             except (openai.BadRequestError, openai.PermissionDeniedError) as exc:
@@ -257,15 +265,15 @@ class OpenAIProvider:
                 if (refused := _refusal(exc.body, usage)) is None:  # an answered error, not billed
                     raise
                 return refused
-        return reply_of(response.model_dump(), role)
+        return reply_of(_sdk.fields(response), role)
 
     # The Batch API (models.md, batches): `custom_id` is the gateway's request key.
 
     async def submit(self, requests: list[tuple[str, RoleConfig, Request]], staged: Staged) -> str:
         """The batch's id. Its input file is uploaded first and `staged` its id, so a batch
         whose creation lost its reply can be found by its file (`find`) rather than sent twice
-        (P1). A creation that timed out, lost its connection or failed on the server may have
-        made the batch (`unanswered`, `timeout`); any other error made none."""
+        (P1). A timeout, a lost or unreadable reply or a server failure may have made the
+        batch (`unanswered`, `timeout`); any other error made none."""
         lines = [
             json.dumps(
                 {
@@ -280,29 +288,29 @@ class OpenAIProvider:
         ]
         upload = ("requests.jsonl", "\n".join(lines).encode(), "application/jsonl")
         try:
-            with _errors():
-                file = await self.client.files.create(file=upload, purpose="batch")
+            with errors():
+                file_id = created_id(await self.client.files.create(file=upload, purpose="batch"))
         except ProviderError as exc:
             if exc.account:
                 raise
             # No batch can come of a file not known to be uploaded.
             raise ProviderError(f"the batch's file was not uploaded: {exc}") from exc
-        await staged(file.id)
-        with _errors():
+        await staged(file_id)
+        with errors():
             batch = await self.client.batches.create(
-                input_file_id=file.id, endpoint=ENDPOINT, completion_window="24h"
+                input_file_id=file_id, endpoint=ENDPOINT, completion_window="24h"
             )
-        return batch.id
+        return created_id(batch)
 
     async def find(self, reference: str | None) -> str | None:
         """The batch made of the input file `reference`, in any state, through every page of
         the list; None when there is none (yet)."""
         if reference is None:
             return None
-        with _errors():
+        with errors():
             async for batch in self.client.batches.list(limit=LISTED):
                 if batch.input_file_id == reference:
-                    return batch.id
+                    return created_id(batch)
         return None
 
     async def _batch(self, batch_id: str) -> Any:
@@ -315,12 +323,12 @@ class OpenAIProvider:
     async def status(self, batch_id: str) -> str:
         """`in_progress`, `canceling` or `ended`; `gone` when the API has no such batch (deleted,
         or the key is another project's)."""
-        with _errors():
+        with errors():
             batch = await self._batch(batch_id)
         return "gone" if batch is None else _status(batch.status)
 
     async def cancel(self, batch_id: str) -> None:
-        with _errors():
+        with errors():
             if (batch := await self._batch(batch_id)) is not None:
                 await self.client.batches.cancel(batch.id)
 
@@ -328,13 +336,15 @@ class OpenAIProvider:
         """Each request's answer, by its key, from the batch's output and error files
         (`_answer`). A request neither file names was not answered."""
         found: dict[str, Answered] = {}
-        with _errors():
+        with errors():
             batch = await self._batch(batch_id)
             if batch is None:
                 raise ProviderError(f"batch {batch_id} is gone")
             if batch.status == "failed":
-                log.warning("batch %s failed: %s", batch_id, batch.errors)
-            model = openai_model(batch.model or "")
+                entries = _sdk.metadata(getattr(batch, "errors", None)).get("data")
+                why = failure_reason(entries[0]) if isinstance(entries, list) and entries else None
+                log.warning("batch %s failed: %s", batch_id, why or "unknown error")
+            model = openai_model(_model(batch.model))
             for file_id in (batch.output_file_id, batch.error_file_id):
                 if file_id is None:
                     continue

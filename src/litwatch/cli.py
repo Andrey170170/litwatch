@@ -704,7 +704,7 @@ def deep_trace(
     attempt: Annotated[
         int | None, typer.Option(help="The attempt, numbered from 1 as listed; default the latest.")
     ] = None,
-    as_json: Annotated[bool, typer.Option("--json", help="Everything, uncut, as JSON.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Full redacted trace as JSON.")] = False,
     config: ConfigPath = None,
 ) -> None:
     """The paper's Deep attempts, then one attempt's trace: its turns, cells, host calls with
