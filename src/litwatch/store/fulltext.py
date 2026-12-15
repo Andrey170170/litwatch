@@ -96,6 +96,9 @@ async def night_swept(
     on the night's run and the step in this unit. A step tried again finds it done
     (`scope.swept`), so neither is counted twice and no pass the night has failed is retried
     again. The unit holds the taxonomy lock shared, as `retry_failed` does."""
+    # Cancellation and step completion take the child row before the parent.
+    if step_id is not None:
+        await work.hold(unit, step_id)
     await work.hold(unit, night_id)
     row = await (
         await unit.execute(

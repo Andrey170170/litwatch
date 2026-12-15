@@ -152,7 +152,11 @@ BEGIN
         END IF;
     END IF;
 
-    IF NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
+    -- A repeated passes scan is active, but may keep failing at the same
+    -- retry sweep. Only a new tally or completion clears that failure streak.
+    IF (NEW.progress_at > coalesce(OLD.progress_at, '-infinity')
+        AND (NEW.kind <> 'nightly:passes' OR NEW.progress IS DISTINCT FROM OLD.progress
+             OR OLD.consecutive_failures = 0))
         OR NEW.outcome = 'done' OR NEW.attempt_outcome = 'turn'
         OR (NEW.attempt_outcome = 'wait' AND NEW.wait_reason IN ('turn', 'poll', 'schedule')) THEN
         IF work_failure(OLD, at_time) IS NOT NULL

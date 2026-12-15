@@ -39,6 +39,7 @@ class Recorder:
         self.stopping = False
         self._saved_drops = 0
         self.ready = asyncio.Event()
+        self._marked = False
         self._started = False
         self.next_sample = self.started
 
@@ -145,6 +146,8 @@ class Recorder:
                     self.db.write("telemetry", bounded=True) as unit,
                 ):
                     deadline.reschedule(asyncio.get_running_loop().time() + 1.5)
+                    if not self._marked:
+                        await telemetry.start(unit, self.session, self.started)
                     await telemetry.flush(unit, batch)
                     now = datetime.now(UTC)
                     if now >= self.next_sample and not self.stopping:
@@ -159,6 +162,7 @@ class Recorder:
                     return
                 await asyncio.sleep(0.1 * (attempt + 1))
             else:
+                self._marked = True
                 self._saved_drops = batch.dropped
                 self._started = True
                 return
@@ -168,6 +172,7 @@ class Recorder:
             try:
                 async with asyncio.timeout(1), self.db.write("telemetry", bounded=True) as unit:
                     await telemetry.start(unit, self.session, self.started)
+                self._marked = True
             except Exception:
                 log.warning("telemetry: could not mark startup, possible gap")
             finally:

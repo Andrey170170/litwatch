@@ -583,11 +583,9 @@ async def ensure(
     return await submit(unit, work, key, not_before=not_before, _ensure=True)
 
 
-async def hold(unit: WriteUnit, parent_id: int) -> None:
-    """Lock the parent's row as a child's end does (`FOR NO KEY UPDATE`, as its turns do), to the
-    unit's end: a nightly's, as its passes step records its retry sweep once
-    (`store.fulltext.night_swept`)."""
-    await _hold_parent(unit, parent_id)
+async def hold(unit: WriteUnit, item_id: int) -> None:
+    """Lock a row for update beside lease fences. Take a step before its parent."""
+    await _hold_parent(unit, item_id)
 
 
 async def merge_scope(unit: WriteUnit, item_id: int, values: dict[str, Any]) -> None:

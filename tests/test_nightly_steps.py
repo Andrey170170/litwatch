@@ -2078,3 +2078,40 @@ async def test_a_parent_keeps_alive_only_the_run_it_owns_now(conn: Session, db):
         conn, f"SELECT r.id FROM runs r WHERE r.id = ANY(%s) AND {runs.ALIVE}", [run_id, earlier]
     )
     assert [r["id"] for r in found] == [run_id]
+
+
+async def test_sweep_and_cancel_lock_the_step_before_the_parent(conn: Session, db):
+    from tests.working import waiting_on_a_lock
+
+    parent, _ = await open_night(conn, db)
+    await conn.execute(
+        "UPDATE work_items SET kind=%s WHERE id=%s", (NIGHTLY_COMMAND.kind, parent.id)
+    )
+    step_item = await submit(db, night_step("passes"), "sweep", parent=parent.id)
+    ready = asyncio.Event()
+
+    async def sweep():
+        await ready.wait()
+        async with db.write("sweep", taxonomy="shared") as unit:
+            await fulltext_store.night_swept(
+                unit, parent.id, reconciled=1, runs=3, step_id=step_item.id
+            )
+
+    async def waiting():
+        return await waiting_on_a_lock(conn, "SELECT 1 FROM work_items") or await waiting_on_a_lock(
+            conn, "UPDATE work_items SET progress"
+        )
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(sweep())
+        async with db.write("cancel") as unit:
+            # Pause cancellation after its first lock while the sweep starts.
+            await unit.execute(
+                "SELECT 1 FROM work_items WHERE id=%s FOR NO KEY UPDATE", (step_item.id,)
+            )
+            ready.set()
+            await until(waiting, "sweep blocked on the step")
+            cancelled = await queue.cancel(unit, parent.id)
+            assert cancelled and cancelled.cancel_asked
+    (row,) = await rows(conn, "SELECT progress FROM work_items WHERE id=%s", step_item.id)
+    assert row["progress"]["fulltext_reconciled"] == 1

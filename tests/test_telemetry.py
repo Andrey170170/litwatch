@@ -400,3 +400,24 @@ async def test_work_gate_operations_remain_distinct(db: DatabaseGate):
     async with db.read("operations") as unit:
         names = {r["operation"] for r in await telemetry.stats(unit, gate="database")}
         assert {"work: take", "work: renew"} <= names
+
+
+async def test_first_flush_repairs_a_missed_session_marker(db: DatabaseGate, monkeypatch):
+    previous = Recorder(db)
+    async with db.write("interrupted session") as unit:
+        await telemetry.start(unit, previous.session, previous.started)
+    start = telemetry.start
+    failed = False
+
+    async def unavailable_once(*args):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise TimeoutError
+        await start(*args)
+
+    monkeypatch.setattr(telemetry, "start", unavailable_once)
+    async with Recorder(db).running():
+        pass
+    async with db.read("gaps") as unit:
+        assert failed and any(g["interrupted"] for g in await telemetry.gaps(unit, 10))

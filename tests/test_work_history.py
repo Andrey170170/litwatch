@@ -6,11 +6,12 @@ from decimal import Decimal
 
 from litwatch.core import work
 from litwatch.core.work import Outcome, WorkItem
+from litwatch.gates.context import Work, working
 from litwatch.gates.database import PoolTimeoutError
 from litwatch.gates.work import Later, WorkGate
 from litwatch.jobs.orchestrator import OrchestratorWorker, Turn
 from litwatch.store import db as migrations
-from litwatch.store import telemetry
+from litwatch.store import night_progress, telemetry
 from litwatch.store import work as queue
 from litwatch.store import work_history as records
 from tests.conftest import gate_on
@@ -401,3 +402,21 @@ async def test_item_history_links_all_runs_and_pages_only_retained_attempts(conn
     earlier = await in_read(conn, records.history, item.id, limit=2, before_attempt=3)
     assert earlier and earlier.missing == earlier.expired == 0
     assert [a.attempt for a in earlier.details] == [1, 2]
+
+
+async def test_scanning_the_same_passes_before_retry_does_not_clear_failures(conn: Session, db):
+    step = await in_write(conn, queue.submit, work.step("passes"), "sweep")
+    gate = WorkGate(db)
+    for _ in range(3):
+        claim = await take(gate, [step.kind])
+        assert claim
+        with working(Work(claim)):
+            async with db.write("repeated chunk") as unit:
+                night_progress.record_progress(unit)
+        assert await in_write(conn, queue.again, claim, reason="database_lost", failed=True)
+    await failures(conn, step)
+    claim = await take(gate, [step.kind])
+    assert claim
+    assert await in_write(conn, queue.end, claim, Outcome.DONE)
+    record = await in_read(conn, records.history, step.id)
+    assert record and record.recovered_at and not record.consecutive_failures
