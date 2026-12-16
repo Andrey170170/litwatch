@@ -5,6 +5,8 @@ import json
 import logging
 
 import httpx
+import pytest
+from psycopg_pool import PoolTimeout
 
 from litwatch.api import recorder as recording
 from litwatch.api.monitor import create_monitor
@@ -12,7 +14,7 @@ from litwatch.api.recorder import Recorder
 from litwatch.config import Config
 from litwatch.core import work as classes
 from litwatch.gates.context import Work, current_work, journal_context, working
-from litwatch.gates.database import DatabaseGate, Shares, WriteUnit
+from litwatch.gates.database import DatabaseGate, PoolTimeoutError, Shares, WriteUnit
 from litwatch.gates.work import WorkGate
 from litwatch.store import telemetry, work
 from litwatch.store.calls import CallJournal
@@ -23,6 +25,8 @@ from tests.working import TOKEN, command, served, take, until
 async def test_requests_keep_the_route_and_status_without_the_input(
     db: DatabaseGate, conn: Session, tmp_path, monkeypatch
 ):
+    # The built SPA's catch-all would precede the test route registered below.
+    monkeypatch.setattr("litwatch.api.app.WEB", tmp_path)
     async with served(db, Config()) as app:
 
         @app.get("/api/test/{private}")
@@ -83,7 +87,7 @@ async def test_flush_replay_is_idempotent_and_preserves_drops(db: DatabaseGate, 
         assert losses["count"] == 2
 
 
-async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate):
+async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate, monkeypatch):
     async with db.write("submit") as unit:
         item = await work.submit(unit, classes.RECHECK, "hidden-canary")
     claim = await take(WorkGate(db), [item.kind])
@@ -96,10 +100,32 @@ async def test_journal_keeps_the_claim_id_without_its_lease(db: DatabaseGate):
     async with Recorder(db, debug=True).running():
         with working(Work(claim)):
             await asyncio.create_task(lookup(), context=journal_context())
+
+            async def timeout(*args, **kwargs):
+                raise PoolTimeout("hidden-canary")
+
+            with monkeypatch.context() as patch, pytest.raises(PoolTimeoutError):
+                patch.setattr(db._pool, "getconn", timeout)
+                await asyncio.create_task(lookup(), context=journal_context())
     async with db.read("inspect") as unit:
-        [event] = await telemetry.events(unit, work_id=item.id)
+        failed, event = await telemetry.events(unit, work_id=item.id)
+        assert failed["outcome"] == "timeout"
         assert event["attempt"] == claim.attempts and event["system_name"] == "model gate"
         assert event["operation"] == "journal: lookup" and "hidden-canary" not in str(event)
+    async with (
+        served(db, Config()) as app,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://app",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client,
+    ):
+        response = await client.get(f"/api/activity/items/{item.id}")
+        timeout_event = response.json()["events"][0]
+        assert timeout_event["outcome"] == "timeout"
+        assert timeout_event["detail"]["share"] == "workers"
+        assert timeout_event["detail"]["kind"] == "read"
+        assert "hidden-canary" not in response.text
 
 
 async def test_monitor_observes_a_journal_queue_even_without_database_facts(
@@ -142,6 +168,14 @@ async def test_monitor_observes_a_journal_queue_even_without_database_facts(
             assert any(
                 x["id"] == "database" and x["status"] == "degraded" for x in status["components"]
             )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://app",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                assert (await client.get("/api/activity/attention")).json() == 0
+                local = (await client.get("/api/activity/pressure")).json()
+                assert local["waiters"] >= 1100 and local["oldest_seconds"] >= 5
             tasks.create_task(hold(False))
 
             async def no_facts():
@@ -236,6 +270,21 @@ async def test_third_failure_warns_through_restart_and_recovery_stays_in_history
             current = next(x for x in status["components"] if x["id"] == "work")
             assert "private-canary" not in str(current) + metrics
             expected = int(current["status"] == "degraded")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://app",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                assert (await client.get("/api/activity/attention")).json() == expected
+                page = (await client.get("/api/activity?view=attention")).json()
+                assert "private-canary" not in str(page) and len(page["groups"]) == expected
+                detail = (await client.get(f"/api/activity/items/{item.id}")).json()
+                assert bool(detail["incident"]) == bool(expected)
+                if expected:
+                    assert page["groups"][0]["incident"]["work_id"] == item.id
+                    assert detail["history"]["details"][-1]["reason"] == "pool_timeout"
+                if detail["history"]["outcome"] == "done":
+                    assert detail["history"]["recovered_at"]
             assert f'litwatch_work_incidents{{reason="failures"}} {expected}.0' in metrics
             return expected
 

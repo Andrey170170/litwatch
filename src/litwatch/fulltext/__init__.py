@@ -172,7 +172,7 @@ async def record(unit: WriteUnit, a: Attempt) -> bool:
         await store_.retry_asked(unit, c)
     if a.waiting or await papers_store.dropped(unit, c.paper.id):
         a.waiting = True  # a dropped paper's pass writes nothing; `claim` leaves it alone
-        await store_.awaiting(unit, c, a.error)
+        await store_.awaiting(unit, c, a.error, archive_failed=a.archive_failed)
     elif a.stopped:
         await store_.wait_again(unit, c, a.error or "stopped at the ceiling")
     elif a.output is None or a.model is None or read is None:

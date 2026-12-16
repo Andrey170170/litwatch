@@ -385,6 +385,32 @@ recovery and latest 100 attempts. Use `--before-attempt N` with the earliest att
 on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitted` count covers
 all retained attempts outside the page.
 
+A worker can finish its turn after recording a failed result. Each attempt keeps that
+service failure for 30 days, even if a later attempt succeeds. The item keeps its final
+outcome and recovery summary indefinitely. Taking over an interrupted item alone
+does not clear a failure.
+
+Open **Settings → System → Jobs** to see work that needs attention. The count includes
+pending owner decisions and operational warnings. A red 1+ means the database queue
+is slow and the rest of the count is unavailable. A single nightly occupies one row.
+Open it to inspect its six steps. **Text passes** links to the passes seen during dispatch
+and digest checks, even when they started on another day. A pass can have several work
+items over time. Spend belongs to the work that incurred it. A partial price shows
+the known amount and the number of missing charges. The daily total on **Runs
+and cost** also includes other work outside jobs until the next night.
+
+**My jobs** keeps offers, progress, ceilings and the actions available for each job.
+Discarded jobs with recorded work remain available for inspection. A failed re-run
+stays in My jobs with **Try again** where available. Choosing to leave it there requires
+no action. Offers and jobs stopped at their ceiling count as pending decisions.
+Paper failures count only in **Needs you**. Their Jobs rows keep the history and link
+to that page, including after acknowledgement.
+
+**Background** groups items by submission day in the schedule's time zone, kind and
+delivery target. Open an item to inspect attempts and gate events. Only an open CLI
+command supports cancellation. If its state changes while the page is open, refresh
+before acting again. Older records can lack timings, individual attempts or pass links.
+
 Use `litwatch work stats` for counts and timings. Select a series with `--gate` (`work`, `queue`,
 `database`, `pressure`, `api` or `telemetry`). Add `--hourly` for UTC hours. Both `stats` and
 `events` accept `--since YYYY-MM-DD` and `--until YYYY-MM-DD`, from midnight UTC up to but

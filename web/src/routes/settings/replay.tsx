@@ -19,7 +19,7 @@ export function RunReplay({ offer }: { offer: UseQueryResult<ReplayOffer> }) {
     return (
       <div className="nsub">
         A replay is {o.running.state === "running" ? "running" : "queued"}; recall follows as it concludes.{" "}
-        <Link to="/settings/runs/jobs" className="inl">
+        <Link to="/settings/jobs" className="inl">
           Jobs ›
         </Link>
       </div>

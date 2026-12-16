@@ -33,6 +33,7 @@ from litwatch.store import digests as store_
 from litwatch.store import jobs as jobs_store
 from litwatch.store import night_progress
 from litwatch.store.digests import Due, Outcome, Shown
+from litwatch.store.night_passes import PassLink
 
 log = logging.getLogger(__name__)
 
@@ -276,7 +277,7 @@ async def write(
         if await store_.record(done.unit, o, run.run_id) is None:
             return None
         if night_step is not None:
-            night_progress.digest(done.unit, night_step, run.run_id, o.state.value)
+            night_progress.digest(done.unit, night_step, run.run_id, o.state.value, o.error)
         elif o.state != DigestState.FAILED:
             night_progress.record_progress(done.unit)
     if o.error:
@@ -362,16 +363,23 @@ async def tonight(
 async def waiting(
     unit: ReadUnit, tree: Taxonomy, today: date, *, running_by: datetime | None = None
 ) -> int:
+    """Count the passes the night's digests wait for."""
+    return len(await waiting_pass_links(unit, tree, today, running_by=running_by))
+
+
+async def waiting_pass_links(
+    unit: ReadUnit, tree: Taxonomy, today: date, *, running_by: datetime | None = None
+) -> list[PassLink]:
     """The Briefs and Weight re-checks the night's digests wait for (D2): those of the papers
     each digest it writes (`tonight`) would take (`selection`), an Area's waiting for its
-    re-check included, whenever they were queued (`store.digests.waiting_passes`; with
+    re-check included, whenever they were queued (`store.digests.waiting_pass_links`; with
     `running_by`, only those running under a claim made by then). Each digest's writer reads its
     papers again as it writes, ready or not."""
     ids: set[str] = set()
     for topic, period, day in await tonight(unit, tree, today):
         found, back = await selection(unit, tree, topic, period, day, today, ready=False)
         ids.update(d.paper_id for d in (*found, *back))
-    return await store_.waiting_passes(unit, sorted(ids), running_by=running_by)
+    return await store_.waiting_pass_links(unit, sorted(ids), running_by=running_by)
 
 
 async def nightly(

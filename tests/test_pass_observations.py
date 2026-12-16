@@ -65,6 +65,13 @@ async def test_pass_observes_archive_result_without_rereading_it(
     assert (waited.reason, waited.failed) == ("archive" if failed else "poll", failed)
     assert before + TEXT_WAIT <= waited.at <= datetime.now(UTC) + TEXT_WAIT
     assert writer.asked == deep.requests == []
+    from litwatch.store import work_history
+    from tests.sessions import in_read
+
+    history = await in_read(conn, work_history.history, item.id)
+    assert history and history.service_error is None
+    assert bool(history.details[0].service_error) == failed
+    assert "rate limited" not in str(history.details)
 
 
 @pytest.mark.parametrize("paper_failure", [False, True])
@@ -107,3 +114,65 @@ async def test_healthy_long_deep_wait_is_not_a_recovery(
     assert await in_write(conn, work.end, item, Outcome.DONE)
     history = await in_read(conn, work_history.history, item.id)
     assert history and history.recovered_at is None and history.running_seconds >= 1200
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("submit", "Deep submission failed (HTTP 503)"),
+        ("timeout", "Deep submission failed (timeout)"),
+        ("connection", "Deep follow failed (connection failed)"),
+        ("queued", "Deep follow deadline reached"),
+        ("unreachable", "Deep follow deadline reached (HTTP 503)"),
+        ("archive", "Archive check failed (HTTP 503)"),
+        ("poll", None),
+    ],
+)
+async def test_inline_deep_keeps_the_outage_on_the_executing_command(
+    conn: Session, db: DatabaseGate, failure, reason
+):
+    from litwatch.core import work
+    from litwatch.fulltext import deep
+    from litwatch.store import work as queue
+    from litwatch.store import work_history
+    from tests.sessions import in_read
+
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers.upsert, [briefs.P])
+    await seed.classify(conn, briefs.P, INTERP.slug)
+    await briefs.graded(conn, "central")
+    fake = FakeArchive(status="pending" if failure == "poll" else "complete")
+    fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
+    provider = FakeDeep(DONE)
+    provider.fail_submits = int(failure == "submit")
+    provider.queued = failure == "queued"
+    provider.fail_polls = int(failure == "unreachable")
+    service = make(provider)
+    if failure in ("queued", "unreachable"):
+        service.client.timeout_seconds = 0
+    if failure in ("timeout", "connection"):
+
+        def fail(req: httpx.Request) -> httpx.Response:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("", request=req)
+            if req.method == "GET":
+                raise httpx.ConnectError("private HTTP 503", request=req)
+            return provider.handle(req)
+
+        service.client.http = mock(fail)
+    archive = briefs.archive(fake)
+    if failure == "archive":
+        archive = ArchiveClient(
+            "http://archive.test", "token", http=mock(lambda _: httpx.Response(503))
+        )
+    cmd = await in_write(conn, queue.submit, work.command("deep"), "inline")
+    claim = await take(WorkGate(db), [cmd.kind])
+    assert claim
+    with working(Work(claim)):
+        counts = await deep.work(db, archive, service, rules=settling.RULES)
+    assert counts["awaiting_text" if failure in ("archive", "poll") else "card_service_failed"] == 1
+    assert await in_write(conn, queue.end, claim, work.Outcome.DONE)
+    history = await in_read(conn, work_history.history, cmd.id)
+    assert history and history.service_error is None
+    assert history.progress.get("service_failures", 0) == int(failure != "poll")
+    assert history.details[0].service_error == reason

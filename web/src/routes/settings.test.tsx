@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import { jobFixtures } from "@/test/jobs";
+import { jobActivity, jobFixtures } from "@/test/jobs";
 import { qualityQuery } from "@/api/queries";
 import { type Call, freshClient, json, renderApp, scriptFetch, viewport } from "@/test/harness";
 
@@ -48,6 +48,8 @@ const badge = { slug: "mi", name: "Mech interp", depth: "focus", monogram: "MI",
 const summaryOf = (waiting: number) => ({ status, topics: [badge], settings: { waiting, last_session: null, misses: 0, topics: 1, classes: 1, spent: 1.5, budget: 20, failing: [] } });
 const common = {
   "GET /api/summary": summaryOf(4),
+  "GET /api/activity/attention": 0,
+  "GET /api/activity/pressure": { waiters: 0, oldest_seconds: 0, dropped: 0 },
   "GET /api/topics": [{ depth: "focus", topics: [{ slug: "mi", name: "Mech interp", depth: "focus", monogram: "MI", colour: "#f3e600", papers: 3, saved: 0, counts: {}, newest_must_read: null }] }],
   "GET /api/settings/taxonomy": tree,
   "GET /api/settings/taxonomy/stats": stats,
@@ -1469,12 +1471,12 @@ describe("Settings", () => {
 describe("Jobs", () => {
   const { at, base, offered, running, card, jobs, schedule } = jobFixtures;
 
-  it("shows the four groups, each row's state and its actions", async () => {
+  it("shows owner job states and actions, with offers in Needs attention", async () => {
     viewport(true);
-    scriptFetch({ ...common, "GET /api/jobs": jobs, "GET /api/settings/schedule": schedule });
-    renderApp("/settings/runs/jobs");
-    expect(await screen.findByText("Not run · 1")).toBeInTheDocument();
-    for (const cap of ["Running and queued · 1", "Failed · 1", "Done · 1"]) expect(screen.getByText(cap)).toBeInTheDocument();
+    scriptFetch({ ...common, ...jobActivity(() => jobs) });
+    renderApp("/settings/jobs");
+    expect(await screen.findByText("not run")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Needs attention" })).getByText("An offered paper")).toBeInTheDocument();
     const row = (title: string) => screen.getByRole("link", { name: title }).closest(".job") as HTMLElement;
     expect(row("An offered paper")).toHaveClass("ask");
     expect(within(row("An offered paper")).getAllByRole("button").map((b) => b.textContent)).toEqual(["Run now", "With tonight's run", "Discard"]);
@@ -1483,6 +1485,8 @@ describe("Jobs", () => {
     expect(row("A card that failed")).toHaveClass("fail");
     expect(within(row("A card that failed")).getByText("Deep card")).toBeInTheDocument();
     expect(row("A card that failed")).toHaveTextContent("no valid card");
+    expect(within(row("A card that failed")).getByRole("link", { name: "Needs you ›" })).toHaveAttribute("href", "/settings/needs");
+    expect(within(row("A running paper")).queryByText("Needs you ›")).toBeNull();
     expect(row("A processed paper")).toHaveTextContent("1 paper · $0.04 · 22 Oct, 09:00");
   });
 
@@ -1490,8 +1494,8 @@ describe("Jobs", () => {
     viewport(true);
     const replay = { ...base, key: "job:12", id: 12, kind: "replay", state: "stopped", paper: null, papers: 412, done: 150, cost: 4.98, ceiling: 5, error: "stopped at the ceiling after 150 of 412", at: at(8), actions: ["run", "tonight", "discard"] };
     const digestJob = { ...base, key: "job:13", id: 13, kind: "digest", state: "running", paper: null, topic: { slug: "mi", name: "Mech interp" }, digest: { id: 3, period: "day", day: "2026-10-08" }, at: at(11) };
-    scriptFetch({ ...common, "GET /api/jobs": { not_run: [replay], running: [digestJob], failed: [], done: [] }, "GET /api/settings/schedule": schedule });
-    renderApp("/settings/runs/jobs");
+    scriptFetch({ ...common, ...jobActivity(() => ({ not_run: [replay], running: [digestJob], failed: [], done: [] })) });
+    renderApp("/settings/jobs");
     const replayRow = (await screen.findByRole("link", { name: "Every cohort's labels" })).closest(".job") as HTMLElement;
     expect(within(replayRow).getByText("Replay")).toBeInTheDocument();
     expect(replayRow).toHaveTextContent("150 of 412 papers · $4.98 of $5.00");
@@ -1511,45 +1515,45 @@ describe("Jobs", () => {
     const shown = { id: 3, topic: { slug: "mi", name: "Mech interp", depth: "focus", monogram: "MI", colour: "#f3e600" }, period: "day", day: "2026-10-08", counts: {}, papers: [], written_at: "2026-10-09T03:00:00Z" };
     const calls = scriptFetch({
       ...common,
-      "GET /api/jobs": { not_run: [], running: [], failed: [failedJob], done: [] },
-      "GET /api/settings/schedule": schedule,
+      ...jobActivity(() => ({ not_run: [], running: [], failed: [failedJob], done: [] })),
       "POST /api/digests/3/write": { ...shown, state: "failed", error: "timed out", job: { id: 13, state: "queued" } },
       "GET /api/digests/3": { ...shown, state: "written", gist: "g", text: "t", error: null, job: { id: 13, state: "done" } },
     });
-    renderApp("/settings/runs/jobs");
+    renderApp("/settings/jobs");
     await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(calls.filter((c) => c.url === "/api/jobs").length).toBe(2)); // once queued
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/activity?view=all").length).toBe(2)); // once queued
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url)).toEqual(["/api/digests/3/write"]);
-    await waitFor(() => expect(calls.filter((c) => c.url === "/api/jobs").length).toBe(3), { timeout: 4000 }); // once ended
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/activity?view=all").length).toBe(3), { timeout: 4000 }); // once ended
   }, 10_000);
 
   it("reads the jobs again when Try again on a digest finds it written meanwhile", async () => {
     viewport(true);
     const failedJob = { ...base, key: "job:13", id: 13, kind: "digest", state: "failed", paper: null, topic: { slug: "mi", name: "Mech interp" }, digest: { id: 3, period: "day", day: "2026-10-08" }, error: "the writer failed again: timed out", at: at(11), actions: ["again"] };
     const written = { id: 3, topic: { slug: "mi", name: "Mech interp", depth: "focus", monogram: "MI", colour: "#f3e600" }, period: "day", day: "2026-10-08", counts: {}, papers: [], written_at: "2026-10-23T12:00:00Z", state: "written", gist: "g", text: "t", error: null, job: { id: 13, state: "done" } };
-    let reads = 0;
+    let writtenMeanwhile = false;
     const calls = scriptFetch({
       ...common,
-      "GET /api/jobs": () => (++reads === 1 ? { not_run: [], running: [], failed: [failedJob], done: [] } : { not_run: [], running: [], failed: [], done: [{ ...failedJob, state: "done", error: null, actions: [] }] }),
-      "GET /api/settings/schedule": schedule,
-      "POST /api/digests/3/write": () => json({ detail: "the digest is not one to write again" }, 409),
+      ...jobActivity(() => !writtenMeanwhile ? { not_run: [], running: [], failed: [failedJob], done: [] } : { not_run: [], running: [], failed: [], done: [{ ...failedJob, state: "done", error: null, actions: [] }] }),
+      "POST /api/digests/3/write": () => {
+        writtenMeanwhile = true;
+        return json({ detail: "the digest is not one to write again" }, 409);
+      },
       "GET /api/digests/3": written,
     });
-    renderApp("/settings/runs/jobs");
+    renderApp("/settings/jobs");
     await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(calls.filter((c) => c.url === "/api/jobs").length).toBe(2));
-    expect(await screen.findByText("Done · 1")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/activity?view=all").length).toBe(2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Try again" })).toBeNull());
   });
 
   it("reads Overview's offer and recall again when a stopped replay runs on from Jobs", async () => {
     viewport(true);
     const replay = { ...base, key: "job:12", id: 12, kind: "replay", state: "stopped", paper: null, papers: 412, done: 150, cost: 4.98, ceiling: 5, error: "stopped at the ceiling after 150 of 412", at: at(8), actions: ["run", "tonight", "discard"] };
-    const calls = scriptFetch({ ...common, "GET /api/jobs": { not_run: [replay], running: [], failed: [], done: [] }, "GET /api/settings/schedule": schedule, "POST /api/jobs/12/run": { not_run: [], running: [{ ...replay, state: "queued", actions: [] }], failed: [], done: [] } });
+    const calls = scriptFetch({ ...common, ...jobActivity(() => ({ not_run: [replay], running: [], failed: [], done: [] })), "POST /api/jobs/12/run": { not_run: [], running: [{ ...replay, state: "queued", actions: [] }], failed: [], done: [] } });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["settings", "overview", "replay-offer"], { running: null, continues: 12 });
     client.setQueryData(["settings", "overview", "quality"], quality);
-    renderApp("/settings/runs/jobs", client);
+    renderApp("/settings/jobs", client);
     await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "POST").map((c) => [c.url, c.body])).toEqual([["/api/jobs/12/run", { ceiling: 9.98 }]]));
     await waitFor(() => expect(client.getQueryState(["settings", "overview", "replay-offer"])?.isInvalidated).toBe(true));
@@ -1563,8 +1567,7 @@ describe("Jobs", () => {
     const after = { ...jobs, not_run: [], running: [running, queued] };
     const calls = scriptFetch({
       ...common,
-      "GET /api/jobs": () => (ran ? after : jobs),
-      "GET /api/settings/schedule": schedule,
+      ...jobActivity(() => (ran ? after : jobs)),
       "POST /api/jobs/5/run": () => {
         ran = true;
         return after;
@@ -1573,10 +1576,10 @@ describe("Jobs", () => {
     // the paper's page, read before, shows the job
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["paper", "2610.00005"], { id: "2610.00005", process: { id: 5, state: "offered", error: null } });
-    renderApp("/settings/runs/jobs", client);
+    renderApp("/settings/jobs", client);
     await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
-    expect(await screen.findByText("Running and queued · 2")).toBeInTheDocument();
-    expect(screen.queryByText(/Not run/)).toBeNull();
+    await waitFor(() => expect(screen.getAllByText("queued", { selector: ".jst" })).toHaveLength(1));
+    expect(screen.queryByText("not run", { selector: ".jst" })).toBeNull();
     expect(screen.getByRole("link", { name: "An offered paper" }).closest(".job")).toHaveTextContent("queued");
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url)).toEqual(["/api/jobs/5/run"]);
     expect(client.getQueryState(["paper", "2610.00005"])?.isInvalidated).toBe(true); // its page reads the job again
@@ -1584,10 +1587,10 @@ describe("Jobs", () => {
 
   it("reads a job's paper again when the job moved meanwhile", async () => {
     viewport(true);
-    scriptFetch({ ...common, "GET /api/jobs": jobs, "GET /api/settings/schedule": schedule, "POST /api/jobs/5/run": json({ detail: "the job is queued now" }, 409) });
+    scriptFetch({ ...common, ...jobActivity(() => jobs), "POST /api/jobs/5/run": json({ detail: "the job is queued now" }, 409) });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["paper", "2610.00005"], { id: "2610.00005", process: { id: 5, state: "offered", error: null } });
-    renderApp("/settings/runs/jobs", client);
+    renderApp("/settings/jobs", client);
     await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
     expect(await screen.findByText("the job is queued now")).toBeInTheDocument();
     expect(client.getQueryState(["paper", "2610.00005"])?.isInvalidated).toBe(true);
@@ -1598,8 +1601,7 @@ describe("Jobs", () => {
     let tried = false;
     const calls = scriptFetch({
       ...common,
-      "GET /api/jobs": () => (tried ? { ...jobs, failed: [], running: [running, { ...card, state: "queued", actions: [] }] } : jobs),
-      "GET /api/settings/schedule": schedule,
+      ...jobActivity(() => (tried ? { ...jobs, failed: [], running: [running, { ...card, state: "queued", actions: [] }] } : jobs)),
       "POST /api/settings/fulltext/9/now": () => {
         tried = true;
         return json(undefined, 204);
@@ -1609,9 +1611,9 @@ describe("Jobs", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const row = { id: 9, paper_id: "2610.00009", revision: 1, title: "A card that failed", kind: "deep", state: "failed", failed_runs: 3, last_error: "no valid card", queued_at: at(3) };
     client.setQueryData(["settings", "needs", "quality"], { night: { run: 1, error: null, splits: [], awaiting_classification: [], analysis_failed: [], ungraded: [], fulltext: [row], digests: [], deep_notes: [] }, cost: [], recall: null, calibration: [], matters_no_topic: [], collected: {}, reactions: [] });
-    renderApp("/settings/runs/jobs", client);
+    renderApp("/settings/jobs", client);
     await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Running and queued · 2")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByText("queued", { selector: ".jst" })).toHaveLength(1));
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url)).toEqual(["/api/settings/fulltext/9/now"]);
     const needs = client.getQueryData(["settings", "needs", "quality"]) as { night: { fulltext: { settled?: string }[] } };
     expect(needs.night.fulltext.map((r) => r.settled)).toEqual(["Running now, first in line, with three more runs."]);
@@ -1638,8 +1640,8 @@ describe("Jobs", () => {
       at: at(12),
       actions: ["run", "tonight", "discard"],
     };
-    const calls = scriptFetch({ ...common, "GET /api/jobs": { ...jobs, not_run: [stopped] }, "GET /api/settings/schedule": schedule, "POST /api/jobs/7/run": jobs });
-    renderApp("/settings/runs/jobs");
+    const calls = scriptFetch({ ...common, ...jobActivity(() => ({ ...jobs, not_run: [stopped] })), "POST /api/jobs/7/run": jobs });
+    renderApp("/settings/jobs");
     const row = (await screen.findByText(/Mech interp · version 4 · members/)).closest(".job") as HTMLElement;
     expect(row).toHaveClass("ask");
     expect(within(row).getByText("Re-run")).toBeInTheDocument();
@@ -1678,12 +1680,11 @@ describe("Jobs", () => {
     const rows = ["labels", "members", "keywords", "range"].map((scope) => ({ scope, papers: scope === "members" ? 52 : 3, estimate: null }));
     const calls = scriptFetch({
       ...common,
-      "GET /api/jobs": { ...jobs, failed: [stale] },
-      "GET /api/settings/schedule": schedule,
+      ...jobActivity(() => ({ ...jobs, failed: [stale] })),
       "GET /api/jobs/reruns/offer": { of: "class", topic: { slug: "agents", name: "Agents", revision: 4 }, rows, papers: 54, estimate: null, missing: ["classify"], unpriced: [], ceiling: 5 },
       "POST /api/jobs/reruns": jobs,
     });
-    renderApp("/settings/runs/jobs");
+    renderApp("/settings/jobs");
     const row = (await screen.findByText(/Agents · version 3 · members, date range/)).closest(".job") as HTMLElement;
     expect(within(row).getByText("Class re-run")).toBeInTheDocument();
     await userEvent.click(within(row).getByRole("button", { name: "Try again" }));
@@ -1707,8 +1708,8 @@ describe("Jobs", () => {
   it("offers twice its ceiling to a re-run its first call stopped before it spent anything", async () => {
     viewport(true);
     const stopped = { ...base, key: "job:8", id: 8, kind: "rerun", state: "stopped", paper: null, topic: { slug: "mi", name: "Mech interp", revision: 4 }, scopes: ["members"], papers: 12, done: 0, graded: 0, cost: null, ceiling: 0.25, estimate: 0.2, error: "stopped at the ceiling after 0 of 12", at: at(12), actions: ["run", "tonight", "discard"] };
-    scriptFetch({ ...common, "GET /api/jobs": { ...jobs, not_run: [stopped] }, "GET /api/settings/schedule": schedule });
-    renderApp("/settings/runs/jobs");
+    scriptFetch({ ...common, ...jobActivity(() => ({ ...jobs, not_run: [stopped] })) });
+    renderApp("/settings/jobs");
     const row = (await screen.findByText(/Mech interp · version 4 · members/)).closest(".job") as HTMLElement;
     expect(within(row).getByRole("textbox", { name: "Stop at" })).toHaveValue("$0.50");
   });
@@ -1721,7 +1722,7 @@ describe("Jobs", () => {
     const shown = [...document.querySelectorAll(".job .jw")].map((e) => e.textContent);
     expect(shown).toEqual(["A running paper", "A card that failed", "A processed paper"]);
     expect(screen.queryByRole("button", { name: "Run now" })).toBeNull();
-    expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+    expect(screen.getByRole("link", { name: "All jobs ›" })).toHaveAttribute("href", "/settings/jobs?view=jobs");
   });
 });
 
@@ -1837,7 +1838,7 @@ describe("The taxonomy write API", () => {
     first.unmount();
     kept = [stale, job];
     renderApp("/settings/topics/mi");
-    expect(await screen.findByRole("link", { name: "re-run not run ›" })).toHaveAttribute("href", "/settings/runs/jobs");
+    expect(await screen.findByRole("link", { name: "re-run not run ›" })).toHaveAttribute("href", "/settings/jobs");
   });
 
   describe("a move", () => {

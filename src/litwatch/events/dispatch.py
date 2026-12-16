@@ -79,12 +79,12 @@ async def deliver(db: DatabaseGate, integration: Reacting, now: datetime | None 
             if _not_theirs(exc):
                 if passed and conflicted(exc):  # the retry starts at this event, not before it
                     async with db.write(f"dispatch {name}: advance") as unit:
-                        await outbox.advance(unit, name, position)
+                        await outbox.advance(unit, cursor, position)
                 raise
             failures = cursor.failures + 1 if cursor.failing == event.id else 1
             at = clock()
             async with db.write(f"dispatch {name}: failed") as unit:
-                await outbox.advance(unit, name, position)
+                await outbox.advance(unit, cursor, position)
                 recorded = await outbox.failed(
                     unit, name, event, failures, _describe(exc), at, at + backoff(failures)
                 )
@@ -101,7 +101,7 @@ async def deliver(db: DatabaseGate, integration: Reacting, now: datetime | None 
         position, passed = outbox.Position.of(event), passed + 1
     if passed:
         async with db.write(f"dispatch {name}: advance") as unit:
-            await outbox.advance(unit, name, position)
+            await outbox.advance(unit, cursor, position)
     return passed
 
 
@@ -147,5 +147,5 @@ async def start(db: DatabaseGate, integration: Reacting, now: datetime | None = 
         log.warning("%s: setup failed %d time(s): %s", name, failures, _describe(exc))
         return False
     async with db.write(f"dispatch {name}: set up") as unit:
-        await outbox.setup_done(unit, name)
+        await outbox.setup_done(unit, name, record_recovery=True)
     return True

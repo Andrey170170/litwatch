@@ -186,6 +186,19 @@ def _job_ref(resp: httpx.Response) -> contract.JobRef:
         raise httpx.DecodingError(error, request=resp.request) from exc
 
 
+def http_failure(operation: str, exc: httpx.HTTPError) -> str:
+    """Identify a failed Deep request without recording its URL or reply in Jobs."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{operation} (HTTP {exc.response.status_code})"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{operation} (timeout)"
+    if isinstance(exc, httpx.ConnectError):
+        return f"{operation} (connection failed)"
+    if isinstance(exc, httpx.DecodingError):
+        return f"{operation} (invalid reply)"
+    return operation
+
+
 class DeepClient:
     """HTTP client for the deep service: submit a job, follow its progress, collect it."""
 
@@ -297,8 +310,8 @@ class DeepClient:
         whose wall clock is shorter: the service is stuck, and litwatch gives up on the job. A
         job queued behind another, or unreachable, may yet run, so it is never given up on."""
         deadline = since + self.limit
-        error = "litwatch stopped waiting for the deep job, to follow it again"
-        kept = Outcome(None, None, None, "", error, "service", still_running=True)
+        timeout = "Deep follow deadline reached"
+        kept = Outcome(None, None, None, "", timeout, "service", still_running=True)
         seen = ""
         while True:
             await asyncio.sleep(self.poll_seconds)
@@ -309,9 +322,9 @@ class DeepClient:
                     return Outcome(None, None, None, "", error, "service")
                 resp.raise_for_status()
                 job = _job(resp)
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
                 if datetime.now(UTC) > deadline:
-                    return kept
+                    return replace(kept, error=http_failure(timeout, exc))
                 raise
             if isinstance(job, Outcome):
                 return job

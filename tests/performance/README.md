@@ -20,9 +20,11 @@ env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" TEST_DATABASE_URL="$TEST_DATAB
   Cold refers to the application. PostgreSQL and OS caches stay in place. The clock measures
   the in-process HTTP request through serialization. Each JSON record reports median and p95
   milliseconds and the number of statements through `ReadUnit.execute`, including the replay
-  offer's locks and excluding transaction setup and the independent telemetry writer. The 13 routes include the shared summary
-  and the Settings overview reads. Schedule reads configuration only. Each flow checks its
-  returned content before accepting the measurement.
+  offer's locks and excluding transaction setup and the independent telemetry writer.
+  The routes include Jobs (2,500 pass links), the shared summary and Settings overview reads.
+  Schedule reads configuration only. Each flow checks its returned content before accepting the
+  measurement. The `configured` field marks Jobs samples taken with a test integration and a
+  healthy cursor.
 - [Web](../../web/README.md#performance-budgets) uses separate scripted responses to isolate
   the bundle size and React commits from server and network timing.
 - [Nightly](nightly.py) starts with a fresh schema. The Monday listing has 2,500 distinct
@@ -43,5 +45,19 @@ for V10. With these settings on local Postgres 17 the pre-A4 reference trial too
 and retained 28,475,392 bytes (10.86 MiB per 1,000 papers). Remeasure the base with each
 comparison. The CI cluster with durability disabled only measures changes under CI conditions.
 
-Query ceilings and the [web budgets](../../web/bench/flows.ts) are measured on the pre-A4 app.
+The pre-A4 routes keep their original query ceilings and [web budgets](../../web/bench/flows.ts).
+P3 adds Jobs reads with their own ceilings. The pressure signal runs entirely in the process.
+The badge reads incidents and counts affected groups. A list including owner jobs also reads
+the selected jobs and taxonomy. Item pages read the summary, retained attempts, warnings,
+context, spend and events. A nightly parent or digest step also counts its distinct linked passes
+so the wait history can open the right records, bringing that page to seven statements before
+the integration lookup. The Jobs render check follows the new canonical URL with the same
+five-commit budget.
+
+With an integration configured, the badge, group list, group detail and item detail each run one
+additional statement to find open deliveries whose cursor is blocked. The configured ceilings are
+3, 6, 6 and 8 statements, respectively. The delivery warning tests exercise an actual blocked
+cursor and check the indexes used by the lookup with sequential scans disabled.
+[Delivery warning tests](../test_activity_warnings.py)
+
 A change to a ceiling needs its own explanation and evidence in the diff. Timings are reports.

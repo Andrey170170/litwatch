@@ -408,6 +408,7 @@ _REASONS = {
     "schedule",
     "serialization",
     "stopped",
+    "text_passes",
     "turn",
     "unserved",
     "wait",
@@ -446,10 +447,11 @@ class Attempt:
     outcome: str | None
     reason: str | None
     next_at: datetime | None
+    service_error: str | None = None
 
 
 @dataclass(frozen=True)
-class History:
+class WorkHistory:
     """Safe item summary and retained claims. Missing claims predate the recording writer."""
 
     work_id: int
@@ -480,3 +482,4 @@ class History:
     omitted: int
     missing: int
     details: tuple[Attempt, ...]
+    service_error: str | None = None

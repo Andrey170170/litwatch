@@ -959,7 +959,7 @@ class Job(BaseModel):
     kind: Literal["process", "rerun", "replay", "digest", "deep"]
     id: int | None = None
     pass_id: int | None = None
-    state: JobState
+    state: JobState | Literal["discarded"]
     paper: JobPaper | None = None
     topic: JobTopic | None = None
     of: Literal["topic", "class"] | None = None
@@ -1299,6 +1299,7 @@ class NightRun(BaseModel):
     jobs, its own run's and `after_cost`, other runs' until the next night."""
 
     id: int
+    work_id: int | None = None
     kind: str
     started_at: datetime
     finished_at: datetime | None = None

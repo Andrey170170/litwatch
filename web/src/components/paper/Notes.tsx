@@ -209,7 +209,7 @@ export function Notes({ paper, onLabel }: { paper: Paper; onLabel: (topic: strin
         <div className="note run">
           <div>
             <b>Processing.</b> Its analysis and grading follow {paper.process?.state === "tonight" ? "after tonight's run" : "in a minute or two"};{" "}
-            <Link to="/settings/runs/jobs" className="inl">
+            <Link to="/settings/jobs" className="inl">
               Jobs
             </Link>{" "}
             shows how it goes.

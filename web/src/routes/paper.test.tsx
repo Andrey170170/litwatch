@@ -273,7 +273,7 @@ describe("a paper's page", () => {
     await userEvent.click(screen.getByRole("button", { name: "Process" }));
     expect(await screen.findByRole("button", { name: "Processing" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: /next run/ })).toBeNull();
-    expect(await screen.findByText(/Processing it now; Settings › Runs and cost › Jobs/)).toBeInTheDocument();
+    expect(await screen.findByText(/Processing it now; Settings › Jobs/)).toBeInTheDocument();
     // the page polls while the job is under way; done, the paper is in the collection
     expect(pollEvery(client.getQueryData<Paper>(["paper", "2409.01234"]), false)).toBe(15_000);
     job = { id: 4, state: "done", error: null };
@@ -316,7 +316,7 @@ describe("a paper's page", () => {
     await screen.findByRole("heading", { name: "Classified one" });
     expect(screen.getByText("Processing.")).toBeInTheDocument();
     expect(screen.getByText(/follow in a minute or two/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Jobs" })).toHaveAttribute("href", "/settings/runs/jobs");
+    expect(screen.getByRole("link", { name: "Jobs" })).toHaveAttribute("href", "/settings/jobs");
     // Put on tonight's run, it promises no minute or two.
     state = "tonight";
     await qc.invalidateQueries();

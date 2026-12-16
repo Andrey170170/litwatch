@@ -3331,6 +3331,446 @@
         }
       }
     },
+    "/api/activity/pressure": {
+      "get": {
+        "summary": "Pressure",
+        "description": "Local signal, available even when every database connection is busy.",
+        "operationId": "pressure_api_activity_pressure_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPressure"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          }
+        }
+      }
+    },
+    "/api/activity/attention": {
+      "get": {
+        "summary": "Attention",
+        "operationId": "attention_api_activity_attention_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "integer",
+                  "title": "Response Attention Api Activity Attention Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          }
+        }
+      }
+    },
+    "/api/activity": {
+      "get": {
+        "summary": "Activity",
+        "operationId": "activity_api_activity_get",
+        "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "jobs",
+                "nights",
+                "background",
+                "attention"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "View"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activity/groups/{key}": {
+      "get": {
+        "summary": "Group",
+        "operationId": "group_api_activity_groups__key__get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Failed"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "404": {
+            "description": "No such activity group"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activity/nights/{work_id}/passes": {
+      "get": {
+        "summary": "Passes",
+        "operationId": "passes_api_activity_nights__work_id__passes_get",
+        "parameters": [
+          {
+            "name": "work_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "exclusiveMaximum": 9223372036854775808,
+              "exclusiveMinimum": 0,
+              "title": "Work Id"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "404": {
+            "description": "No such nightly"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activity/items/{work_id}": {
+      "get": {
+        "summary": "Item",
+        "operationId": "item_api_activity_items__work_id__get",
+        "parameters": [
+          {
+            "name": "work_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "exclusiveMaximum": 9223372036854775808,
+              "exclusiveMinimum": 0,
+              "title": "Work Id"
+            }
+          },
+          {
+            "name": "before_attempt",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMaximum": 9223372036854775808,
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Attempt"
+            }
+          },
+          {
+            "name": "before_event",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Event"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "404": {
+            "description": "No such item"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activity/items/{work_id}/cancel": {
+      "post": {
+        "summary": "Cancel",
+        "description": "Only the CLI's own cancellable commands. Keep the gate's child-before-parent lock order.",
+        "operationId": "cancel_api_activity_items__work_id__cancel_post",
+        "parameters": [
+          {
+            "name": "work_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "exclusiveMaximum": 9223372036854775808,
+              "exclusiveMinimum": 0,
+              "title": "Work Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong token"
+          },
+          "403": {
+            "description": "The read token, outside reading papers"
+          },
+          "409": {
+            "description": "Command cannot be cancelled"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/session": {
       "post": {
         "summary": "Sign In",
@@ -3446,6 +3886,465 @@
         "type": "object",
         "title": "Acknowledgement",
         "description": "Items of Needs you, each as shown: stopped steps, full-text passes, failed digests (by\nid) and Deep cards with process notes. The owner's Acknowledge names them; the answer names\nthose it marked."
+      },
+      "ActivityDetail": {
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/ActivityGroup"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "night": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NightActivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "group",
+          "items",
+          "next_cursor",
+          "night"
+        ],
+        "title": "ActivityDetail"
+      },
+      "ActivityEvent": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "At"
+          },
+          "gate": {
+            "type": "string",
+            "title": "Gate"
+          },
+          "operation": {
+            "type": "string",
+            "title": "Operation"
+          },
+          "outcome": {
+            "type": "string",
+            "title": "Outcome"
+          },
+          "duration_ms": {
+            "type": "number",
+            "title": "Duration Ms"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "detail": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "read",
+                    "write",
+                    "workers",
+                    "work_gate",
+                    "rest"
+                  ]
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "gate",
+          "operation",
+          "outcome",
+          "duration_ms",
+          "attempt",
+          "detail"
+        ],
+        "title": "ActivityEvent"
+      },
+      "ActivityGroup": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "jobs",
+              "nights",
+              "background"
+            ],
+            "title": "Category"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "zone": {
+            "type": "string",
+            "title": "Zone"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "At"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "active": {
+            "type": "integer",
+            "title": "Active"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "recovered": {
+            "type": "boolean",
+            "title": "Recovered"
+          },
+          "incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Incident"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Job"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "needs_you": {
+            "type": "boolean",
+            "title": "Needs You"
+          },
+          "integration": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integration"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "category",
+          "kind",
+          "day",
+          "zone",
+          "at",
+          "total",
+          "active",
+          "failed",
+          "recovered",
+          "incident",
+          "job",
+          "needs_you",
+          "integration",
+          "work_id",
+          "cost"
+        ],
+        "title": "ActivityGroup",
+        "description": "A stable row, even for an offer with no work or a night with six children."
+      },
+      "ActivityItem": {
+        "properties": {
+          "work_id": {
+            "type": "integer",
+            "title": "Work Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "pending",
+              "ended"
+            ],
+            "title": "State"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "submitted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Submitted At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "progress": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Progress"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          },
+          "failures": {
+            "type": "integer",
+            "title": "Failures"
+          },
+          "wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Reason"
+          },
+          "recovered_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered At"
+          },
+          "incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Incident"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
+          },
+          "paper_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paper Id"
+          },
+          "pass_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pass Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "work_id",
+          "kind",
+          "state",
+          "outcome",
+          "submitted_at",
+          "ended_at",
+          "progress",
+          "attempts",
+          "failures",
+          "wait_reason",
+          "recovered_at",
+          "incident",
+          "cost",
+          "paper_id",
+          "pass_id"
+        ],
+        "title": "ActivityItem"
+      },
+      "ActivityPage": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityGroup"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "groups",
+          "next_cursor"
+        ],
+        "title": "ActivityPage"
+      },
+      "ActivityPressure": {
+        "properties": {
+          "waiters": {
+            "type": "integer",
+            "title": "Waiters"
+          },
+          "oldest_seconds": {
+            "type": "number",
+            "title": "Oldest Seconds"
+          },
+          "dropped": {
+            "type": "integer",
+            "title": "Dropped"
+          }
+        },
+        "type": "object",
+        "required": [
+          "waiters",
+          "oldest_seconds",
+          "dropped"
+        ],
+        "title": "ActivityPressure"
       },
       "Added": {
         "properties": {
@@ -3585,6 +4484,150 @@
         },
         "type": "object",
         "title": "Appraisal"
+      },
+      "Attempt": {
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt"
+          },
+          "queued_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued At"
+          },
+          "due_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Due At"
+          },
+          "eligible_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Eligible At"
+          },
+          "admitted_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admitted After"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "batch_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Until"
+          },
+          "provider_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Until"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "next_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next At"
+          },
+          "service_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "attempt",
+          "queued_at",
+          "due_at",
+          "eligible_at",
+          "admitted_after",
+          "started_at",
+          "batch_until",
+          "provider_until",
+          "ended_at",
+          "outcome",
+          "reason",
+          "next_at"
+        ],
+        "title": "Attempt",
+        "description": "One claim, from queue entry to release. An interrupted end is when loss was observed."
       },
       "Awaiting": {
         "properties": {
@@ -4839,6 +5882,115 @@
         "title": "DigestState",
         "description": "A digest is published once written, or once it says \"Nothing new\"; a failed one is\nwritten again by the next run, over the papers due then."
       },
+      "DigestWait": {
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "night_id": {
+            "type": "integer",
+            "title": "Night Id"
+          },
+          "wait_began": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Began"
+          },
+          "cutoff": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cutoff"
+          },
+          "waited_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waited Seconds"
+          },
+          "left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left"
+          },
+          "pass_count": {
+            "type": "integer",
+            "title": "Pass Count"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "next_check": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Check"
+          },
+          "drain_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drain Until"
+          }
+        },
+        "type": "object",
+        "required": [
+          "active",
+          "night_id",
+          "wait_began",
+          "cutoff",
+          "waited_seconds",
+          "left",
+          "pass_count"
+        ],
+        "title": "DigestWait"
+      },
       "DrawIn": {
         "properties": {
           "seed": {
@@ -5608,6 +6760,35 @@
         "title": "Imported",
         "description": "What an import changed, by slug, whether it put the classes or the topics in another\norder, and how many papers it queued to re-sort."
       },
+      "Incident": {
+        "properties": {
+          "work_id": {
+            "type": "integer",
+            "title": "Work Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "age": {
+            "type": "number",
+            "title": "Age"
+          }
+        },
+        "type": "object",
+        "required": [
+          "work_id",
+          "kind",
+          "code",
+          "age"
+        ],
+        "title": "Incident",
+        "description": "One current operational warning. Age is in seconds."
+      },
       "IntegrationCard": {
         "properties": {
           "name": {
@@ -5706,6 +6887,172 @@
         "title": "IntegrationCard",
         "description": "One integration under Settings \u2192 Integrations."
       },
+      "ItemDetail": {
+        "properties": {
+          "history": {
+            "$ref": "#/components/schemas/WorkHistory"
+          },
+          "needs_you": {
+            "type": "boolean",
+            "title": "Needs You"
+          },
+          "executed_by": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executed By"
+          },
+          "group_key": {
+            "type": "string",
+            "title": "Group Key"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "pass_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pass Id"
+          },
+          "paper_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paper Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Incident"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "unknown_charges": {
+            "type": "integer",
+            "title": "Unknown Charges",
+            "default": 0
+          },
+          "digest_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DigestWait"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "possible_gap": {
+            "type": "boolean",
+            "title": "Possible Gap",
+            "default": false
+          },
+          "can_cancel": {
+            "type": "boolean",
+            "title": "Can Cancel"
+          },
+          "cancelling": {
+            "type": "boolean",
+            "title": "Cancelling"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityEvent"
+            },
+            "type": "array",
+            "title": "Events"
+          },
+          "next_attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Attempt"
+          },
+          "next_event": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Event"
+          }
+        },
+        "type": "object",
+        "required": [
+          "history",
+          "needs_you",
+          "group_key",
+          "job_id",
+          "pass_id",
+          "paper_id",
+          "error",
+          "incident",
+          "cost",
+          "can_cancel",
+          "cancelling",
+          "events",
+          "next_attempt",
+          "next_event"
+        ],
+        "title": "ItemDetail"
+      },
       "Job": {
         "properties": {
           "key": {
@@ -5746,15 +7093,23 @@
             "title": "Pass Id"
           },
           "state": {
-            "type": "string",
-            "enum": [
-              "offered",
-              "stopped",
-              "tonight",
-              "queued",
-              "running",
-              "failed",
-              "done"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "offered",
+                  "stopped",
+                  "tonight",
+                  "queued",
+                  "running",
+                  "failed",
+                  "done"
+                ]
+              },
+              {
+                "type": "string",
+                "const": "discarded"
+              }
             ],
             "title": "State"
           },
@@ -6298,6 +7653,92 @@
         "title": "LinkFind",
         "description": "A find of the paper's release links: queued, running, done or failed; the finder's or\nthe owner's; when it ended, started or is due; whether it answered (done with its answer,\n`links` of them, none found included; a find skipped or superseded ended done unanswered)."
       },
+      "LinkedPass": {
+        "properties": {
+          "pass_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PassState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "work_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "running",
+                  "done",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Status"
+          },
+          "pass_id": {
+            "type": "integer",
+            "title": "Pass Id"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
+          },
+          "paper_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paper Id"
+          },
+          "dispatched": {
+            "type": "boolean",
+            "title": "Dispatched"
+          },
+          "waited": {
+            "type": "boolean",
+            "title": "Waited"
+          },
+          "blocked": {
+            "type": "boolean",
+            "title": "Blocked",
+            "default": false
+          },
+          "drained": {
+            "type": "boolean",
+            "title": "Drained",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "pass_state",
+          "work_status",
+          "pass_id",
+          "work_id",
+          "paper_id",
+          "dispatched",
+          "waited"
+        ],
+        "title": "LinkedPass"
+      },
       "LinksRequested": {
         "properties": {
           "find_id": {
@@ -6533,11 +7974,139 @@
         ],
         "title": "NextFire"
       },
+      "NightActivity": {
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "night_id": {
+            "type": "integer",
+            "title": "Night Id"
+          },
+          "wait_began": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Began"
+          },
+          "cutoff": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cutoff"
+          },
+          "waited_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waited Seconds"
+          },
+          "left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left"
+          },
+          "pass_count": {
+            "type": "integer",
+            "title": "Pass Count"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "next_check": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Check"
+          },
+          "drain_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drain Until"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/NightStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "active",
+          "night_id",
+          "wait_began",
+          "cutoff",
+          "waited_seconds",
+          "left",
+          "pass_count",
+          "steps"
+        ],
+        "title": "NightActivity"
+      },
       "NightRun": {
         "properties": {
           "id": {
             "type": "integer",
             "title": "Id"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
           },
           "kind": {
             "type": "string",
@@ -6611,6 +8180,57 @@
         ],
         "title": "NightRun",
         "description": "A night for Runs and cost (`store.quality.runs`): `cost` is the day's spend outside\njobs, its own run's and `after_cost`, other runs' until the next night."
+      },
+      "NightStep": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "item": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActivityItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "done",
+              "failed",
+              "omitted",
+              "withheld",
+              "upcoming",
+              "unavailable"
+            ],
+            "title": "Status"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "item",
+          "status",
+          "reason"
+        ],
+        "title": "NightStep"
       },
       "OpenState": {
         "properties": {
@@ -7486,6 +9106,39 @@
         "title": "Papers",
         "description": "A page of Papers, the whole filter's total, and the papers per rarity under every filter\nbut the levels. A search also brings what search providers found that the collection lacks,\nas a band of its own on the first page; a provider that failed or was too slow is named in\n`left_out`."
       },
+      "PassPage": {
+        "properties": {
+          "night_open": {
+            "type": "boolean",
+            "title": "Night Open"
+          },
+          "passes": {
+            "items": {
+              "$ref": "#/components/schemas/LinkedPass"
+            },
+            "type": "array",
+            "title": "Passes"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "night_open",
+          "passes",
+          "next_cursor"
+        ],
+        "title": "PassPage"
+      },
       "PassSeen": {
         "properties": {
           "id": {
@@ -7505,6 +9158,17 @@
         ],
         "title": "PassSeen",
         "description": "A full-text pass as Needs you showed it, and since when it waited, which names this\nfailure."
+      },
+      "PassState": {
+        "type": "string",
+        "enum": [
+          "awaiting_text",
+          "ready",
+          "running",
+          "done",
+          "failed"
+        ],
+        "title": "PassState"
       },
       "ProcessIn": {
         "properties": {
@@ -10590,6 +12254,261 @@
         ],
         "title": "WordSource",
         "description": "What set the owner's word on a topic: a label, a word-carrying thumb, or a reported miss\n(a label the report wrote last, `set_by` miss)."
+      },
+      "WorkHistory": {
+        "properties": {
+          "work_id": {
+            "type": "integer",
+            "title": "Work Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "submitted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Submitted At"
+          },
+          "not_before": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Not Before"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "progress": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Progress"
+          },
+          "progress_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress At"
+          },
+          "wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Reason"
+          },
+          "deadline": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "title": "Consecutive Failures"
+          },
+          "failure_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Since"
+          },
+          "recovered_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered At"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          },
+          "failures": {
+            "type": "integer",
+            "title": "Failures"
+          },
+          "interruptions": {
+            "type": "integer",
+            "title": "Interruptions"
+          },
+          "queue_seconds": {
+            "type": "number",
+            "title": "Queue Seconds"
+          },
+          "running_seconds": {
+            "type": "number",
+            "title": "Running Seconds"
+          },
+          "run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Run Ids"
+          },
+          "expired": {
+            "type": "integer",
+            "title": "Expired"
+          },
+          "omitted": {
+            "type": "integer",
+            "title": "Omitted"
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing"
+          },
+          "details": {
+            "items": {
+              "$ref": "#/components/schemas/Attempt"
+            },
+            "type": "array",
+            "title": "Details"
+          },
+          "service_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "work_id",
+          "kind",
+          "parent_id",
+          "run_id",
+          "state",
+          "submitted_at",
+          "not_before",
+          "started_at",
+          "ended_at",
+          "outcome",
+          "cost",
+          "progress",
+          "progress_at",
+          "wait_reason",
+          "deadline",
+          "consecutive_failures",
+          "failure_since",
+          "recovered_at",
+          "attempts",
+          "failures",
+          "interruptions",
+          "queue_seconds",
+          "running_seconds",
+          "run_ids",
+          "expired",
+          "omitted",
+          "missing",
+          "details"
+        ],
+        "title": "WorkHistory",
+        "description": "Safe item summary and retained claims. Missing claims predate the recording writer."
       },
       "YamlIn": {
         "properties": {

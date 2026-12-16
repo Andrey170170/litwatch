@@ -30,9 +30,11 @@ from litwatch.core.digests import (
 from litwatch.core.fulltext import AWAITING_TOO_LONG
 from litwatch.core.grading import GRADES, NO_WEIGHT
 from litwatch.core.rules import REACTION_WORDS
+from litwatch.core.work import TEXT_REQUEST
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import jobs, outbox
 from litwatch.store.analyses import CURRENT_GIST
+from litwatch.store.night_passes import PassLink
 from litwatch.store.reading import SCOPE, STANDING, _rank, _scope
 from litwatch.store.text import stored
 
@@ -738,16 +740,26 @@ async def get(unit: ReadUnit, digest_id: int, *, lock: bool = False) -> dict[str
 async def waiting_passes(
     unit: ReadUnit, paper_ids: Sequence[str], *, running_by: datetime | None = None
 ) -> int:
-    """The Briefs and Weight re-checks (by a Focus or an Area topic) of `paper_ids` that a digest
+    """Count the passes the digest check selects."""
+    return len(await waiting_pass_links(unit, paper_ids, running_by=running_by))
+
+
+async def waiting_pass_links(
+    unit: ReadUnit, paper_ids: Sequence[str], *, running_by: datetime | None = None
+) -> list[PassLink]:
+    """The IDs and open work items of the Briefs and Weight re-checks of `paper_ids` that a digest
     waits for, whenever they were queued: still to run on their paper's current text (ready,
     running, or awaiting it short of the wait after which it is the owner's), the paper not
     dismissed; with `running_by`, only those whose attempt began by then (`attempt_at`, kept as
     it is taken over and as it is given back for normal calls, `ready`; else its claim's time,
     for one an earlier image claimed), until it ends. One that failed, or is terminal, waits no
     longer; nor does a re-run's, which only its job works."""
-    row = await (
+    rows = await (
         await unit.execute(
-            "SELECT count(*) AS n FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
+            "SELECT f.id AS pass_id, w.id AS work_id "
+            "FROM fulltext_passes f JOIN papers p ON p.id = f.paper_id "
+            "LEFT JOIN work_items w ON w.kind = %(work_kind)s AND w.key = f.id::text "
+            "AND w.state <> 'ended' "
             "WHERE f.paper_id = ANY(%(ids)s) AND f.kind <> 'deep' "
             "AND f.reason IN ('focus', 'area') "
             "AND f.paper_revision = p.revision AND NOT p.dropped AND f.job_id IS NULL "
@@ -756,11 +768,15 @@ async def waiting_passes(
             "AND (%(by)s::timestamptz IS NULL OR ((f.state = 'running' "
             "OR (f.state = 'ready' AND f.attempt_at IS NOT NULL)) "
             "AND coalesce(f.attempt_at, f.tried_at) <= %(by)s))",
-            {"ids": list(paper_ids), "long": AWAITING_TOO_LONG, "by": running_by},
+            {
+                "ids": list(paper_ids),
+                "long": AWAITING_TOO_LONG,
+                "by": running_by,
+                "work_kind": TEXT_REQUEST.kind,
+            },
         )
-    ).fetchone()
-    assert row is not None  # an aggregate has its row
-    return row["n"]
+    ).fetchall()
+    return [(r["pass_id"], r["work_id"]) for r in rows]
 
 
 # -- the Digest tab ------------------------------------------------------------------------------

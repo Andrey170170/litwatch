@@ -61,7 +61,8 @@ def pages(paper: str, held: str, topic: str, day: str, missing: str = MISSING_ID
         "settings-topic-editor": f"/settings/topics/{topic}",
         "settings-taxonomy": "/settings/taxonomy",
         "settings-runs": "/settings/runs",
-        "settings-jobs": "/settings/runs/jobs",
+        "settings-jobs": "/settings/jobs",
+        "settings-jobs-legacy": "/settings/runs/jobs",
         "settings-integrations": "/settings/integrations",
         "settings-integration-events": "/settings/integrations/archive",
         "settings-configuration": "/settings/configuration",
@@ -123,7 +124,11 @@ def expect(paper: str, day: str, width: str) -> dict[str, tuple[str, str]]:
         "settings-topic-editor": ("text", "follows"),
         "settings-taxonomy": ("text", "Taxonomy"),
         "settings-runs": ("text", "Runs and cost"),
-        "settings-jobs": ("text", "Jobs"),
+        "settings-jobs": ("text", "Needs attention"),
+        "settings-jobs-legacy": ("text", "Needs attention"),
+        "settings-group": ("locator", "main .activity-items, main .activity-steps"),
+        "settings-work": ("text", "Work item #"),
+        "settings-passes": ("text", "Full-text passes"),
         "settings-integrations": ("text", "Integrations"),
         "settings-integration-events": ("text", "events"),
         "settings-configuration": ("text", "Configuration"),
@@ -180,6 +185,17 @@ def found_pages(context, base: str, day: str) -> dict[str, str]:
         s = rows[0]
         kind = "review" if s["answered"] >= s["papers"] else "session"
         extra[f"settings-calibrate-{kind}"] = f"/settings/calibrate/{s['id']}"
+    activity = context.request.get(f"{base}/api/activity")
+    assert activity.ok, f"reading Jobs: HTTP {activity.status}"
+    for group in activity.json()["groups"]:
+        if group["total"] == 0:
+            continue
+        path = f"/settings/jobs/groups/{group['key']}"
+        extra.setdefault("settings-group", path)
+        if group["work_id"] is not None:
+            extra.setdefault("settings-work", f"/settings/jobs/items/{group['work_id']}")
+        if group["category"] == "nights":
+            extra["settings-passes"] = f"/settings/jobs/nights/{group['work_id']}/passes"
     return extra
 
 

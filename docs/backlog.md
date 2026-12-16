@@ -15,7 +15,8 @@ The rework's A2 is built and checked ([`plans/a2-work-gate.md`](plans/a2-work-ga
 night, 2026-11-30, when the analyse step's journal lookups exhausted the pool
 (`notes/v9-pool-exhaustion-2026-11-30.md`), and passed on its second, 2026-12-01, with the fixes deployed. A3 is
 built, deployed on 2026-12-07 and checked on the night of 2026-12-08 ([`plans/a3-lanes.md`](plans/a3-lanes.md)).
-A4 is underway. [P1](plans/a4-telemetry.md#p1-handover) shipped in #221 on 2026-12-14. "Live updates in the web app" follows the rework.
+A4 is underway. [P1](plans/a4-telemetry.md#p1-handover) shipped in #221 on 2026-12-14.
+[P2](plans/a4-telemetry.md#p2-handover) shipped in #222 on 2026-12-15. "Live updates in the web app" follows the rework.
 
 ## The rework
 
@@ -70,9 +71,8 @@ Found in A2 P4's last review round and fix checks, and in P5's review, each reac
 
 [Spec](specs/architecture/a4-telemetry.md) and [approved build plan](plans/a4-telemetry.md). Still to build or verify:
 
-- Jobs as the log of all work, with gate events, normal and targeted debug capture, historical statistics,
-  retention and step-by-step CLI diagnosis. Show connection queues, looping work and recovery, including
-  operational degradation in `/status`. Record release-link waits and host requests alongside the first HTTP clients.
+- Jobs links to model and HTTP evidence, targeted debug capture, and step-by-step CLI diagnosis.
+  Record release-link waits and host requests alongside the first HTTP clients.
 - Per-integration event history linked to delivery work, with Retry and Skip on the current blocker.
 - Misses with frozen diagnoses, a current comparison and the owner's independent Resolved mark.
 - Account for billed errors across retries, monthly spend and a job's runs. Verify A2's per-send accounting on
@@ -112,11 +112,10 @@ Its own project on top of A6: the labelled query set and goals first, then work 
 - **Work with more than one writer.** A2 is built for one `serve` ([`plans/a2-work-gate.md`](plans/a2-work-gate.md),
   D4). Before a second process serves work, close the races it leaves, found in A2's reviews:
   - a nightly being taken back by one gate loses its place to a job chunk another gate admits (`SKIP LOCKED`);
-  - a progress write whose commit acknowledgement is lost counts its papers twice on the retry (Process, replay,
-    a re-run's text passes: each counts from where its chunk began, `ModelRun.chunk_began`);
-  - the same tallies live in the Worker's memory between a committed result and the chunk's progress write, so a
-    restart in between leaves a committed result out of the job's counts (a re-run's Brief, a replay result whose
-    acknowledgement is lost). Counts only; one fix closes both: derive a job's progress from its committed results;
+  - a replay or a re-run's text passes count from where the chunk began (`ModelRun.chunk_began`).
+    Retrying a progress write after losing its commit acknowledgement can count the same papers twice.
+    Even with one writer, a restart after a result commits but before the progress write can leave it
+    out of the job's counts. Derive these counts from committed results, as A4 P3 does for Process.
   - a normal call's `record` (`store/calls.py`) tried again after its commit acknowledgement was lost stamps a new
     `responded_at`, and can move the provider's `replied_at` past another call's account error;
   - two commands following one evaluation's item at once (`litwatch work follow` beside the command, or twice)
@@ -162,6 +161,42 @@ there is no general way for the app to learn what changed. Make the app update i
   that retires the only class the queue names leaves a failing re-sort shown nowhere; the scroll anchor is lost
   when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
   read and Needs you's in-visit marks.
+
+### Execution Inspector
+
+Give this a separate design and architecture pass. A4 records enough operational history to
+diagnose failures. The inspector should also answer "Why did this paper count as central that
+night?" and "Why was it picked for the digest?" even after a revision, a new rubric or a regrade.
+
+The owner's two sketches from 2026-12-15, redrawn with illustrative data, start with the paper
+page. The wide blue area holds the result at the time. The narrow red area holds its timeline.
+
+```text
+Paper title · revision 1 · Grade · December 15
+┌─ Historical result ────────────────────┬─ Execution ──────────────┐
+│ Topic and rubric in force             │ 02:31  Attempt 1         │
+│ Individual judgments and disagreement │ 02:32  Timeout ›         │
+│ Final verdict and reasons             │ 02:35  Attempt 2         │
+│ Why the digest picked it ›            │ 02:36  Verdict saved     │
+│ Open current paper ›                  │ Model · usage · spend ›  │
+└───────────────────────────────────────┴──────────────────────────┘
+```
+
+The second sketch adds navigation on the left. Explore replacing the Settings rail while
+inspecting work. Let the owner enter from either a run or a paper.
+
+```text
+Nightly · December 25       Selected result          Execution
+└─ Intake                   Paper as fetched         Timing and cost
+   └─ Attempt 1             Source and revision      Events and errors
+      ├─ Paper 13 ›
+      └─ More papers…
+```
+
+Open one level at a time and page large sets, including successful papers. Keep failures and
+subsequent attempts in order. Design how to link a paper across attempts, preserve decisions
+and compare them over time. Set storage, privacy and expiry rules before capturing more.
+Mark missing evidence explicitly. Earlier runs may never have enough to reconstruct a result.
 
 ### Privacy and security audit
 

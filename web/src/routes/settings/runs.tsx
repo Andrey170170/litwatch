@@ -1,13 +1,13 @@
 /** Runs and cost (DESIGN.md, "Runs and cost"): spend per provider against its budget, the schedule, the nights
- * as a table and the latest jobs; and Jobs, the work outside the nightly run in its four groups. */
-import { useState } from "react";
+ * as a table and the latest jobs. */
+import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useJobAction, useWriteAgain } from "@/api/mutations";
 import { jobsQuery, qualityQuery, runsQuery, scheduleQuery } from "@/api/queries";
 import { useDesktop } from "@/hooks/useDesktop";
 import { dateTime, plural, rowDate } from "@/lib/format";
-import { ACTIONS, anyActive, ceilingOf, digestWhat, GROUPS, type Job, jobKind, jobMeta, jobStatus, jobTone, latestJobs, nextCeiling, rerunWhat } from "@/lib/jobs";
+import { ACTIONS, anyActive, ceilingOf, digestWhat, type Job, jobKind, jobMeta, jobStatus, jobTone, latestJobs, nextCeiling, rerunWhat } from "@/lib/jobs";
 import { digests, nightCost, type Quality, runFailed, spendBar, type Spend, took, usd } from "@/lib/settings";
 import { Failed, Load, PageHead, PaperLink } from "./parts";
 import { RerunOffer } from "./rerun";
@@ -85,17 +85,23 @@ export function RunsPage() {
           </div>
           {runs.data.map((r) => {
             const bad = runFailed(r);
+            const split = nightCost(r);
             return (
               <div className={`mr${bad ? " bad" : ""}`} key={r.id}>
-                <span title={dateTime(r.started_at)}>{rowDate(r.started_at)}</span>
+                <span title={dateTime(r.started_at)}>
+                  {r.work_id != null ? (
+                    <Link className="night-link" to="/settings/jobs/groups/$key" params={{ key: `night:${r.work_id}` }}>{rowDate(r.started_at)} ›</Link>
+                  ) : rowDate(r.started_at)}
+                </span>
                 <span className="mono">{r.counts.classified ?? 0}</span>
                 {desktop && <span className="mono">{r.counts.graded ?? 0}</span>}
                 {desktop && (digests(r) === null ? <span className="mono faint">–</span> : <span className="mono">{digests(r)}</span>)}
                 {desktop && <span className="mono">{took(r.started_at, r.finished_at) || "running"}</span>}
-                <span className="mono" title={nightCost(r)}>
+                <span className="mono">
                   {usd(r.cost)}
                 </span>
-                <span>{bad ? <span className="badt">{desktop ? bad : "failed"}</span> : ""}</span>
+                <span>{bad ? <span className="badt" title={bad}>{desktop ? bad : "failed"}</span> : ""}</span>
+                {split && <small className="night-split faint">{split}</small>}
               </div>
             );
           })}
@@ -104,7 +110,7 @@ export function RunsPage() {
       )}
       <div className="caprow">
         <div className="cap">Jobs</div>
-        <Link to="/settings/runs/jobs" className="inl">
+        <Link to="/settings/jobs" search={{ view: "jobs" }} className="inl">
           All jobs ›
         </Link>
       </div>
@@ -118,7 +124,7 @@ export function RunsPage() {
 /** A job, or a Deep card asked for: its kind and paper, where it stands, the line under it, a running one's bar,
  * and on the Jobs page (`full`) the actions its state allows. A stale class re-run's Try again (`offer`) opens the
  * class's offer afresh under the row, ticked with its scopes and dates: the owner sees the new count and ceiling. */
-function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }) {
+export function JobRow({ job, zone, unknownCharges, needsYou, full, stale, children }: { job: Job; zone?: string; unknownCharges?: number; needsYou?: boolean; full?: boolean; stale?: boolean; children?: ReactNode }) {
   const act = useJobAction();
   const write = useWriteAgain(); // Try again on a digest is its Write again, followed to its end
   const bar = job.state === "running" && job.papers > 1;
@@ -149,10 +155,11 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
         <span className="jst">{jobStatus(job.state)}</span>
       </div>
       <div className="nb">
-        {jobMeta(job, zone)}
+        {jobMeta(job, zone, unknownCharges)}
         {job.error && job.state === "failed" && <span className="badt"> · {job.error}</span>}
         {job.error && job.state === "stopped" && <span> · {job.error}</span>}
       </div>
+      {needsYou && <Link className="activity-link" to="/settings/$page" params={{ page: "needs" }}>Needs you ›</Link>}
       {bar && (
         <span className="jbar" aria-hidden>
           <i style={{ width: `${((job.graded ?? job.done) / job.papers) * 100}%` }} />
@@ -172,7 +179,7 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
               <button
                 key={a}
                 className={`btn${a === "run" ? " pri" : ""}`}
-                disabled={act.isPending || write.isPending || (continues && !above) || (a === "offer" && offering)}
+                disabled={stale || act.isPending || write.isPending || (continues && !above) || (a === "offer" && offering)}
                 title={continues && !above ? `The ceiling must be above what it spent, ${usd(job.cost ?? 0)}` : undefined}
                 onClick={() =>
                   a === "offer" ? setOffering(true) : job.digest && a === "again" ? write.mutate(job.digest.id) : act.mutate({ job, action: a, ceiling: continues ? ceiling! : undefined })
@@ -184,7 +191,7 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
           })}
         </div>
       )}
-      {offering && job.topic && (
+      {offering && job.topic && job.actions.includes("offer") && (
         <RerunOffer
           of="class"
           slug={job.topic.slug}
@@ -195,30 +202,7 @@ function JobRow({ job, zone, full }: { job: Job; zone?: string; full?: boolean }
           onDone={() => setOffering(false)}
         />
       )}
-    </div>
-  );
-}
-
-export function JobsPage() {
-  const schedule = useQuery(scheduleQuery);
-  // Polled while a job runs or waits its turn, so each moves on as the worker takes it.
-  const jobs = useQuery({ ...jobsQuery("runs/jobs"), refetchInterval: (q) => (anyActive(q.state.data) ? 10_000 : false) });
-  const shown = jobs.data ? GROUPS.filter(([g]) => jobs.data[g].length) : [];
-  return (
-    <div className="setpg">
-      <PageHead title="Jobs" sub="Work outside the nightly run: re-runs after a topic edit, replays, papers processed now, digests written again and Deep cards asked for. Re-runs and replays stop at their ceiling." deeper />
-      <Load q={jobs} />
-      {shown.map(([g, label]) => (
-        <div key={g}>
-          <div className="cap">
-            {label} · {jobs.data![g].length}
-          </div>
-          {jobs.data![g].map((j) => (
-            <JobRow key={j.key} job={j} zone={schedule.data?.zone} full />
-          ))}
-        </div>
-      ))}
-      {jobs.data && !shown.length && <div className="empty">No job yet. Process on a paper outside the collection starts one, as do a re-run after a topic edit, Run replay on Overview and Write again on a failed digest.</div>}
+      {children}
     </div>
   );
 }

@@ -358,7 +358,13 @@ async def work(
             done_n = job["done"] + (len(ids) if onward else 0)
             merged = _merged(job, counts, graded)
             outstanding = list(dict.fromkeys([*deferred_after, *stale_left]))
-            after = await jobs_store.progress(unit, job["id"], done_n, merged, ladder, outstanding)
+            # The scope total includes earlier tries. Only this chunk's new judgments count.
+            advanced = bool(counts["graded"] or counts["classified"]) and not (
+                reached or stale_left or _failures(counts)
+            )
+            after = await jobs_store.progress(
+                unit, job["id"], done_n, merged, ladder, outstanding, advanced=advanced
+            )
         if after is None:
             return Chunk("gone")
         if reached:
@@ -501,4 +507,10 @@ async def _progress(
     """Record the chunk on the job (its counts on its run already); None when the job is no
     longer running."""
     async with db.write("re-run: progress") as unit:
-        return await jobs_store.progress(unit, job["id"], done, _merged(job, counts, None))
+        return await jobs_store.progress(
+            unit,
+            job["id"],
+            done,
+            _merged(job, counts, None),
+            advanced=counts["briefs_written"] > 0 and not counts["fulltext_failed"],
+        )

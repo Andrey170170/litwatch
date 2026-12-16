@@ -28,7 +28,7 @@ from litwatch.core import Event
 from litwatch.core.work import DELIVERY as DELIVERY_WORK
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
-from litwatch.store.text import stored
+from litwatch.store.text import stored, transport_failure
 
 # The kind of the deliveries' work items.
 DELIVERY = work.DELIVERY
@@ -287,14 +287,20 @@ async def failing(unit: ReadUnit, names: list[str]) -> set[str]:
     return {r["name"] for r in rows}
 
 
-async def advance(unit: WriteUnit, name: str, position: Position) -> None:
-    """Everything up to `position` is done; a failure before it is over."""
-    await unit.execute(
+async def advance(unit: WriteUnit, previous: Cursor, position: Position) -> None:
+    """Everything up to `position` is done. Record recovery if this advance clears a blocker."""
+    name = previous.name
+    retry = previous.failing is not None and position > previous.position
+    # An owner's Skip can advance the cursor while the delivery is trying the blocked event.
+    live = await locked(unit, name) if retry else None
+    cur = await unit.execute(
         "UPDATE integration_cursors SET position_xid = %s::text::xid8, position = %s, "
         "failing = NULL, failures = 0, retry_at = NULL, updated_at = now() "
         "WHERE name = %s AND (position_xid, position) < (%s::text::xid8, %s)",
         (str(position.xid), position.id, name, str(position.xid), position.id),
     )
+    if live is not None and live.failing == previous.failing and cur.rowcount:
+        await work.service_result(unit, DELIVERY, name, None, resolved=True)
 
 
 async def failed(
@@ -315,6 +321,10 @@ async def failed(
         "WHERE name = %s AND (position_xid, position) < (%s::text::xid8, %s)",
         (event.id, failures, stored(error), failed_at, retry_at, name, str(at.xid), at.id),
     )
+    if cur.rowcount:
+        await work.service_result(
+            unit, DELIVERY, name, transport_failure("Event delivery failed", error)
+        )
     return cur.rowcount > 0
 
 
@@ -332,16 +342,21 @@ async def setup_failed(
         "setup_failed_at = %s, setup_retry_at = %s, updated_at = now() WHERE name = %s",
         (failures, stored(error), failed_at, retry_at, name),
     )
+    await work.service_result(
+        unit, DELIVERY, name, transport_failure("Integration setup failed", error)
+    )
 
 
-async def setup_done(unit: WriteUnit, name: str) -> None:
-    """The integration's setup succeeded: a failure before it is over."""
-    await unit.execute(
+async def setup_done(unit: WriteUnit, name: str, *, record_recovery: bool = False) -> None:
+    """Clear a setup failure. Record recovery when a delivery turn's setup actually ran."""
+    cur = await unit.execute(
         "UPDATE integration_cursors SET setup_failures = 0, setup_error = NULL, "
         "setup_failed_at = NULL, setup_retry_at = NULL, updated_at = now() "
         "WHERE name = %s AND setup_failures > 0",
         (name,),
     )
+    if record_recovery and cur.rowcount:
+        await work.service_result(unit, DELIVERY, name, None, resolved=True)
 
 
 async def retry(unit: WriteUnit, name: str) -> bool:

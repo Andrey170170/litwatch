@@ -11,7 +11,8 @@ step (record once: `classification.record`, `analysis.record`, `grading.record`)
 take the same due paper (a Process job and the nightly) record one result, and one event.
 
 The nightly's judging steps also commit their counters and what they took on and how it
-ended (D8), including judgment evidence for a failure another try recorded first."""
+ended (D8), including judgment evidence for a failure another try recorded first. Process
+judgments commit their counters to the chunk and job with each result."""
 
 from __future__ import annotations
 
@@ -29,9 +30,10 @@ from litwatch.core import FAILED_RUNS, Cause, Paper, Taxonomy, Topic
 from litwatch.core.classification import Thresholds, rules_version
 from litwatch.core.fulltext import LEASE, RECONCILE_LOOKBACK
 from litwatch.core.taxonomy import judging_version
+from litwatch.core.work import WorkItem
 from litwatch.feedback import word
 from litwatch.gates.context import current_work
-from litwatch.gates.database import DatabaseGate, ReadUnit
+from litwatch.gates.database import DatabaseGate, ReadUnit, WriteUnit
 from litwatch.intake.collect import missed
 from litwatch.integrations import archive as archive_integration
 from litwatch.jobs.context import ModelRun
@@ -39,6 +41,7 @@ from litwatch.store import analyses as analyses_store
 from litwatch.store import classifications as classifications_store
 from litwatch.store import failures as failures_store
 from litwatch.store import fulltext as fulltext_store
+from litwatch.store import jobs as jobs_store
 from litwatch.store import night_progress, runs
 from litwatch.store import papers as papers_store
 from litwatch.store import taxonomy as taxonomy_store
@@ -107,6 +110,15 @@ async def collect(
     return {"coverage": {"day": day.isoformat(), "missed": missed(result.details, day)}}
 
 
+def _judging_progress(
+    unit: WriteUnit, counter: str, failed: bool, process_chunk: WorkItem | None
+) -> None:
+    if process_chunk is not None:
+        jobs_store.count_process(unit, process_chunk, counter, failed=failed)
+    elif not failed:
+        night_progress.record_progress(unit)
+
+
 async def classify(
     db: DatabaseGate,
     config: Config,
@@ -115,11 +127,13 @@ async def classify(
     ids: list[str] | None = None,
     *,
     night_step: int | None = None,
+    process_chunk: WorkItem | None = None,
 ) -> None:
     """Classify every paper whose current text has no classification, up to `limit`, of `ids`
     when given (a job's papers). A paper whose answers were unusable `FAILED_RUNS` runs in a row
     is left for the owner (awaiting classification). With `night_step`, the nightly's: each
-    result also records its judging evidence and progress."""
+    result also records its judging evidence and progress. With `process_chunk`, results
+    count towards the owner's Process job as they commit."""
     async with db.read("classify: due") as unit:
         tree = await taxonomy_store.load(unit)
         due = [] if tree is None else await classifications_store.due(unit, FAILED_RUNS, limit, ids)
@@ -147,8 +161,8 @@ async def classify(
                         done.unit, night_step, run.run_id, "classify", c.paper.id,
                         counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
-                elif recorded and not failed:
-                    night_progress.record_progress(done.unit)
+                elif recorded:
+                    _judging_progress(done.unit, counter, failed, process_chunk)
             if recorded and night_step is None:
                 run.add(counter)
 
@@ -161,6 +175,7 @@ async def analyse(
     ids: list[str] | None = None,
     *,
     night_step: int | None = None,
+    process_chunk: WorkItem | None = None,
 ) -> None:
     """Analyse every paper whose current text is classified and not analysed, up to `limit`, of
     `ids` when given. A paper whose answers were unusable `FAILED_RUNS` runs in a row is left for
@@ -186,8 +201,8 @@ async def analyse(
                         done.unit, night_step, run.run_id, "analyse", a.paper.id,
                         counter if recorded else None, failed=failed, retried=retried,
                     )  # fmt: skip
-                elif recorded and not failed:
-                    night_progress.record_progress(done.unit)
+                elif recorded:
+                    _judging_progress(done.unit, counter, failed, process_chunk)
                 if recorded and rules.find_links:
                     await links.due(done.unit, [a.paper.id])
             if recorded and night_step is None:
@@ -213,6 +228,7 @@ async def grade(
     ladder: dict[str, Any] | None = None,
     job: int | None = None,
     night_step: int | None = None,
+    process_chunk: WorkItem | None = None,
 ) -> dict[str, Any]:
     """Grade every paper whose current text is due a grading for some topic, up to `limit`
     papers, of `ids` when given (`grading.due`). A grading whose answers were unusable
@@ -303,8 +319,8 @@ async def grade(
                         counter if recorded else None, failed=failed,
                         topic=slug, retried=retried,
                     )  # fmt: skip
-                elif recorded and not failed:
-                    night_progress.record_progress(done.unit)
+                elif recorded:
+                    _judging_progress(done.unit, counter, failed, process_chunk)
             if recorded:
                 if night_step is None:
                     run.add(counter)
@@ -548,7 +564,7 @@ async def text_passes(
     work = current_work()
     step_id = work.item.id if work is not None and work.item.parent == night else None
     async with db.write("take back text passes", taxonomy="shared") as unit:
-        await fulltext_store.take_back(unit, LEASE, run.run_id)
+        await fulltext_store.take_back(unit, LEASE, run.run_id, night_id=night)
     async with db.read("reconcile text passes") as unit:
         reconciled = await fulltext_store.candidates(unit, RECONCILE_LOOKBACK)
     await word.settle_all(
@@ -559,7 +575,7 @@ async def text_passes(
         found = await fulltext_store.open_ids(unit)
     for checked, pass_id in enumerate(found, 1):  # each in a unit of its own
         async with db.write("text passes: items") as unit:
-            await fulltext_store.submit_open(unit, pass_id)
+            await fulltext_store.submit_open(unit, pass_id, night_id=night)
             if checked % _PASS_PROGRESS_CHUNK == 0 or checked == len(found):
                 night_progress.record_progress(unit)
     async with db.write("text passes: retry", taxonomy="shared") as unit:

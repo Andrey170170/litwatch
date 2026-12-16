@@ -64,6 +64,7 @@ from tests.sessions import Bridge, Session, in_read, in_write
 from tests.working import (
     QUIET,
     chunks,
+    interrupt_after_chunk,
     items_of,
     job_of,
     served,
@@ -648,6 +649,28 @@ async def test_a_grading_that_fails_fails_the_rerun_and_try_again_does_what_is_l
     # Both count as graded, A by the first try: the count is of the verdicts themselves.
     assert (done["state"], done["counts"]["graded"]) == ("done", 2)
     assert models.sent("field_grade").count(A.title) == 1  # graded once, not again
+
+
+@pytest.mark.parametrize("succeeds", [False, True])
+async def test_reclaimed_rerun_needs_new_results_to_recover(conn: Session, db, models, succeeds):
+    models.scripted.fits[("field_grade", B.title)] = {"fit": "nowhere"}
+    job = await rerun(conn, AGENTS.slug, [A.id, B.id], ceiling=1.0)
+    first = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(first)  # A graded, B failed. The next chunk records the job failure.
+    item = await interrupt_after_chunk(conn, first)
+    assert (await job_of(conn, job))["state"] == "failed"
+
+    if succeeds:
+        del models.scripted.fits[("field_grade", B.title)]
+    await in_write(conn, jobs_store.move, job, ("failed",), "queued")
+    retry = worker.JobWorker(db, CONFIG, models.gate(CONFIG))
+    assert await step(retry)
+    # Both retries advanced the cursor past A and B. Only a new verdict resolves the failure.
+    assert (await job_of(conn, job))["done"] == 2
+    chunk = next(row for row in await items_of(conn, "job", str(job)) if row["id"] == item)
+    assert bool(chunk["service_error"]) != succeeds
+    assert chunk["progress"].get("service_recoveries", 0) == int(succeeds)
+    await work_out(retry)
 
 
 async def test_try_again_starts_a_grading_one_model_further_down_after_an_unusable_answer(
@@ -1692,6 +1715,16 @@ async def test_a_class_rerun_fails_its_classifications_for_try_again_and_on_a_tr
         "failed",
         "the taxonomy was edited since; re-run it from there",
     )
+    app = create_app("unused", TOKEN, CONFIG, db=db)
+    async with AppClient(
+        app, base_url="http://test", headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as client:
+        group = (await client.get(f"/api/activity/groups/job:{later}?failed=true")).json()
+        (chunk,) = group["items"]
+        assert chunk["outcome"] == "failed"
+        item = (await client.get(f"/api/activity/items/{chunk['work_id']}")).json()
+        assert item["history"]["outcome"] == "done"
+        assert item["error"] == item["history"]["details"][0]["service_error"] == gone["error"]
 
 
 async def test_a_class_rerun_classifies_again_a_paper_whose_newest_classification_is_elsewhere(

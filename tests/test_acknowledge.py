@@ -364,3 +364,28 @@ async def test_deep_notes_count_nowhere_and_are_acknowledged_for_the_card_shown(
     assert (await client.get("/api/settings/quality")).json()["night"]["deep_notes"] == []
     seen = {"paper_id": P.id, "written_at": row["written_at"]}
     assert await ack(client, NOTHING | {"cards": [seen]}) == NOTHING
+
+
+async def test_jobs_links_to_paper_failures_without_counting_them(client, conn: Session):
+    from litwatch.store import jobs
+
+    await stop(conn, P, "classification")
+    await in_write(conn, jobs.create, "process", {"papers": [P.id]}, 1, "failed")
+    await conn.execute(
+        "INSERT INTO fulltext_passes (paper_id,paper_revision,kind,reason,priority,state,"
+        "queued_at,tried_at) VALUES (%s,1,'deep','request',0,'awaiting_text',"
+        "now()-interval '8 days',now())",
+        (Q.id,),
+    )
+
+    async def check(waiting: int):
+        assert (await client.get("/api/summary")).json()["settings"]["waiting"] == waiting
+        assert (await client.get("/api/activity/attention")).json() == 0
+        assert not (await client.get("/api/activity?view=attention")).json()["groups"]
+        groups = (await client.get("/api/activity?view=jobs")).json()["groups"]
+        assert {g["kind"] for g in groups if g["needs_you"]} == {"process", "deep"}
+        assert all(g["job"]["state"] == "failed" for g in groups)
+
+    await check(2)
+    await ack(client, await shown(client, "awaiting_classification", "fulltext"))
+    await check(0)

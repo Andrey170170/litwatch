@@ -21,10 +21,10 @@ export const GROUPS: [keyof Jobs, string][] = [
 
 /** The row's colour: yellow while it waits on the owner, cyan while it runs or waits its turn, red failed, faded
  * done. */
-export const jobTone = (s: JobState) => ({ offered: "ask", stopped: "ask", tonight: "run", queued: "run", running: "run", failed: "fail", done: "settled" })[s];
+export const jobTone = (s: JobState) => ({ offered: "ask", stopped: "ask", tonight: "run", queued: "run", running: "run", failed: "fail", done: "settled", discarded: "settled" })[s];
 
 export const jobStatus = (s: JobState) =>
-  ({ offered: "not run", stopped: "stopped", tonight: "with tonight's run", queued: "queued", running: "running", failed: "failed", done: "done" })[s];
+  ({ offered: "not run", stopped: "stopped", tonight: "with tonight's run", queued: "queued", running: "running", failed: "failed", done: "done", discarded: "discarded" })[s];
 
 export const jobKind = (j: Job) => ({ deep: "Deep card", process: "Process", rerun: j.of === "class" ? "Class re-run" : "Re-run", replay: "Replay", digest: "Digest" })[j.kind];
 
@@ -48,12 +48,14 @@ export const digestWhat = (j: Job) => (j.digest ? `${j.topic?.name ?? ""} · ${p
  * runs spent so far (of a re-run's or a replay's ceiling, or its estimate before it ran), when it last changed; a
  * card that failed without waiting on the owner says the next run tries it again. A digest written again is about
  * its digest, not papers. */
-export function jobMeta(j: Job, zone?: string): string {
+export function jobMeta(j: Job, zone?: string, unknownCharges = 0): string {
   const far = j.graded ?? j.done;
   const counted = (j.state === "running" || j.state === "stopped") && j.papers > 1 ? `${far} of ${plural(j.papers, "paper")}` : plural(j.papers, "paper");
   const papers = j.kind === "digest" ? null : counted;
   const retried = j.kind === "deep" && j.state === "failed" && !j.actions.length ? "tried again on the next run" : null;
-  return [papers, jobSpend(j), retried, dateTime(j.at, zone)].filter(Boolean).join(" · ");
+  const spend = jobSpend(j);
+  return [papers, unknownCharges && j.cost != null ? `At least ${spend}` : spend,
+    unknownCharges ? plural(unknownCharges, "unknown charge") : null, retried, dateTime(j.at, zone)].filter(Boolean).join(" · ");
 }
 
 /** What a job spent, of its ceiling when it has one; before it ran, a re-run's estimate. */

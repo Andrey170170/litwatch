@@ -370,6 +370,10 @@ grade is stale for comparison. Check stale, pending and missing evidence separat
 In P1 generate a deterministic collection of 50,000 papers and 30 nights, including a 2,500-paper night.
 Keep the generator, fixed responses and runner reproducible. Through P9 run the affected benchmarks and
 check their budgets locally as stage evidence, including new Jobs routes in P3. P10 runs the suite in CI.
+Before closing P10, measure All work, Background and Needs attention with several months
+of work at weekday volume. The current list groups historical items before paging. Check
+the plan and latency as the table grows and bound the scan if necessary, preserving the
+order of recent activity and the complete membership of groups that cross day boundaries.
 Use no production access or paid inference in CI. Measure cold and warm API median and p95 latency,
 query counts, initial and per-route gzip bytes and render counts across Digest, Topics, Papers, paper detail,
 Jobs, Settings and representative search. Include recorder runtime and storage measurements.
@@ -464,3 +468,31 @@ For an interrupted P1 nightly, P2 can recover at least the judging successes pro
 judgments. P1 left insufficient evidence to restore every lost failure, harvest or digest count.
 P2 commits these counts with the corresponding writes. The parent's final tally still includes
 deferred counters from earlier steps exactly once.
+
+## P3 handover
+
+Stop `serve` before switching. Leave migrations 0068 and 0069 installed when switching back
+to P2 and when upgrading again. The additional pass associations and indexes do not affect
+admission. Check the open night, pass items, owner jobs, batches, charges and delivery cursors
+before restarting. On re-upgrade, check the same IDs in Jobs and compare the retained attempts.
+
+P2 can finish a night without recording the passes it checked. P3 shows only observed links.
+A missing association cannot prove a pass did not run. A pass can have different work items
+at dispatch and at the digest check. Keep both links and count that pass once. P2 also lacks the item-level
+service error P3 retains for a failed pass, delivery or job chunk. Each claim keeps its
+sanitized failure for 30 days. The item keeps its latest result and recovery summary.
+A P2 worker cannot update this evidence. If it handled a retry during rollback, compare
+the pass, job or cursor with Jobs. An older Done outcome only establishes that the
+worker completed its turn.
+
+The nightly Digests step and inline full-text commands can each produce many results.
+Jobs shows the execution outcome alongside recorded errors. A failed publication followed
+by a successful one counts both attempts, even if they concern the same digest. The step
+can finish with errors in its history. Neither the counts nor a later successful turn
+establish which individual failures remain open. Needs you still owns outstanding paper
+and digest decisions. The [Execution Inspector](../backlog.md#execution-inspector) will
+need its own design for browsing historical results.
+
+P3 records Process counts in the transaction that writes each judgment. P2 can still lose
+a partial chunk's counts on restart. A chunk that straddles the switch can have incomplete
+counts for the results a P2 worker committed. Do not replay paid work to reconstruct them.

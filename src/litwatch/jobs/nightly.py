@@ -22,9 +22,9 @@ taken while the night batches sent in the night's batches (`store.work.take`), e
 deadline (`jobs.steps.cutoff`), fixed in the parent's scope as grading ends.
 
 Before the digests, the parent waits for the open Briefs and Weight re-checks of the papers the
-night's digests would take, as their writer selects them (`digests.waiting`), whenever and by
-whomever they were queued: it looks every `WAIT_TICK`, each look a turn, until none is left or
-the cutoff; past the cutoff only for those running at it, for at most the batches' drain
+night's digests would take, as their writer selects them (`digests.waiting_pass_links`), whenever
+and by whomever they were queued. It looks every `WAIT_TICK`, each look a turn, until none is
+left or the cutoff. Past the cutoff it waits for those running at it, for at most the batches' drain
 (`DRAIN`). With no archive no pass can run, so it does not wait. How long it waited, and how
 many were left, are fixed in its scope (`waited`) and recorded on the digests step's result;
 when some were left, `digest_wait_ended` is counted on the run in the turn that fixes it.
@@ -72,7 +72,7 @@ from litwatch.llm import ModelGate
 from litwatch.llm.batches import DRAIN
 from litwatch.llm.context import spending
 from litwatch.store import jobs as jobs_store
-from litwatch.store import night_progress, runs
+from litwatch.store import night_passes, night_progress, runs
 from litwatch.store import taxonomy as taxonomy_store
 from litwatch.store import work as queue
 from litwatch.store.calls import tally
@@ -218,28 +218,41 @@ async def _waited(
     turn: Turn, run_id: int, night: dict[str, Any], cutoff: datetime
 ) -> dict[str, Any]:
     """The digests' wait for their passes (D2), fixed in the parent's scope once over: looked at
-    every `WAIT_TICK`, each look a turn of its own (`Wait`), until `digests.waiting` reads none
-    or the cutoff; past it, while those that were running at the cutoff are not done, for at
+    every `WAIT_TICK`, each look a turn of its own (`Wait`), until `digests.waiting_pass_links`
+    reads none or the cutoff; past it, while those running at the cutoff are still open, for at
     most `DRAIN`. With no archive, none. Returns how long it waited (`seconds`, from its first
     look) and how many passes were left (`left`); when some were, the turn that fixes it counts
     `digest_wait_ended` on the run, in its unit, so a close by cancel, failure or rollback keeps
-    it."""
+    it. Each look keeps the actual pass and work item IDs it observed and the next check, if
+    any, in the same unit as the turn."""
     unit, today = turn.unit, date.fromisoformat(night["today"])
     began = datetime.fromisoformat(await turn.fixed("wait_began", _now))
 
     async def over() -> dict[str, Any]:
         now = datetime.now(UTC)
         tree = await taxonomy_store.load(unit) if night["archived"] else None
-        left = 0 if tree is None else await digests.waiting(unit, tree, today)
-        if left and now < cutoff:
-            raise Wait(min(now + WAIT_TICK, cutoff))
-        if (
-            tree is not None
-            and left
-            and now < cutoff + DRAIN
-            and await digests.waiting(unit, tree, today, running_by=cutoff)
-        ):
-            raise Wait(min(now + WAIT_TICK, cutoff + DRAIN))
+        found = [] if tree is None else await digests.waiting_pass_links(unit, tree, today)
+        left, drain_until = len(found), cutoff + DRAIN
+        next_check = None
+        draining: list[night_passes.PassLink] = []
+        before_cutoff = now < cutoff
+        if left and before_cutoff:
+            next_check = min(now + WAIT_TICK, cutoff)
+        elif tree is not None and left and now < drain_until:
+            draining = await digests.waiting_pass_links(unit, tree, today, running_by=cutoff)
+            if draining:
+                next_check = min(now + WAIT_TICK, drain_until)
+        await night_passes.record(unit, turn.item.id, found, "blocked" if before_cutoff else "wait")
+        await night_passes.record(unit, turn.item.id, draining, "drain")
+        observed = {
+            "checked_at": now.isoformat(),
+            "drain_until": drain_until.isoformat(),
+            "next_check": None if next_check is None else next_check.isoformat(),
+            "left": left,
+        }
+        await queue.merge_scope(unit, turn.item.id, {"digest_wait": observed})
+        if next_check is not None:
+            raise Wait(next_check)
         if left:  # some passes still not run: the digests go on
             await runs.add_counts(unit, run_id, {"digest_wait_ended": 1})
         return {"seconds": round((now - began).total_seconds()), "left": left}

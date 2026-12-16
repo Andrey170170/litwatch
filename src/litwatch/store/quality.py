@@ -102,7 +102,7 @@ async def runs(unit: ReadUnit, limit: int = 30) -> list[dict[str, Any]]:
     return await _all(
         unit,
         """
-        SELECT n.id, n.kind, n.started_at, n.finished_at, n.cost + a.cost AS cost,
+        SELECT n.id, n.work_id, n.kind, n.started_at, n.finished_at, n.cost + a.cost AS cost,
                a.cost AS after_cost, n.error, n.counts, n.fetched, n.inserted, n.updated
         FROM (SELECT *, lead(started_at) OVER (ORDER BY id) AS next_at FROM runs
               WHERE kind = 'nightly' ORDER BY id DESC LIMIT %s) n

@@ -5,6 +5,7 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,9 +14,10 @@ from litwatch.api.recorder import Recorder
 from litwatch.gates.context import Attribution, attribution
 from litwatch.gates.database import ReadUnit
 from litwatch.quality import replay
+from litwatch.store import outbox
 from tests import settling
 from tests.conftest import TREE, AppClient, gate_on
-from tests.sessions import Session
+from tests.sessions import Session, in_write
 
 # 29 previous nights (47,500 papers) and the 2,500-paper Monday night in nightly.py.
 # Bulk load just the projections read by the API. No model calls or live services.
@@ -68,6 +70,17 @@ SELECT 'nightly',day::timestamp AT TIME ZONE 'UTC', (day+time '01:00') AT TIME Z
 INSERT INTO jobs(kind,scope,state,papers,done)
 SELECT 'process',jsonb_build_object('papers',jsonb_build_array(id)),'done',1,1
 FROM listing WHERE i <= 30;
+INSERT INTO work_items(id,kind,key,state,outcome,ended_at,work_class,submitted_at)
+VALUES (10000,'nightly','fixture','ended','done',now(),'nightly',now());
+INSERT INTO work_items(id,kind,key,state,outcome,ended_at,work_class,submitted_at,parent_id)
+SELECT 10000+i, 'nightly:'||step, '100:'||step,'ended','done',now(),'nightly:'||step,now(),10000
+FROM unnest(ARRAY['intake','classify','analyse','grade','passes','digests'])
+WITH ORDINALITY AS steps(step,i);
+INSERT INTO work_items(kind,key,state,outcome,ended_at,work_class,submitted_at)
+SELECT 'fulltext', i::text,'ended','done',now(),'fulltext/automatic', now()
+FROM generate_series(1000,3499) AS i;
+INSERT INTO night_passes(night_id,pass_id,work_id,dispatched,waited,blocked,drained)
+SELECT 10000,key::bigint,id,true,false,false,false FROM work_items WHERE kind='fulltext';
 INSERT INTO digests(topic,period,day,state,gist,text,counts,run_id,best_rarity)
 SELECT 'cot-faithfulness','day',(started_at AT TIME ZONE 'UTC')::date,
        'written','Latest results.','Three papers.',
@@ -89,6 +102,12 @@ FLOWS = {
     "/papers": (("total",), 50000),
     "/papers/2611.00001": (("id",), "2611.00001"),
     "/jobs": (("done",), 20),
+    "/activity": (("groups",), 25),
+    "/activity/attention": ((), 0),
+    "/activity/pressure": (("waiters",), 0),
+    "/activity/groups/night:10000": (("night", "steps"), 6),
+    "/activity/nights/10000/passes": (("passes",), 25),
+    "/activity/items/10000": (("history", "work_id"), 10000),
     "/settings/schedule": (("jobs", 0, "kind"), "nightly"),
     "/summary": (("status", "papers"), 2500),
     "/settings/quality": (("calibration", 0, "precision_n"), 10),
@@ -106,6 +125,12 @@ BUDGETS = {
     "/papers": 5,
     "/papers/2611.00001": 22,
     "/jobs": 3,
+    "/activity": 5,
+    "/activity/attention": 2,
+    "/activity/pressure": 0,
+    "/activity/groups/night:10000": 5,
+    "/activity/nights/10000/passes": 2,
+    "/activity/items/10000": 7,
     "/settings/schedule": 0,
     "/summary": 17,
     "/settings/quality": 15,
@@ -115,10 +140,25 @@ BUDGETS = {
     "/papers?q=dictionary": 5,
     "/papers?q=sparse+features": 5,
 }
+# In addition to incidents, these reads look up open deliveries with blocked cursors.
+CONFIGURED_BUDGETS = {
+    route: BUDGETS[route] + 1
+    for route in (
+        "/activity",
+        "/activity/attention",
+        "/activity/groups/night:10000",
+        "/activity/items/10000",
+    )
+}
 SAMPLES = 20
 
 
-async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+@pytest.mark.parametrize("configured", [False, True], ids=["unconfigured", "configured"])
+async def test_api(
+    conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: bool
+):
+    budgets = CONFIGURED_BUDGETS if configured else BUDGETS
+    assert FLOWS.keys() == BUDGETS.keys()
     # The offer reads both label files. Use fixed Focus papers from the collection.
     (tmp_path / "fit.csv").write_text(
         "paper_id,topic,fit,cohort\n"
@@ -128,6 +168,9 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setattr(replay, "LABELS", tmp_path)
     await settling.save_tree(conn, TREE)
     await conn.execute(COLLECTION)
+    integration = SimpleNamespace(name="notion", description="Benchmark integration")
+    if configured:
+        await in_write(conn, outbox.cursor, integration.name)
     for table in (
         "papers",
         "classifications",
@@ -166,11 +209,16 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         return elapsed, statements
 
     measured = {}
-    for route in FLOWS:
+    for route in budgets:
         observations: dict[str, list[tuple[float, int]]] = {"cold": [], "warm": []}
         for _ in range(SAMPLES):
             # Cold is the first request on a new app/pool, not a Postgres or OS cache flush.
-            app = create_app(conn.test_dsn, "bench", db=gate_on(conn))
+            app = create_app(
+                conn.test_dsn,
+                "bench",
+                db=gate_on(conn),
+                integrations=[integration] if configured else None,
+            )
             app.state.recorder = Recorder(app.state.db)
             async with (
                 AppClient(
@@ -183,10 +231,11 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         for phase, samples in observations.items():
             times, counts = zip(*samples, strict=True)
             assert min(counts) == max(counts), route
-            assert counts[0] > 0 or BUDGETS[route] == 0, route
+            assert counts[0] > 0 or budgets[route] == 0, route
             result = {
                 "route": route,
                 "phase": phase,
+                "configured": configured,
                 "queries": max(counts),
                 "median_ms": round(median(times), 2),
                 "p95_ms": round(sorted(times)[ceil(0.95 * len(times)) - 1], 2),
@@ -196,7 +245,7 @@ async def test_api(conn: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     recorded = await (
         await conn.execute("SELECT sum(n) AS requests FROM gate_hourly WHERE gate='api'")
     ).fetchone()
-    assert recorded and recorded["requests"] == len(FLOWS) * SAMPLES * 2
-    assert measured.keys() == BUDGETS.keys()
+    assert recorded and recorded["requests"] == len(budgets) * SAMPLES * 2
+    assert measured.keys() == budgets.keys()
     for route, count in measured.items():
-        assert count <= BUDGETS[route], route
+        assert count <= budgets[route], route

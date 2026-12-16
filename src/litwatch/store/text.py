@@ -2,9 +2,30 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from litwatch.core.privacy import diagnostic
+
+# Only match the status in a known adapter's prefix. Zotero and Notion append
+# remote response text, which can itself quote an unrelated HTTP status.
+_STATUS = re.compile(
+    r"^(?:(?:ZoteroError|GoneError|WebDAVError|NotionError): (?:GET|POST|PUT|PATCH|DELETE) \S+: "
+    r"|RuntimeError: the webhook answered HTTP "
+    r"|(?:the archive|ArchiveUnavailable|ArchiveError): archive HTTP )"
+    r"([1-5][0-9]{2})\b"
+)
+
+
+def transport_failure(operation: str, error: str) -> str:
+    """Keep the operation and a known transport cause without copying URLs or replies."""
+    if status := _STATUS.match(error):
+        return f"{operation} (HTTP {status[1]})"
+    if re.match(r"(?:Read|Write|Connect|Pool)?Timeout(?:Error)?:", error):
+        return f"{operation} (timeout)"
+    if error.startswith("ConnectError:"):
+        return f"{operation} (connection failed)"
+    return operation
 
 
 def stored(text: str, limit: int | None = 2000) -> str:

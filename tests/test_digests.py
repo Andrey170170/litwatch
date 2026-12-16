@@ -1466,7 +1466,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     from tests.fakes_http import FakeArchive  # noqa: PLC0415
 
     writing, draining = asyncio.Event(), asyncio.Event()
-    wait, waiting = nightly._waited, digests.waiting
+    wait, waiting = nightly._waited, digests.waiting_pass_links
     boundary = None
 
     class Held(ScriptedProvider):
@@ -1498,7 +1498,7 @@ async def test_a_pass_running_at_the_cutoff_is_waited_for_before_the_digests(
     texts.texts[P.id] = (P.version, briefs.BODY)
     monkeypatch.setattr(fulltext, "archive_for", lambda config: briefs.archive(texts))
     monkeypatch.setattr(nightly, "_waited", at_cutoff)
-    monkeypatch.setattr(digests, "waiting", observe)
+    monkeypatch.setattr(digests, "waiting_pass_links", observe)
     config = Config(models=Models(brief=briefs.BRIEF_ROLE))
     providers = {n: Held(n, Both().respond) for n in ("anthropic", "openrouter")}
     models = ModelGate(config.models, providers, retry_delays=(0.0,))
@@ -2264,3 +2264,88 @@ async def test_the_day_carries_todays_run_on_today_only(db: Session):
         before = (await http.get(f"/api/digests/days/{today - timedelta(days=1)}")).json()
     assert now["run"]["state"] in ("waiting", "late") and now["run"]["due"].startswith(str(today))
     assert before["run"] is None
+
+
+@pytest.mark.parametrize("succeeds", [False, True])
+async def test_digest_accounting_alone_cannot_resolve_a_failed_attempt(db: Session, gate, succeeds):
+    w = Writer()
+    digest_id = await failed_day(db, w)
+    path = f"/api/digests/{digest_id}/write"
+    async with client(db, w, SCHEDULED) as http:
+        w.failures = [ProviderError("still down")] * 4
+        job_id = (await http.post(path)).json()["job"]["id"]
+        await working.interrupt_after_chunk(
+            db, worker.JobWorker(gate, SCHEDULED, w.gate(SCHEDULED))
+        )
+        assert (await working.job_of(db, job_id))["state"] == "failed"
+        assert (await http.post(path)).json()["job"]["id"] == job_id
+        w.failures = [] if succeeds else [ProviderError("outage continues")] * 4
+        assert await step(worker.JobWorker(gate, SCHEDULED, w.gate(SCHEDULED)))
+
+        (chunk,) = await working.items_of(db, "job", str(job_id))
+        detail = (await http.get(f"/api/activity/items/{chunk['id']}")).json()
+        history = detail["history"]
+        first, second = history["details"]
+        assert first["service_error"] and bool(second["service_error"]) != succeeds
+        assert bool(detail["error"]) != succeeds
+        assert bool(history["recovered_at"]) == succeeds
+        assert history["progress"].get("service_recoveries", 0) == int(succeeds)
+        assert history["progress"]["service_failures"] == 2 - int(succeeds)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_night_counts_failed_publications_without_claiming_a_final_failure(
+    db: Session, gate, resume
+):
+    from litwatch.core import work
+    from litwatch.gates.context import Work
+    from litwatch.gates.context import working as under_lease
+    from litwatch.store import work as queue
+
+    w = Writer()
+    w.failures = [ProviderError("outage")]
+    await focus(db, P, "central")
+    await listed(db, TUE, P)
+    parent = await in_write(db, queue.submit, work.NIGHTLY, "digest", turns=True)
+    item = await in_write(db, queue.submit, work.step("digests"), "digests", parent=parent.id)
+    claim = await working.take(working.WorkGate(gate), [item.kind])
+    assert claim
+    async with model_run(gate, "digests", models=w.gate(Config())) as run:
+        with under_lease(Work(claim)):
+            await digests.write(
+                gate,
+                run,
+                TREE,
+                FAITH,
+                DigestPeriod.DAY,
+                TUE,
+                rules=settling.RULES,
+                night_step=item.id,
+            )
+        assert await in_read(db, store_.count_failed) == 1
+        if resume:
+            await db.execute(
+                "UPDATE work_items SET lease_until=now()-interval '1 minute' WHERE id=%s",
+                (item.id,),
+            )
+            await in_write(db, queue.take_back, [item.kind])
+            claim = await working.take(working.WorkGate(gate), [item.kind])
+            assert claim and claim.id == item.id and claim.attempts == 2
+            with under_lease(Work(claim)):
+                await digests.nightly(
+                    gate, run, TREE, TUE, rules=settling.RULES, night_step=item.id
+                )
+    assert await in_write(db, queue.end, claim, work.Outcome.DONE)
+    if not resume:
+        await day(db, w, TUE)
+    assert await in_read(db, store_.count_failed) == 0
+    async with client(db, w) as http:
+        group = (await http.get(f"/api/activity/groups/night:{parent.id}")).json()
+        detail = (await http.get(f"/api/activity/items/{item.id}")).json()
+    assert group["group"]["failed"] == 1
+    assert group["night"]["steps"][-1]["status"] == "done"
+    assert detail["error"] is None and detail["history"]["recovered_at"] is None
+    assert detail["history"]["progress"].get("digests_written", 0) == int(resume)
+    assert detail["history"]["progress"]["service_failures"] == 1
+    assert detail["history"]["progress"]["digests_failed"] == 1
+    assert "outage" in detail["history"]["details"][0]["service_error"]

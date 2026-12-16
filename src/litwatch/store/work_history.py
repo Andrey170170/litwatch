@@ -1,8 +1,9 @@
-"""Operational reads of the queue. No key, scope, token, message or result crosses this boundary."""
+"""Operational reads of the queue. No key, scope, token or raw result crosses this boundary."""
 
 from typing import LiteralString
 
-from litwatch.core.work import DECLARED, Attempt, History, Incident, reason_code
+from litwatch.core.privacy import diagnostic
+from litwatch.core.work import DECLARED, Attempt, Incident, WorkHistory, reason_code
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
 
@@ -22,17 +23,29 @@ _COUNTS = {
     "digests_written",
     "digests_nothing_new",
     "digests_failed",
+    "service_recoveries",
+    "service_failures",
 }
 
 
-def _kind(kind: str) -> str:
+def progress(counts: dict[str, object]) -> dict[str, int]:
+    return {name: value for name, value in counts.items() if name in _COUNTS and type(value) is int}
+
+
+def kind(kind: str) -> str:
     return kind if any(c.kind == kind for c in DECLARED) else "unknown"
 
 
-def _wait() -> LiteralString:
+def wait_reason() -> LiteralString:
     return f"""
     CASE WHEN w.state = 'pending' THEN
-        CASE WHEN w.not_before > now() THEN coalesce(w.wait_reason, 'schedule')
+        CASE WHEN w.not_before > now() AND w.attempt_outcome = 'retry' THEN w.wait_reason
+        WHEN w.not_before > now() AND w.turns AND EXISTS (
+                  SELECT FROM work_waits x WHERE x.parent_id=w.id AND x.released IS NULL)
+             THEN 'children'
+        WHEN w.not_before > now() AND w.turns AND w.scope ? 'wait_began'
+             AND NOT w.scope ? 'waited' THEN 'text_passes'
+        WHEN w.not_before > now() THEN coalesce(w.wait_reason, 'schedule')
         WHEN NOT EXISTS (SELECT FROM workers s WHERE w.kind = ANY(s.kinds)
               AND (NOT s.keys ? w.kind OR (s.keys->w.kind) ? w.key)) THEN 'unserved'
         ELSE {work.admission()} END
@@ -47,7 +60,7 @@ def _incidents() -> LiteralString:
     WITH {work._WITH}, candidates AS MATERIALIZED (
         SELECT w.id, w.kind, w.state, w.failure_since, w.archive_since,
                work_failure(w,now()) AS failure,
-               CASE WHEN w.state = 'pending' AND {_wait()} IS NULL THEN
+               CASE WHEN w.state = 'pending' AND {wait_reason()} IS NULL THEN
                    greatest(w.submitted_at, w.queued_at, w.not_before, freed.at) END AS eligible,
                CASE WHEN work_stalled(w, now()) THEN
                    greatest(coalesce(w.active_since, w.started_at), w.progress_at) END AS stalled
@@ -76,12 +89,12 @@ def _incidents() -> LiteralString:
 async def incidents(unit: ReadUnit) -> list[Incident]:
     """One warning per affected open item. A declared wait cannot hide a failure streak."""
     rows = await (await unit.execute(_incidents())).fetchall()
-    return [Incident(r["id"], _kind(r["kind"]), r["code"], r["age"]) for r in rows]
+    return [Incident(r["id"], kind(r["kind"]), r["code"], r["age"]) for r in rows]
 
 
 _RETAINED = """
 SELECT attempt, queued_at, due_at, eligible_at, admitted_after, started_at, batch_until,
-       provider_until, ended_at, outcome, reason, next_at
+       provider_until, ended_at, outcome, reason, next_at, service_error
 FROM work_attempts WHERE work_id = %s
 AND (ended_at IS NULL OR ended_at > now() - interval '30 days')
 AND attempt < %s
@@ -91,7 +104,7 @@ ORDER BY attempt DESC LIMIT %s
 
 async def history(
     unit: ReadUnit, work_id: int, *, before_attempt: int | None = None, limit: int = 100
-) -> History | None:
+) -> WorkHistory | None:
     """Summary and unexpired attempts from one snapshot, including collection gaps."""
     row = await (
         await unit.execute(
@@ -101,10 +114,17 @@ async def history(
                    coalesce(w.run_id, CASE WHEN starts_with(w.kind, 'nightly:') THEN
                        (SELECT p.run_id FROM work_items p WHERE p.id = w.parent_id) END) AS run_id,
                    w.not_before, w.started_at, w.ended_at, w.outcome, w.cost,
-                   w.progress, w.progress_at, {_wait()} AS wait_reason,
+                   w.progress, w.progress_at, {wait_reason()} AS wait_reason,
                    work_deadline(w) AS deadline,
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
-                   w.failures, w.interruptions, w.queue_seconds, w.running_seconds,
+                   w.failures, w.interruptions, w.service_error,
+                   w.queue_seconds + CASE WHEN w.attempts=0 THEN
+                       greatest(0,extract(epoch FROM coalesce(w.ended_at,now())-w.submitted_at))
+                   WHEN w.state='pending' THEN greatest(0,extract(epoch FROM now()-w.queued_at))
+                       ELSE 0 END AS queue_seconds,
+                   w.running_seconds + CASE WHEN w.state='running' THEN
+                       greatest(0,extract(epoch FROM now()-w.started_at)) ELSE 0 END
+                       AS running_seconds,
                    w.recorded_attempts,
                    ARRAY(SELECT r.id FROM runs r WHERE r.work_id=w.id
                          UNION SELECT a.run_id FROM work_attempts a
@@ -130,19 +150,19 @@ async def history(
     for detail in reversed(rows):
         for key in ("reason", "admitted_after"):
             detail[key] = reason_code(detail[key])
+        if detail["service_error"]:
+            detail["service_error"] = diagnostic(detail["service_error"])
         details.append(Attempt(**detail))
-    row["kind"] = _kind(row["kind"])
+    if row["service_error"]:
+        row["service_error"] = diagnostic(row["service_error"])
+    row["kind"] = kind(row["kind"])
     row["wait_reason"] = reason_code(row["wait_reason"])
     if row["deadline"] is not None:
         row["wait_reason"] = "provider"
-    row["progress"] = {
-        name: value
-        for name, value in row["progress"].items()
-        if name in _COUNTS and type(value) is int
-    }
+    row["progress"] = progress(row["progress"])
     recorded = row.pop("recorded_attempts")
     available = row.pop("available")
-    return History(
+    return WorkHistory(
         **row,
         details=tuple(details),
         expired=recorded - available,

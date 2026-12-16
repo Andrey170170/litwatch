@@ -38,6 +38,7 @@ from litwatch.core.work import (
 )
 from litwatch.fulltext.worker import TextPassWorker
 from litwatch.gates import work as work_gate
+from litwatch.gates.context import Work, working
 from litwatch.gates.database import DatabaseGate, LeaseLostError
 from litwatch.gates.work import Result, Worker, WorkGate
 from litwatch.jobs import nightly, scheduler
@@ -260,6 +261,18 @@ async def killed(gone: JobWorker, monkeypatch: pytest.MonkeyPatch, at: str) -> N
             (jobs_store.WORK,),
         )
         assert found.rowcount == 1
+
+
+async def interrupt_after_chunk(conn: Session, worker: JobWorker) -> int:
+    """Stop after the job committed its result but before Work settled the claim."""
+    claim = await take(WorkGate(worker.db), ["job"])
+    assert claim
+    with working(Work(claim)):
+        assert await worker(claim) is None
+    await conn.execute(
+        "UPDATE work_items SET lease_until=now()-interval '1 minute' WHERE id=%s", (claim.id,)
+    )
+    return claim.id
 
 
 async def step(worker: JobWorker) -> bool:
