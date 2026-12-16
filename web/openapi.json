@@ -5942,6 +5942,18 @@
             "type": "integer",
             "title": "Pass Count"
           },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
           "next_check": {
             "anyOf": [
               {
@@ -6880,6 +6892,21 @@
           "history": {
             "$ref": "#/components/schemas/WorkHistory"
           },
+          "needs_you": {
+            "type": "boolean",
+            "title": "Needs You"
+          },
+          "executed_by": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executed By"
+          },
           "group_key": {
             "type": "string",
             "title": "Group Key"
@@ -7010,6 +7037,7 @@
         "type": "object",
         "required": [
           "history",
+          "needs_you",
           "group_key",
           "job_id",
           "pass_id",
@@ -8005,6 +8033,18 @@
           "pass_count": {
             "type": "integer",
             "title": "Pass Count"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
           },
           "next_check": {
             "anyOf": [

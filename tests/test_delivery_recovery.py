@@ -24,6 +24,11 @@ async def test_delivery_records_recovery_only_on_the_resolving_turn(
     if blocker == "event":
         await start(db, rec)
         rec.fail = set(await emit(conn, events.PAPER_SAVED))
+
+        async def outage():
+            raise RuntimeError("the webhook answered HTTP 503 at https://private.example")
+
+        rec.before_failing = outage
         await settled(db)
     gate, workers = delivering(db, rec)
     await workers[outbox.DELIVERY].sweep()
@@ -47,6 +52,8 @@ async def test_delivery_records_recovery_only_on_the_resolving_turn(
     failed, recovered, ordinary = await turns(conn, rec.name)
     assert recovered["id"] == waiting["id"]
     assert failed["service_error"]
+    if blocker == "event":
+        assert failed["service_error"] == "Event delivery failed (HTTP 503)"
     assert recovered["service_error"] is None and ordinary["service_error"] is None
     assert recovered["recovered_at"] is not None
     assert failed["recovered_at"] is None and ordinary["recovered_at"] is None

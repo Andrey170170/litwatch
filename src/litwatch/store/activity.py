@@ -8,7 +8,7 @@ from litwatch.core.fulltext import REQUESTED
 from litwatch.core.work import DECLARED, Incident
 from litwatch.gates.database import ReadUnit
 from litwatch.store import calls, jobs, work, work_history
-from litwatch.store.fulltext import stuck_params
+from litwatch.store.fulltext import STUCK, stuck_params
 
 # A key is a public group identity, never the Work key. Delivery targets are integration
 # names. Owner cards remain actions on the pass, even before a Worker is registered.
@@ -26,6 +26,8 @@ _MEMBERS = f"""
 SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS last_at,
        w.state, w.outcome, w.recovered_at, w.parent_id,
        w.kind, w.cost, r.cost AS night_cost,
+       w.kind='links' AND w.state='ended' AND w.cost IS NULL
+           AND (w.outcome='failed' OR w.result ? 'usage') AS unpriced_find,
        coalesce(w.service_error,r.error) AS service_error,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN
            coalesce(r.started_at, w.started_at, w.not_before) END AS night_at,
@@ -202,7 +204,9 @@ async def groups(
                    min(id) FILTER (WHERE id=ANY(%(warnings)s::bigint[])) AS warning,
                    min(id) FILTER (WHERE parent_id IS NULL) AS first_id,
                    max(night_cost) AS night_cost,
-                   CASE WHEN count(cost)=count(*) THEN sum(cost) END AS cost
+                   CASE WHEN bool_and(kind='links') OR count(cost)=count(*)
+                        THEN sum(cost) END AS cost,
+                   count(*) FILTER (WHERE unpriced_find) AS unpriced_finds
             FROM members
             WHERE %(key)s::text IS NULL OR name=%(key)s
             GROUP BY name
@@ -216,7 +220,7 @@ async def groups(
                coalesce(t.failed,0) AS failed, coalesce(t.recovered,false) AS recovered,
                CASE WHEN t.total=1 OR starts_with(t.name,'night:') THEN t.first_id END AS work_id,
                CASE WHEN o.source='job' THEN o.id END AS job_id,
-               t.night_cost, t.cost, t.night_at, t.ids
+               t.night_cost, t.cost, t.night_at, t.ids, t.unpriced_finds
             FROM totals t FULL JOIN owners o USING(name)
         ), page AS MATERIALIZED (
         SELECT f.* FROM feed f
@@ -228,7 +232,8 @@ async def groups(
         )
         SELECT p.key,p.at,p.category,p.kind,p.integration,p.warning,p.total,p.active,p.failed,
                p.recovered,p.work_id,p.cost,p.night_at,p.night_cost,
-               spent.known,spent.unknown_charges
+               CASE WHEN p.kind='links' THEN p.cost ELSE spent.known END AS known,
+               spent.unknown_charges + coalesce(p.unpriced_finds,0) AS unknown_charges
         FROM page p
         LEFT JOIN LATERAL (
             SELECT {_CHARGES} FROM (
@@ -301,7 +306,8 @@ async def items(
                w.cancel_asked IS NOT NULL AS cancelling, s.name AS group_key,
                CASE WHEN work_deadline(w) IS NOT NULL THEN 'provider'
                     ELSE {work_history.wait_reason()} END AS wait_reason,
-               f.id AS pass_id, coalesce(f.paper_id,p.id) AS paper_id,
+               f.id AS pass_id, p.id AS paper_id, coalesce(({STUCK}),false) AS needs_you,
+               (w.progress->>'executed_by')::bigint AS executed_by,
                CASE WHEN n.id IS NOT NULL THEN jsonb_build_object(
                     'fetch',n.scope#>'{{inputs,fetch}}','digests',n.scope#>'{{inputs,digests}}',
                     'withheld',n.scope->'withheld','unrun',n.scope->'unrun',
@@ -309,13 +315,16 @@ async def items(
                                AND n.attempts=0 AND n.run_id IS NULL,
                     'wait_began',n.scope->'wait_began','cutoff',n.scope->'cutoff',
                     'waited',n.scope->'waited','digest_wait',n.scope->'digest_wait',
+                    'scheduled_check',CASE WHEN n.state='pending' AND n.attempt_outcome='turn'
+                        AND n.not_before>now() THEN n.not_before END,
                     'ended',n.state='ended','id',n.id) END AS night
         FROM selected s JOIN work_items w ON w.id=s.id
         LEFT JOIN work_items n ON n.id=CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN w.id
                WHEN w.kind IN ('nightly:digests','nightly:passes') THEN w.parent_id END
         LEFT JOIN fulltext_passes f ON w.kind IN ('deep','fulltext') AND
              f.id=CASE WHEN w.key ~ '^[0-9]{{1,18}}$' THEN w.key::bigint END
-        LEFT JOIN papers p ON w.kind='links' AND p.id=w.scope->>'paper_id'
+        LEFT JOIN papers p ON p.id=CASE WHEN w.kind='links' THEN w.scope->>'paper_id'
+                                        ELSE f.paper_id END
         ORDER BY w.id DESC
         """,
             _params(zone)

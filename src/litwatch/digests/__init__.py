@@ -277,7 +277,7 @@ async def write(
         if await store_.record(done.unit, o, run.run_id) is None:
             return None
         if night_step is not None:
-            night_progress.digest(done.unit, night_step, run.run_id, o.state.value)
+            night_progress.digest(done.unit, night_step, run.run_id, o.state.value, o.error)
         elif o.state != DigestState.FAILED:
             night_progress.record_progress(done.unit)
     if o.error:

@@ -217,10 +217,12 @@ function NightSteps({ night, parent }: { night: Schemas["NightActivity"]; parent
                 <Link className="activity-link" to="/settings/jobs/nights/$id/passes" params={{ id: String(parent.work_id) }}>Full-text passes · {night.pass_count} ›</Link>
               )}
             </div>
-            <span className="activity-step-state">{activityName(step.status)}{step.item?.recovered_at && !step.item.incident && <span className="activity-recovered">Recovered</span>}</span>
+            <span className="activity-step-state">{activityName(step.status)}{step.item?.recovered_at && !step.item.incident && step.status !== "failed" && <span className="activity-recovered">Recovered</span>}</span>
           </li>
         ))}
       </ol>
+      {parent?.wait_reason && parent.wait_reason !== "text_passes" && parent.wait_reason !== "children" &&
+        <p className="activity-meta">Nightly waiting · {activityName(parent.wait_reason)}</p>}
       <WaitInfo night={night} />
       <p className="activity-meta">Pass links reflect recorded checks. Older versions did not collect them.</p>
       {parent && <WorkLink id={parent.work_id}>Nightly work history ›</WorkLink>}

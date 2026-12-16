@@ -1909,6 +1909,12 @@ async def test_after_the_services_pause_the_owners_pass_runs_before_an_automatic
     # Both waited for the one deadline the failure stored, so the owner's went first again.
     assert owners["not_before"] == others["not_before"]
     assert owners["started_at"] < others["started_at"]
+    from litwatch.store import work_history
+
+    history = await in_read(db, work_history.history, owners["id"])
+    assert history and history.service_error is None
+    assert (history.details[0].service_error or "").startswith("Deep submission failed")
+    assert history.details[-1].service_error is None
     assert ((await in_read(db, cards.card, P.id)) or {}).get("card") == CARD
 
 

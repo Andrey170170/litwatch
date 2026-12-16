@@ -28,7 +28,7 @@ from litwatch.core import Event
 from litwatch.core.work import DELIVERY as DELIVERY_WORK
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
-from litwatch.store.text import stored
+from litwatch.store.text import stored, transport_failure
 
 # The kind of the deliveries' work items.
 DELIVERY = work.DELIVERY
@@ -322,7 +322,9 @@ async def failed(
         (event.id, failures, stored(error), failed_at, retry_at, name, str(at.xid), at.id),
     )
     if cur.rowcount:
-        await work.service_result(unit, DELIVERY, name, "Event delivery failed")
+        await work.service_result(
+            unit, DELIVERY, name, transport_failure("Event delivery failed", error)
+        )
     return cur.rowcount > 0
 
 
@@ -340,7 +342,9 @@ async def setup_failed(
         "setup_failed_at = %s, setup_retry_at = %s, updated_at = now() WHERE name = %s",
         (failures, stored(error), failed_at, retry_at, name),
     )
-    await work.service_result(unit, DELIVERY, name, "Integration setup failed")
+    await work.service_result(
+        unit, DELIVERY, name, transport_failure("Integration setup failed", error)
+    )
 
 
 async def setup_done(unit: WriteUnit, name: str, *, record_recovery: bool = False) -> None:

@@ -53,7 +53,7 @@ from litwatch.store import night_passes, work
 from litwatch.store import runs as runs_store
 from litwatch.store.papers import COLUMNS, row_to_paper
 from litwatch.store.taxonomy import require_lock, row_to_class
-from litwatch.store.text import stored
+from litwatch.store.text import stored, transport_failure
 
 # The kinds of the passes' work items: text passes, and Deep passes, each run by its Worker.
 TEXT_WORK = TEXT_REQUEST.kind
@@ -139,13 +139,19 @@ def _by_id(row: dict[str, Any]) -> int:
     return row["id"]
 
 
-async def _retire(unit: WriteUnit, c: Claimed) -> None:
+async def _retire(unit: WriteUnit, c: Claimed, error: str | None = None) -> None:
     """The pass ended where it was claimed: its work item has nothing left to do, unless it is
     the item doing this (`store.work.done_elsewhere`)."""
-    work_ = current_work()
-    await work.done_elsewhere(
-        unit, work_kind(c.kind), str(c.id), besides=work_.item.id if work_ else None
-    )
+    active = current_work()
+    item = active.item if active else None
+    kind, key = work_kind(c.kind), str(c.id)
+    await work.done_elsewhere(unit, kind, key, besides=item.id if item else None, error=error)
+    if item and item.kind in ("command:fulltext", "command:deep"):
+        # One command can run several passes. A different pass succeeding cannot undo this one.
+        if error:
+            await work.service_result(unit, item.kind, item.key, error)
+    else:
+        await work.service_result(unit, kind, key, error)
 
 
 # Of `fulltext_passes f` and its paper `p`: the passes a claim of `deep` ones may take at all,
@@ -779,6 +785,14 @@ async def let_go(unit: WriteUnit, c: Claimed, error: str, again: datetime) -> No
         )
     ).fetchone()
     if row is not None and row["job_id"] is None:
+        operation = {
+            "finding the deep job": "Deep lookup failed",
+            "submitting failed": "Deep submission failed",
+            "following the deep job": "Deep follow failed",
+        }.get(error.partition(":")[0], "Deep service failed")
+        await work.service_result(
+            unit, DEEP_WORK, str(c.id), transport_failure(operation, error), retrying=True
+        )
         await submit(unit, c.id, again)
 
 
@@ -797,6 +811,14 @@ async def wait_again(
         )
     ).fetchone()
     if row is not None and row["job_id"] is None:
+        if c.kind == PassKind.DEEP:
+            await work.service_result(
+                unit,
+                DEEP_WORK,
+                str(c.id),
+                transport_failure("Deep job failed", error),
+                retrying=True,
+            )
         await submit(unit, c.id, again)
 
 
@@ -805,7 +827,9 @@ async def retry_asked(unit: WriteUnit, c: Claimed) -> None:
     await unit.execute("UPDATE fulltext_passes SET retry_text = false WHERE id = %s", (c.id,))
 
 
-async def awaiting(unit: WriteUnit, c: Claimed, error: str | None = None) -> None:
+async def awaiting(
+    unit: WriteUnit, c: Claimed, error: str | None = None, *, archive_failed: bool = False
+) -> None:
     """The archive has no text for it yet (or cannot be reached: `error`): it waits again, and
     is tried again after `TEXT_WAIT`."""
     row = await (
@@ -818,6 +842,16 @@ async def awaiting(unit: WriteUnit, c: Claimed, error: str | None = None) -> Non
         )
     ).fetchone()
     if row is not None and row["job_id"] is None:
+        if archive_failed:
+            await work.service_result(
+                unit,
+                work_kind(c.kind),
+                str(c.id),
+                transport_failure("Archive check failed", error)
+                if error
+                else "Archive retry pending",
+                retrying=True,
+            )
         await submit(unit, c.id, datetime.now(UTC) + TEXT_WAIT)
 
 
@@ -847,8 +881,7 @@ async def failed(
     again but on their word, or while it awaits its text, so a failure here is a new one: it
     clears the owner's Acknowledge. Call it in a transaction that `held` the pass. Its work item,
     if another's, is retired (`_retire`): a failed pass waits for its next run's retry."""
-    await _retire(unit, c)
-    await work.service_result(unit, work_kind(c.kind), str(c.id), error)
+    await _retire(unit, c, error)
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'failed', lease_until = NULL, last_error = %(error)s,
@@ -942,7 +975,6 @@ async def done(unit: WriteUnit, c: Claimed, text: TextRead) -> None:
     """The pass wrote what it writes from `text`. Call it in a transaction that `held` it. Its
     work item, if another's, is retired (`_retire`)."""
     await _retire(unit, c)
-    await work.service_result(unit, work_kind(c.kind), str(c.id), None)
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'done', lease_until = NULL, last_error = NULL,

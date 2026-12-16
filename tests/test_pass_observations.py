@@ -65,6 +65,13 @@ async def test_pass_observes_archive_result_without_rereading_it(
     assert (waited.reason, waited.failed) == ("archive" if failed else "poll", failed)
     assert before + TEXT_WAIT <= waited.at <= datetime.now(UTC) + TEXT_WAIT
     assert writer.asked == deep.requests == []
+    from litwatch.store import work_history
+    from tests.sessions import in_read
+
+    history = await in_read(conn, work_history.history, item.id)
+    assert history and history.service_error is None
+    assert bool(history.details[0].service_error) == failed
+    assert "rate limited" not in str(history.details)
 
 
 @pytest.mark.parametrize("paper_failure", [False, True])

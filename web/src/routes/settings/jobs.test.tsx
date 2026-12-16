@@ -40,7 +40,7 @@ const detail: Schemas["ItemDetail"] = {
     missing: 0, details: [],
   },
   group_key: dayGroup.key, job_id: null, pass_id: null, paper_id: null, error: null, incident, cost: null,
-  unknown_charges: 0, possible_gap: false, can_cancel: true, cancelling: false, events: [], next_attempt: null, next_event: null,
+  unknown_charges: 0, possible_gap: false, needs_you: false, can_cancel: true, cancelling: false, events: [], next_attempt: null, next_event: null,
 };
 const base = {
   "GET /api/summary": {
@@ -249,7 +249,7 @@ it("shows item cost and pages attempts and gate events independently", async () 
       const p = params(c);
       return {
         ...detail,
-        history: { ...detail.history, details: p.get("before_attempt") === "2" ? [attempt(1)] : [attempt(2), attempt(3)] },
+        history: { ...detail.history, progress: { service_failures: 1 }, details: p.get("before_attempt") === "2" ? [attempt(1)] : [attempt(2), attempt(3)] },
         events: p.get("before_event") === `${at}|11` ? [event(10, "connect")] : [event(11, "checkout")],
         next_attempt: p.has("before_attempt") ? null : 2,
         next_event: p.has("before_event") ? null : `${at}|11`,
@@ -265,6 +265,7 @@ it("shows item cost and pages attempts and gate events independently", async () 
   fireEvent.click(within(attempts).getByRole("button", { name: "Older attempts" }));
   expect(await within(attempts).findByText("Attempt #1")).toBeVisible();
   expect(within(attempts).getByText("Invalid Brief")).toBeVisible();
+  expect(within(attempts).getByText(/1 attempt with a service failure/)).toBeVisible();
   expect(within(events).getByText("Database · Checkout")).toBeVisible();
   fireEvent.click(within(events).getByRole("button", { name: "Older gate events" }));
   expect(await within(events).findByText("Database · Connect")).toBeVisible();
@@ -415,7 +416,7 @@ it("receives a late diagnostic on a finished item without inventing a digest wai
     await act(async () => { await vi.advanceTimersByTimeAsync(30); });
     expect(screen.queryByText("Digest wait for text passes")).toBeNull();
     expect(screen.getByText(/Digest cutoff/)).toBeVisible();
-    expect(screen.getByText("No gate events recorded on this page.")).toBeVisible();
+    expect(screen.getByText("No gate events retained on this page.")).toBeVisible();
     flushed = true;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_050); });
     expect(screen.getByText("Database · Checkout")).toBeVisible();
@@ -433,4 +434,18 @@ it("shows the known spend and the unknown charge beside the job ceiling", async 
   scriptFetch({ ...base, "GET /api/activity": feed([group]) });
   renderApp("/settings/jobs?view=jobs");
   expect(await screen.findByText(/At least \$0.25 of \$5.00 · 1 unknown charge/)).toBeVisible();
+});
+
+it("links to Needs you from a pass waiting on text without an error", async () => {
+  viewport(true);
+  scriptFetch({
+    ...base,
+    "GET /api/activity/items/42": {
+      ...detail, incident: null, can_cancel: false, pass_id: 7, needs_you: true,
+      history: { ...detail.history, kind: "fulltext", wait_reason: "poll" },
+    },
+  });
+  renderApp("/settings/jobs/items/42");
+  const summary = (await screen.findByText("Pass")).closest<HTMLElement>(".activity-note")!;
+  expect(within(summary).getByRole("link", { name: /Needs you/ })).toHaveAttribute("href", "/settings/needs");
 });

@@ -726,12 +726,13 @@ async def forget_resubmission(unit: WriteUnit, item: WorkItem) -> None:
 
 
 async def done_elsewhere(
-    unit: WriteUnit, kind: str, key: str, *, besides: int | None = None
+    unit: WriteUnit, kind: str, key: str, *, besides: int | None = None, error: str | None = None
 ) -> None:
     """The work `key` of `kind` was done elsewhere (a pass worked inline, by a re-run or
     `litwatch fulltext`), or is no longer wanted (a pass withdrawn, `store.fulltext.withdraw`):
     its pending item ends done, with nothing left to do, its parent's wait released if that
-    makes it over (`_fan_in`), and a running one other than `besides` (the caller's own item)
+    makes it over (`_fan_in`). Keep the executing item and pass failure on the retired item.
+    A running one other than `besides` (the caller's own item)
     is wanted again at once, so a Worker that is about to have it wait looks again first, and
     finds the work done. In the unit that did the work.
 
@@ -759,9 +760,10 @@ async def done_elsewhere(
         assert row is not None  # items are never deleted
         if row["state"] == "pending":
             await unit.execute(
-                "UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now() "
+                "UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now(), "
+                "progress = progress || %s, service_error = coalesce(%s, service_error) "
                 "WHERE id = %s",
-                (found["id"],),
+                (Jsonb({"executed_by": besides} if besides else {}), _stored(error), found["id"]),
             )
             if row["parent_id"] is not None:
                 await _hold_parent(unit, row["parent_id"])
@@ -1075,11 +1077,17 @@ async def end(
 
 _SERVICE_FAILURE = """
 WITH failed AS (
-    UPDATE work_items SET service_error = %(error)s
+    UPDATE work_items w SET
+        service_error = CASE WHEN %(retrying)s THEN w.service_error ELSE %(error)s END,
+        progress = CASE WHEN EXISTS (
+            SELECT FROM work_attempts a WHERE a.work_id=w.id AND a.attempt=w.attempts
+                AND a.service_error IS NOT NULL
+        ) THEN progress ELSE progress || jsonb_build_object('service_failures',
+            coalesce((progress->>'service_failures')::int, 0) + 1) END
     WHERE id = %(id)s AND lease_token = %(lease)s
-    RETURNING id, attempts, service_error
+    RETURNING id, attempts
 )
-UPDATE work_attempts a SET service_error = f.service_error FROM failed f
+UPDATE work_attempts a SET service_error = %(error)s FROM failed f
 WHERE a.work_id = f.id AND a.attempt = f.attempts
 """
 
@@ -1094,12 +1102,19 @@ WHERE id = %(id)s AND lease_token = %(lease)s
 
 
 async def service_result(
-    unit: WriteUnit, kind: str, key: str, error: str | None, *, resolved: bool = False
+    unit: WriteUnit,
+    kind: str,
+    key: str,
+    error: str | None,
+    *,
+    resolved: bool = False,
+    retrying: bool = False,
 ) -> None:
     """Commit a service result with its own claim, separately from lease settlement.
 
     A retry can reuse the interrupted item. Only a real result clears its earlier failure.
     A delivery can also resolve a cursor blocked by a different item (`resolved`).
+    A retryable outage belongs to the attempt alone. The gate owns the retry streak.
     """
     active = current_work()
     if active is None or active.item.kind != kind or active.item.key != key:
@@ -1107,7 +1122,9 @@ async def service_result(
     item = active.item
     params = {"id": item.id, "lease": item.lease_token}
     if error is not None:
-        await unit.execute(_SERVICE_FAILURE, params | {"error": stored(error)})
+        await unit.execute(
+            _SERVICE_FAILURE, params | {"error": stored(error), "retrying": retrying}
+        )
     elif resolved or item.attempts > 1:
         await unit.execute(_SERVICE_RECOVERY, params | {"resolved": resolved})
 

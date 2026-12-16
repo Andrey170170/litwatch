@@ -2225,6 +2225,8 @@ export interface components {
             left: number | null;
             /** Pass Count */
             pass_count: number;
+            /** Checked At */
+            checked_at?: string | null;
             /** Next Check */
             next_check?: string | null;
             /** Drain Until */
@@ -2590,6 +2592,10 @@ export interface components {
         /** ItemDetail */
         ItemDetail: {
             history: components["schemas"]["WorkHistory"];
+            /** Needs You */
+            needs_you: boolean;
+            /** Executed By */
+            executed_by?: number | null;
             /** Group Key */
             group_key: string;
             /** Job Id */
@@ -2984,6 +2990,8 @@ export interface components {
             left: number | null;
             /** Pass Count */
             pass_count: number;
+            /** Checked At */
+            checked_at?: string | null;
             /** Next Check */
             next_check?: string | null;
             /** Drain Until */

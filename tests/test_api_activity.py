@@ -14,7 +14,7 @@ from litwatch.store import work as queue
 from tests import settling
 from tests.conftest import TREE, AppClient, gate_on
 from tests.sessions import Session, in_read, in_write
-from tests.working import take
+from tests.working import items_of, take
 
 
 @pytest.fixture
@@ -474,6 +474,7 @@ async def test_only_a_new_brief_resolves_the_failure_after_takeback(
     assert await in_write(conn, work_history.expire) == 2
     after = await result()
     assert after["expired"] == 2 and after["details"] == []
+    assert after["progress"]["service_failures"] == 1
 
 
 async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
@@ -577,3 +578,105 @@ async def test_dismissed_card_keeps_its_history_and_loses_its_actions(activity, 
     assert group["job"]["state"] == "discarded" and not group["job"]["actions"]
     assert not group["needs_you"]
     assert not (await activity.get("/api/jobs")).json()["failed"]
+
+
+async def test_database_retry_takes_precedence_over_a_digest_wait(activity, conn: Session, db):
+    from datetime import timedelta
+
+    night = await in_write(
+        conn,
+        queue.submit,
+        work.NIGHTLY,
+        "wait",
+        turns=True,
+        scope={
+            "wait_began": "2026-12-14T03:00:00Z",
+            "digest_wait": {
+                "checked_at": "2026-12-14T03:01:00Z",
+                "next_check": "2026-12-14T03:02:00Z",
+                "left": 2,
+            },
+        },
+    )
+    claim = await take(WorkGate(db), [night.kind])
+    assert claim and await in_write(
+        conn, queue.again, claim, after=timedelta(minutes=1), reason="pool_timeout", failed=True
+    )
+    item = (await activity.get(f"/api/activity/items/{night.id}")).json()
+    assert item["history"]["wait_reason"] == "pool_timeout"
+    wait = item["digest_wait"]
+    assert wait["left"] == 2 and wait["next_check"] is None
+    assert wait["checked_at"].startswith("2026-12-14T03:01")
+
+
+async def test_link_finds_keep_the_priced_subtotal(activity, conn: Session, db):
+    for key, cost, result in [
+        ("priced", Decimal("0.25"), {"links": 3, "usage": {"list_cost": 0.25}}),
+        ("unknown", None, {"links": 0, "usage": None}),
+        ("skipped", None, {"skipped": "already answered"}),
+    ]:
+        item = await in_write(conn, queue.submit, work.FIND, key)
+        claim = await take(WorkGate(db), [item.kind])
+        assert claim and await in_write(
+            conn, queue.end, claim, work.Outcome.DONE, cost=cost, result=result
+        )
+    rows = (await activity.get("/api/activity?view=background")).json()["groups"]
+    group = next(g for g in rows if g["kind"] == "links")
+    assert (group["cost"], group["unknown_charges"]) == (0.25, 1)
+
+
+async def test_only_a_pass_waiting_on_the_owner_links_to_needs_you(activity, conn: Session, db):
+    item, _ = await failed_brief(conn, db)
+    path = f"/api/activity/items/{item.id}"
+    for state, failures, expected in (
+        ("failed", 1, False),
+        ("failed", 3, True),
+        ("awaiting_text", 0, True),
+        ("done", 0, False),
+    ):
+        await conn.execute(
+            "UPDATE fulltext_passes SET failed_runs=%s,state=%s,queued_at=now()-interval '8 days', "
+            "acknowledged_at=now() WHERE id=%s",
+            (failures, state, int(item.key)),
+        )
+        assert (await activity.get(path)).json()["needs_you"] is expected
+
+
+async def test_inline_brief_execution_is_distinct_from_its_queued_pass(activity, conn: Session, db):
+    from litwatch import fulltext
+    from litwatch.gates.context import Work, working
+    from litwatch.store import night_passes, papers
+    from tests import briefs, seed
+    from tests.conftest import INTERP
+    from tests.fakes_http import FakeArchive
+
+    await in_write(conn, papers.upsert, [briefs.P])
+    await seed.classify(conn, briefs.P, INTERP.slug)
+    await briefs.graded(conn, "central")
+    (row,) = await briefs.passes(conn)
+    (pending,) = await items_of(conn, "fulltext", str(row["id"]))
+    queued = pending["id"]
+    parent = await in_write(conn, queue.submit, work.NIGHTLY, "passes", turns=True)
+    await in_write(conn, night_passes.record, parent.id, [(row["id"], queued)], "dispatch")
+    cmd = await in_write(conn, queue.submit, work.command("fulltext"), "inline")
+    claim = await take(WorkGate(db), [cmd.kind])
+    assert claim
+    fake = FakeArchive()
+    fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
+    writer = briefs.Writer()
+    writer.answers = ["malformed"] * 12
+    with working(Work(claim)):
+        counts = await fulltext.work(
+            db, briefs.CONFIG, briefs.archive(fake), models=writer.gate(briefs.CONFIG)
+        )
+    assert counts["fulltext_failed"] == 1
+    assert await in_write(conn, queue.end, claim, work.Outcome.DONE)
+    await conn.execute(
+        "UPDATE fulltext_passes SET state='ready', last_error=NULL WHERE id=%s", (row["id"],)
+    )
+    (seen,) = (await activity.get(f"/api/activity/nights/{parent.id}/passes")).json()["passes"]
+    assert seen["work_status"] == "failed"
+    detail = (await activity.get(f"/api/activity/items/{queued}")).json()
+    assert detail["executed_by"] == cmd.id and detail["history"]["attempts"] == 0
+    actual = (await activity.get(f"/api/activity/items/{cmd.id}")).json()
+    assert actual["history"]["details"][0]["service_error"]

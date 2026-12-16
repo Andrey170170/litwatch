@@ -2290,3 +2290,43 @@ async def test_digest_accounting_alone_cannot_resolve_a_failed_attempt(db: Sessi
         assert bool(detail["error"]) != succeeds
         assert bool(history["recovered_at"]) == succeeds
         assert history["progress"].get("service_recoveries", 0) == int(succeeds)
+        assert history["progress"]["service_failures"] == 2 - int(succeeds)
+
+
+async def test_night_keeps_failed_publication_after_another_run_writes_it(db: Session, gate):
+    from litwatch.core import work
+    from litwatch.gates.context import Work
+    from litwatch.gates.context import working as under_lease
+    from litwatch.store import work as queue
+
+    w = Writer()
+    w.failures = [ProviderError("outage")]
+    await focus(db, P, "central")
+    await listed(db, TUE, P)
+    parent = await in_write(db, queue.submit, work.NIGHTLY, "digest", turns=True)
+    item = await in_write(db, queue.submit, work.step("digests"), "digests", parent=parent.id)
+    claim = await working.take(working.WorkGate(gate), [item.kind])
+    assert claim
+    with under_lease(Work(claim)):
+        async with model_run(gate, "digests", models=w.gate(Config())) as run:
+            await digests.write(
+                gate,
+                run,
+                TREE,
+                FAITH,
+                DigestPeriod.DAY,
+                TUE,
+                rules=settling.RULES,
+                night_step=item.id,
+            )
+    assert await in_write(db, queue.end, claim, work.Outcome.DONE)
+    assert await in_read(db, store_.count_failed) == 1
+    await day(db, w, TUE)
+    assert await in_read(db, store_.count_failed) == 0
+    async with client(db, w) as http:
+        group = (await http.get(f"/api/activity/groups/night:{parent.id}")).json()
+        detail = (await http.get(f"/api/activity/items/{item.id}")).json()
+    assert group["group"]["failed"] == 1
+    assert group["night"]["steps"][-1]["status"] == "failed"
+    assert detail["history"]["progress"]["digests_failed"] == 1
+    assert "outage" in detail["history"]["details"][0]["service_error"]

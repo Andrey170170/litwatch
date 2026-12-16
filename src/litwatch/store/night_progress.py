@@ -4,7 +4,7 @@ from typing import LiteralString
 
 from litwatch.gates.context import current_work
 from litwatch.gates.database import WriteUnit
-from litwatch.store import runs
+from litwatch.store import runs, work
 
 _JUDGMENT = """
 INSERT INTO judged (run_id, step, paper_id, topic, failed, retried)
@@ -61,9 +61,17 @@ def _increment(
     unit.at_commit(("night progress", item_id), write)
 
 
-def digest(unit: WriteUnit, item_id: int, run_id: int, state: str) -> None:
+def digest(unit: WriteUnit, item_id: int, run_id: int, state: str, error: str | None) -> None:
     """Count a recorded digest outcome with its publication or failure."""
     _increment(unit, item_id, run_id, f"digests_{state}", _PROGRESS)
+    if state == "failed" and (active := current_work()) and active.item.id == item_id:
+        # Other digests on this claim can still publish. Keep the failure with its count.
+        unit.at_commit(
+            ("digest failure", item_id),
+            lambda: work.service_result(
+                unit, "nightly:digests", active.item.key, error or "Digest publication failed"
+            ),
+        )
 
 
 async def judged(

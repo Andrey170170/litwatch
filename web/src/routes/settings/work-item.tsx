@@ -52,6 +52,7 @@ function WorkItem({ id }: { id: number }) {
               ["Paper", d.paper_id && <PaperLink id={d.paper_id} className="activity-link">{d.paper_id}</PaperLink>],
               ["Job", d.job_id],
               ["Pass", d.pass_id],
+              ["Executed by", d.executed_by != null ? <WorkLink id={d.executed_by}>Work #{d.executed_by}</WorkLink> : null],
               ["Submitted", dateTime(h.submitted_at)],
               ["Not before", h.state === "pending" && h.wait_reason !== "children" && !h.not_before.startsWith("9999-") ? dateTime(h.not_before) : null],
               ["Started", dateTime(h.started_at)],
@@ -74,7 +75,7 @@ function WorkItem({ id }: { id: number }) {
                 {cancel.isPending ? "Requesting cancellation…" : "Cancel work"}
               </button>
             )}
-            {d.pass_id != null && (d.error || h.outcome === "failed") && (
+            {d.needs_you && (
               <Link className="activity-link" to="/settings/$page" params={{ page: "needs" }}>Needs you ›</Link>
             )}
           </div>
@@ -97,7 +98,9 @@ function Attempt({ a }: { a: Schemas["Attempt"] }) {
     <li className="activity-record">
       <div className="activity-note-head">
         <strong>Attempt #{a.attempt}</strong>
-        <span className={a.outcome === "failed" ? "badt" : undefined}>{a.outcome ? activityName(a.outcome) : "Running"}</span>
+        <span className={a.outcome === "failed" || a.service_error ? "badt" : undefined}>
+          {a.outcome === "done" && a.service_error ? "Finished with errors" : a.outcome ? activityName(a.outcome) : "Running"}
+        </span>
       </div>
       <Facts values={[
         ["Queued", dateTime(a.queued_at)],
@@ -133,6 +136,7 @@ function History({ detail, stream }: { detail: Schemas["ItemDetail"]; stream: "a
   const [before, setBefore] = useState<number | string>();
   const attempts = stream === "attempts";
   const h = detail.history;
+  const failures = h.progress.service_failures ?? 0;
   const earlier = useQuery({
     ...itemQuery(h.work_id, typeof before === "number" ? before : undefined, typeof before === "string" ? before : undefined),
     enabled: before != null,
@@ -149,11 +153,13 @@ function History({ detail, stream }: { detail: Schemas["ItemDetail"]; stream: "a
         {detail.possible_gap && <p className="activity-note" data-tone="alert">Recording was interrupted or lost events during a session that overlapped this item. History may be incomplete.</p>}
       </>}
       {attempts && <p className="activity-meta">
-        {plural(h.attempts, "attempt")} · {plural(h.failures, "failure")} · {plural(h.interruptions, "interruption")}
+        {plural(h.attempts, "attempt")} · {plural(h.interruptions, "interruption")}
+        {h.failures > 0 && ` · ${plural(h.failures, "Work failure")}`}
+        {failures > 0 && ` · ${plural(failures, "attempt")} with a service failure`}
         {h.expired > 0 && ` · ${h.expired} expired`}{h.omitted > 0 && ` · ${h.omitted} omitted`}{h.missing > 0 && ` · ${h.missing} unrecorded`}
       </p>}
       {before != null && <ActivityLoad q={earlier} what={`older ${title.toLowerCase()}`} />}
-      {rows?.length === 0 && <p className="activity-quiet">No {title.toLowerCase()} recorded on this page.</p>}
+      {rows?.length === 0 && <p className="activity-quiet">{attempts ? "No attempts recorded on this page." : "No gate events retained on this page."}</p>}
       {rows && rows.length > 0 && <ul className="activity-records">
         {attempts ? d?.history.details.map((a) => <Attempt key={a.attempt} a={a} />) : d?.events.map((e) => <Event key={e.id} event={e} />)}
       </ul>}

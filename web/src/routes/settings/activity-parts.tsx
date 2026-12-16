@@ -135,7 +135,7 @@ export function IncidentLine({ incident }: { incident: Schemas["Incident"] }) {
 }
 
 export const progressText = (progress: Record<string, number>) =>
-  Object.entries(progress).map(([k, n]) => `${n.toLocaleString()} ${k.replaceAll("_", " ")}`).join(" · ");
+  Object.entries(progress).filter(([k]) => k !== "service_failures").map(([k, n]) => `${n.toLocaleString()} ${k.replaceAll("_", " ")}`).join(" · ");
 
 export const itemState = (state: string, outcome: string | null) =>
   activityName(state === "ended" ? outcome ?? "ended" : state);
@@ -178,6 +178,7 @@ export function WaitInfo({ night }: { night: Schemas["DigestWait"] }) {
         Began {dateTime(night.wait_began)}
         {night.cutoff && ` · cutoff ${dateTime(night.cutoff)}`}
         {night.waited_seconds != null && ` · ${duration(night.waited_seconds)} waited`}
+        {night.checked_at && ` · last checked ${dateTime(night.checked_at)}`}
         {night.left != null && ` · ${night.left} left`}
         {night.next_check && ` · next check ${dateTime(night.next_check)}`}
         {night.drain_until && night.left && night.left > 0 ? ` · drain limit ${dateTime(night.drain_until)}` : null}

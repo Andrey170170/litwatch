@@ -80,7 +80,7 @@ async def test_process_failure_keeps_counts_until_the_owner_requeues_it(
     finished = await job_of(conn, process)
     assert (finished["state"], finished["done"], finished["counts"]) == ("done", 1, {"analysed": 1})
     old, new = await items_of(conn, jobs.WORK, str(process))
-    assert old["progress"] == failed["counts"]
+    assert old["progress"] == failed["counts"] | {"service_failures": 1}
     assert new["progress"] == finished["counts"]
     assert old["service_error"] == "[private detail withheld]"
     assert new["service_error"] is None

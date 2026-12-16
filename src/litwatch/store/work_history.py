@@ -24,6 +24,7 @@ _COUNTS = {
     "digests_nothing_new",
     "digests_failed",
     "service_recoveries",
+    "service_failures",
 }
 
 
@@ -38,7 +39,8 @@ def kind(kind: str) -> str:
 def wait_reason() -> LiteralString:
     return f"""
     CASE WHEN w.state = 'pending' THEN
-        CASE WHEN w.not_before > now() AND w.turns AND EXISTS (
+        CASE WHEN w.not_before > now() AND w.attempt_outcome = 'retry' THEN w.wait_reason
+        WHEN w.not_before > now() AND w.turns AND EXISTS (
                   SELECT FROM work_waits x WHERE x.parent_id=w.id AND x.released IS NULL)
              THEN 'children'
         WHEN w.not_before > now() AND w.turns AND w.scope ? 'wait_began'

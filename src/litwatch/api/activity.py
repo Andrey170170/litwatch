@@ -99,6 +99,7 @@ class DigestWait(BaseModel):
     waited_seconds: int | None
     left: int | None
     pass_count: int
+    checked_at: datetime | None = None
     next_check: datetime | None = None
     drain_until: datetime | None = None
 
@@ -133,6 +134,8 @@ class ActivityEvent(BaseModel):
 
 class ItemDetail(BaseModel):
     history: WorkHistory
+    needs_you: bool
+    executed_by: int | None = None
     group_key: str
     job_id: int | None
     pass_id: int | None
@@ -292,7 +295,9 @@ def _summary(
             "wait_reason": reason_code(row["wait_reason"]),
             "cost": charges["known"] if charges else _unbilled(row),
             "unknown_charges": charges["unknown_charges"] if charges else 0,
-            "outcome": "failed" if row["service_failed"] else row["outcome"],
+            "outcome": "failed"
+            if row["service_failed"] and row["state"] == "ended"
+            else row["outcome"],
             "incident": warnings.get(work_id),
         }
     )
@@ -353,7 +358,8 @@ async def _wait(unit: ReadUnit, inputs: dict[str, Any]) -> DigestWait:
         cutoff=inputs["cutoff"],
         waited_seconds=waited.get("seconds"),
         left=waited.get("left"),
-        next_check=check.get("next_check") if final is None and not inputs["ended"] else None,
+        checked_at=check.get("checked_at"),
+        next_check=inputs["scheduled_check"] if final is None and check.get("next_check") else None,
         drain_until=check.get("drain_until"),
         pass_count=await store.pass_count(unit, inputs["id"]),
     )
@@ -468,6 +474,8 @@ async def item(
     key = row["group_key"]
     return ItemDetail(
         history=history,
+        needs_you=row["needs_you"],
+        executed_by=row["executed_by"],
         group_key=key,
         job_id=int(key.split(":")[1]) if key.startswith("job:") else None,
         pass_id=row["pass_id"],
