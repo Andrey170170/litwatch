@@ -49,6 +49,15 @@ class ServiceTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_an_unexpected_error_is_logged_but_not_shown(self):
+        with patch.object(self.store, "text", side_effect=AttributeError("/secret/path")), \
+                self.assertLogs("paper-archive", "ERROR") as logs:
+            status, _, body = self.request("GET", "/v1/papers/2401.00001/text")
+        self.assertEqual(status, 500)
+        self.assertNotIn(b"/secret/path", body)
+        self.assertIn("Traceback", logs.output[0])
+        self.assertIn("/secret/path", logs.output[0])
+
     def test_authentication_and_private_token(self):
         status, _, body = self.request("GET", "/v1/status", auth=False)
         self.assertEqual(status, 401)

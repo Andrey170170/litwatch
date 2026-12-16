@@ -215,10 +215,10 @@ MAX_INPUT_DEPTH = 8
 
 
 def _input(match: re.Match) -> str:
-    """The file an INPUT match names, relative as written."""
+    """The file an INPUT match names, relative as written; empty for `\\input{}`."""
     if match.group(3) is not None:
         return posixpath.join(match.group(3).strip(), match.group(4).strip())
-    return match.group(1) or match.group(2)
+    return match.group(1) if match.group(1) is not None else match.group(2)
 
 
 def _decode(body: bytes) -> str:
@@ -290,10 +290,14 @@ def _inside(path: str) -> str | None:
 
 def _candidates(name: str, main: str, here: str) -> list[str]:
     """Where an input of `name` from file `here` may be, in the order TeX would look: beside the
-    main file (its working directory), then, as authors often write, beside `here`."""
+    main file (its working directory), then, as authors often write, beside `here`. Nothing for an
+    empty name, which names no file."""
+    name = name.strip()
+    if not name:
+        return []
     found = []
     for base in (posixpath.dirname(main), posixpath.dirname(here)):
-        for candidate in (name.strip(), name.strip() + '.tex'):
+        for candidate in (name, name + '.tex'):
             if (path := _inside(posixpath.join(base, candidate))) is not None:
                 found.append(path)
     return found

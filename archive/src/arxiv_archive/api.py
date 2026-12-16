@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .catalog import validate_id
 from .store import Store
+
+LOG = logging.getLogger("paper-archive")
 
 JSON_LIMIT = 1024 * 1024
 
@@ -468,7 +471,9 @@ class PaperHandler(BaseHTTPRequestHandler):
         except (RuntimeError, OSError):
             self.json_response(503, {"error": "archive temporarily unavailable"})
         except Exception:
-            # Unexpected failures must not reveal filesystem paths or SQL details.
+            # Unexpected failures must not reveal filesystem paths or SQL details to the client;
+            # the traceback goes to the server's log, without the URL (see log_message).
+            LOG.exception("internal error answering %s", self.command)
             self.json_response(500, {"error": "internal archive error"})
 
     do_GET = handle_request
