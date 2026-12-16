@@ -620,6 +620,18 @@ async def test_link_finds_keep_the_priced_subtotal(activity, conn: Session, db):
         assert claim and await in_write(
             conn, queue.end, claim, work.Outcome.DONE, cost=cost, result=result
         )
+    # Deep refused the submission before starting a job. Its price is known.
+    rejected = await in_write(conn, queue.submit, work.FIND, "rejected")
+    claim = await take(WorkGate(db), [rejected.kind])
+    assert claim and await in_write(
+        conn,
+        queue.end,
+        claim,
+        work.Outcome.FAILED,
+        error="FindError: the deep service refused the find: 422",
+    )
+    detail = (await activity.get(f"/api/activity/items/{rejected.id}")).json()
+    assert detail["cost"] == 0 and detail["unknown_charges"] == 0
     rows = (await activity.get("/api/activity?view=background")).json()["groups"]
     group = next(g for g in rows if g["kind"] == "links")
     assert (group["cost"], group["unknown_charges"]) == (0.25, 1)

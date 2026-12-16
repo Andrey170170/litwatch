@@ -25,9 +25,14 @@ owners AS (
 _MEMBERS = f"""
 SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS last_at,
        w.state, w.outcome, w.recovered_at, w.parent_id,
-       w.kind, w.cost, r.cost AS night_cost,
-       w.kind='links' AND w.state='ended' AND w.cost IS NULL
-           AND (w.outcome='failed' OR w.result ? 'usage') AS unpriced_find,
+       w.kind, r.cost AS night_cost,
+       -- A refused submission never started a Deep job. A skipped find can
+       -- still have paid for a result before the paper changed.
+       CASE WHEN w.kind='links' AND w.cost IS NULL AND (
+            w.error ~ '^FindError: the deep service refused the find: 4[0-9]{{2}}$'
+            OR (w.outcome='done' AND NOT w.result ? 'usage'
+                AND (w.result ? 'skipped' OR w.result ? 'superseded'))
+       ) THEN 0 ELSE w.cost END AS cost,
        coalesce(w.service_error,r.error) AS service_error,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN
            coalesce(r.started_at, w.started_at, w.not_before) END AS night_at,
@@ -206,7 +211,8 @@ async def groups(
                    max(night_cost) AS night_cost,
                    CASE WHEN bool_and(kind='links') OR count(cost)=count(*)
                         THEN sum(cost) END AS cost,
-                   count(*) FILTER (WHERE unpriced_find) AS unpriced_finds
+                   count(*) FILTER (WHERE kind='links' AND state='ended'
+                                    AND cost IS NULL) AS unpriced_finds
             FROM members
             WHERE %(key)s::text IS NULL OR name=%(key)s
             GROUP BY name
@@ -288,7 +294,7 @@ async def items(
         await unit.execute(
             f"""
         WITH {work._WITH}, {_OWNERS}, selected AS MATERIALIZED (
-            SELECT m.id,m.name,m.service_error FROM ({members}) m
+            SELECT m.id,m.name,m.service_error,m.cost FROM ({members}) m
             WHERE (%(key)s::text IS NULL OR m.name=%(key)s)
               AND (%(work_id)s::bigint IS NULL OR m.id=%(work_id)s)
               AND (NOT %(failed)s OR m.outcome='failed' OR m.service_error IS NOT NULL
@@ -297,7 +303,7 @@ async def items(
             ORDER BY m.id DESC LIMIT %(limit)s
         )
         SELECT w.id AS work_id,w.kind,w.state,w.outcome,w.submitted_at,w.ended_at,
-               w.progress,w.attempts,w.failures,w.recovered_at,w.cost,
+               w.progress,w.attempts,w.failures,w.recovered_at,s.cost,
                coalesce(w.error,s.service_error) AS error,
                s.service_error IS NOT NULL AS service_failed,
                EXISTS (SELECT FROM telemetry_sessions t WHERE

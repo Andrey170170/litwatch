@@ -16,17 +16,30 @@ async def _turns(conn: Session, name: str, *states: str) -> bool:
     return [item["state"] for item in await turns(conn, name)] == list(states)
 
 
-@pytest.mark.parametrize("blocker", ["setup", "event"])
+@pytest.mark.parametrize("blocker", ["setup", "event", "webdav", "zotero"])
 async def test_delivery_records_recovery_only_on_the_resolving_turn(
     conn: Session, db: DatabaseGate, blocker: str
 ):
     rec = SetupOnce() if blocker == "setup" else Recorder()
-    if blocker == "event":
+    if blocker != "setup":
+        import httpx
+
+        from litwatch.integrations.webdav import WebDAVWriter
+        from litwatch.integrations.zotero import ZoteroClient
+        from tests.fakes_http import mock
+
         await start(db, rec)
         rec.fail = set(await emit(conn, events.PAPER_SAVED))
 
         async def outage():
-            raise RuntimeError("the webhook answered HTTP 503 at https://private.example")
+            if blocker == "zotero":
+                async with mock(lambda req: httpx.Response(403, text="private HTTP 503")) as http:
+                    await ZoteroClient("test", "test", http=http)._get("/items")
+            if blocker == "webdav":
+                async with mock(lambda req: httpx.Response(503)) as http:
+                    writer = WebDAVWriter("https://private.example", "test", "test", http)
+                    await writer.put_attachment("private", b"", b"")
+            raise RuntimeError("the webhook answered HTTP 503")
 
         rec.before_failing = outage
         await settled(db)
@@ -52,8 +65,9 @@ async def test_delivery_records_recovery_only_on_the_resolving_turn(
     failed, recovered, ordinary = await turns(conn, rec.name)
     assert recovered["id"] == waiting["id"]
     assert failed["service_error"]
-    if blocker == "event":
-        assert failed["service_error"] == "Event delivery failed (HTTP 503)"
+    if blocker != "setup":
+        status = 403 if blocker == "zotero" else 503
+        assert failed["service_error"] == f"Event delivery failed (HTTP {status})"
     assert recovered["service_error"] is None and ordinary["service_error"] is None
     assert recovered["recovered_at"] is not None
     assert failed["recovered_at"] is None and ordinary["recovered_at"] is None
