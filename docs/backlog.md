@@ -86,9 +86,10 @@ Blueprint each; shape for Files.
 
 - **Complete HTTP telemetry** as clients move behind Fetch, using [A4's recording rules](specs/architecture/a4-telemetry.md#what-gets-recorded).
 - **A pass awaiting text the archive keeps failing for is asked again without end.** Full-text pass 841
-  (2610.36449) has waited for its text since 2026-11-24 while the archive answers HTTP 500: its item had been tried
-  15,857 times by 2026-11-30, every `TEXT_WAIT`. The Fetch gate's retries should back off on a failing source and
-  say so, and a source failing for days should end the wait as a failure the owner sees.
+  (2610.36449) waited for its text from 2026-11-24 while the archive answered HTTP 500, tried every `TEXT_WAIT`
+  about 60,500 times. The 500 was an archive bug, an empty `\input{}` in the paper's LaTeX, fixed by #224; the
+  pass got its text on 2026-12-16. The retry policy is unchanged: the Fetch gate's retries should back off on a
+  failing source and say so, and a source failing for days should end the wait as a failure the owner sees.
 - **Zotero's five GETs per unchanged item** go, with its client moving onto the Fetch gate (review, project 8),
   unless "Save to Zotero" (below) replaces the integration first.
 
