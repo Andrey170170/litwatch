@@ -654,7 +654,10 @@ async def test_only_a_pass_waiting_on_the_owner_links_to_needs_you(activity, con
         assert (await activity.get(path)).json()["needs_you"] is expected
 
 
-async def test_inline_brief_execution_is_distinct_from_its_queued_pass(activity, conn: Session, db):
+@pytest.mark.parametrize("running", [False, True])
+async def test_inline_brief_execution_is_distinct_from_its_queued_pass(
+    activity, conn: Session, db, running
+):
     from litwatch import fulltext
     from litwatch.gates.context import Work, working
     from litwatch.store import night_passes, papers
@@ -677,18 +680,31 @@ async def test_inline_brief_execution_is_distinct_from_its_queued_pass(activity,
     fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
     writer = briefs.Writer()
     writer.answers = ["malformed"] * 12
+    busy = await take(WorkGate(db), ["fulltext"]) if running else None
+    if running:
+        assert busy and busy.id == queued
     with working(Work(claim)):
         counts = await fulltext.work(
             db, briefs.CONFIG, briefs.archive(fake), models=writer.gate(briefs.CONFIG)
         )
     assert counts["fulltext_failed"] == 1
     assert await in_write(conn, queue.end, claim, work.Outcome.DONE)
+    if busy:
+        assert await in_write(conn, queue.again, busy, reason="hold")
+        resumed = await take(WorkGate(db), ["fulltext"])
+        assert resumed and resumed.id == queued
+        assert await in_write(conn, queue.end, resumed, work.Outcome.DONE)
     await conn.execute(
         "UPDATE fulltext_passes SET state='ready', last_error=NULL WHERE id=%s", (row["id"],)
     )
     (seen,) = (await activity.get(f"/api/activity/nights/{parent.id}/passes")).json()["passes"]
     assert seen["work_status"] == "failed"
     detail = (await activity.get(f"/api/activity/items/{queued}")).json()
-    assert detail["executed_by"] == cmd.id and detail["history"]["attempts"] == 0
+    assert detail["executed_by"] == cmd.id
+    assert detail["history"]["attempts"] == (2 if running else 0)
     actual = (await activity.get(f"/api/activity/items/{cmd.id}")).json()
     assert actual["history"]["details"][0]["service_error"]
+    assert actual["error"] is None
+    group = (await activity.get(f"/api/activity/groups/{actual['group_key']}?failed=true")).json()
+    assert group["group"]["failed"] == 1
+    assert [(i["work_id"], i["outcome"]) for i in group["items"]] == [(cmd.id, "done")]

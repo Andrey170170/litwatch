@@ -20,6 +20,7 @@ function groupTitle(g: Group) {
   return [activityName(g.kind), g.integration].filter(Boolean).join(" · ");
 }
 
+const errorLabel = (g: Group) => g.category === "nights" || g.kind.startsWith("command:") ? "With errors" : "Failed";
 const initialFilter = (g: Group): Filter => g.category !== "nights" && g.failed > 0 ? "failed" : "all";
 
 function GroupCard({ group: g, stale }: { group: Group; stale: boolean }) {
@@ -40,7 +41,7 @@ function GroupCard({ group: g, stale }: { group: Group; stale: boolean }) {
         <span className="activity-meta">
           {g.category === "nights" ? `Last activity ${dateTime(g.at, g.zone)}` : `${rowDate(g.day)} · ${plural(g.total, "item")}`}
           {g.active > 0 ? ` · ${g.active} active` : ""}
-          {g.failed > 0 && <span className="badt"> · {g.failed} {g.incident ? "flagged" : "failed"}</span>}
+          {g.failed > 0 && <span className="badt"> · {g.failed} {g.incident ? "flagged" : errorLabel(g).toLowerCase()}</span>}
         </span>
         {g.incident && <span className="activity-meta"><IncidentLine incident={g.incident} /></span>}
       </span>
@@ -180,12 +181,12 @@ function GroupBody({ groupKey, filter, onFilter, inline }: { groupKey: string; f
         <>
           {(group.failed > 0 || shown === "failed") && (
             <div className="activity-filters" role="group" aria-label="Work item filter">
-              <button className="btn" aria-pressed={shown === "failed"} onClick={() => onFilter("failed")}>Failed · {group.failed}</button>
+              <button className="btn" aria-pressed={shown === "failed"} onClick={() => onFilter("failed")}>{errorLabel(group)} · {group.failed}</button>
               <button className="btn" aria-pressed={shown === "all"} onClick={() => onFilter("all")}>All · {group.total}</button>
             </div>
           )}
           {items.length > 0 && <ul className="activity-items">{items.map((item) => <ItemRow key={item.work_id} item={item} />)}</ul>}
-          {!q.isError && !q.isPending && !items.length && <p className="activity-quiet">{shown === "failed" ? "No failed work items." : "No work items recorded."}</p>}
+          {!q.isError && !q.isPending && !items.length && <p className="activity-quiet">{shown === "failed" ? "No work items with errors." : "No work items recorded."}</p>}
           <More q={q} label="More work items" />
         </>
       )}

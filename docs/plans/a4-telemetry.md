@@ -485,6 +485,14 @@ A P2 worker cannot update this evidence. If it handled a retry during rollback, 
 the pass, job or cursor with Jobs. An older Done outcome only establishes that the
 worker completed its turn.
 
+The nightly Digests step and inline full-text commands can each produce many results.
+Jobs shows the execution outcome alongside recorded errors. A failed publication followed
+by a successful one counts both attempts, even if they concern the same digest. The step
+can finish with errors in its history. Neither the counts nor a later successful turn
+establish which individual failures remain open. Needs you still owns outstanding paper
+and digest decisions. The [Execution Inspector](../backlog.md#execution-inspector) will
+need its own design for browsing historical results.
+
 P3 records Process counts in the transaction that writes each judgment. P2 can still lose
 a partial chunk's counts on restart. A chunk that straddles the switch can have incomplete
 counts for the results a P2 worker committed. Do not replay paid work to reconstruct them.

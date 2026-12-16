@@ -375,7 +375,7 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
         ),
         (
             queue._SERVICE_FAILURE,
-            {"id": item.id, "lease": uuid4(), "error": "invalid", "retrying": False},
+            {"id": item.id, "lease": uuid4(), "error": "invalid", "attempt_only": False},
             ("work_items_pkey", "work_attempts_pkey"),
         ),
         (

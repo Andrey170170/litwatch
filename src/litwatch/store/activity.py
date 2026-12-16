@@ -34,6 +34,9 @@ SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS 
                 AND (w.result ? 'skipped' OR w.result ? 'superseded'))
        ) THEN 0 ELSE w.cost END AS cost,
        coalesce(w.service_error,r.error) AS service_error,
+       -- Keep multi-result failures discoverable without changing the execution outcome.
+       (w.kind IN ('nightly:digests','command:deep','command:fulltext')
+           AND w.progress ? 'service_failures') AS recorded_errors,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN
            coalesce(r.started_at, w.started_at, w.not_before) END AS night_at,
        CASE WHEN w.kind IN ({work._NIGHTLY_KINDS}) THEN 'night:' || w.id
@@ -204,7 +207,7 @@ async def groups(
                    max(night_at) AS night_at, array_agg(id) AS ids,
                    count(*) AS total, count(*) FILTER (WHERE state<>'ended') AS active,
                    count(*) FILTER (WHERE outcome='failed' OR service_error IS NOT NULL
-                       OR id=ANY(%(warnings)s::bigint[])) AS failed,
+                      OR recorded_errors OR id=ANY(%(warnings)s::bigint[])) AS failed,
                    bool_or(recovered_at IS NOT NULL) AS recovered,
                    min(id) FILTER (WHERE id=ANY(%(warnings)s::bigint[])) AS warning,
                    min(id) FILTER (WHERE parent_id IS NULL) AS first_id,
@@ -298,7 +301,7 @@ async def items(
             WHERE (%(key)s::text IS NULL OR m.name=%(key)s)
               AND (%(work_id)s::bigint IS NULL OR m.id=%(work_id)s)
               AND (NOT %(failed)s OR m.outcome='failed' OR m.service_error IS NOT NULL
-                   OR m.id=ANY(%(warnings)s::bigint[]))
+                   OR m.recorded_errors OR m.id=ANY(%(warnings)s::bigint[]))
               AND (%(before)s::bigint IS NULL OR m.id<%(before)s)
             ORDER BY m.id DESC LIMIT %(limit)s
         )

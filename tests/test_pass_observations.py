@@ -114,3 +114,45 @@ async def test_healthy_long_deep_wait_is_not_a_recovery(
     assert await in_write(conn, work.end, item, Outcome.DONE)
     history = await in_read(conn, work_history.history, item.id)
     assert history and history.recovered_at is None and history.running_seconds >= 1200
+
+
+@pytest.mark.parametrize("failure", ["submit", "archive", "poll"])
+async def test_inline_deep_keeps_the_outage_on_the_executing_command(
+    conn: Session, db: DatabaseGate, failure
+):
+    from litwatch.core import work
+    from litwatch.fulltext import deep
+    from litwatch.store import work as queue
+    from litwatch.store import work_history
+    from tests.sessions import in_read
+
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers.upsert, [briefs.P])
+    await seed.classify(conn, briefs.P, INTERP.slug)
+    await briefs.graded(conn, "central")
+    fake = FakeArchive(status="pending" if failure == "poll" else "complete")
+    fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
+    provider = FakeDeep(DONE)
+    provider.fail_submits = 1
+    archive = briefs.archive(fake)
+    if failure == "archive":
+        archive = ArchiveClient(
+            "http://archive.test", "token", http=mock(lambda _: httpx.Response(503))
+        )
+    cmd = await in_write(conn, queue.submit, work.command("deep"), "inline")
+    claim = await take(WorkGate(db), [cmd.kind])
+    assert claim
+    with working(Work(claim)):
+        counts = await deep.work(db, archive, make(provider), rules=settling.RULES)
+    assert counts["card_service_failed" if failure == "submit" else "awaiting_text"] == 1
+    assert await in_write(conn, queue.end, claim, work.Outcome.DONE)
+    history = await in_read(conn, work_history.history, cmd.id)
+    assert history and history.service_error is None
+    assert history.progress.get("service_failures", 0) == int(failure != "poll")
+    error = history.details[0].service_error
+    if failure == "poll":
+        assert error is None
+    else:
+        assert error and error.startswith(
+            "Archive check" if failure == "archive" else "Deep submission"
+        )

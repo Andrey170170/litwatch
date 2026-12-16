@@ -2293,7 +2293,10 @@ async def test_digest_accounting_alone_cannot_resolve_a_failed_attempt(db: Sessi
         assert history["progress"]["service_failures"] == 2 - int(succeeds)
 
 
-async def test_night_keeps_failed_publication_after_another_run_writes_it(db: Session, gate):
+@pytest.mark.parametrize("resume", [False, True])
+async def test_night_counts_failed_publications_without_claiming_a_final_failure(
+    db: Session, gate, resume
+):
     from litwatch.core import work
     from litwatch.gates.context import Work
     from litwatch.gates.context import working as under_lease
@@ -2307,8 +2310,8 @@ async def test_night_keeps_failed_publication_after_another_run_writes_it(db: Se
     item = await in_write(db, queue.submit, work.step("digests"), "digests", parent=parent.id)
     claim = await working.take(working.WorkGate(gate), [item.kind])
     assert claim
-    with under_lease(Work(claim)):
-        async with model_run(gate, "digests", models=w.gate(Config())) as run:
+    async with model_run(gate, "digests", models=w.gate(Config())) as run:
+        with under_lease(Work(claim)):
             await digests.write(
                 gate,
                 run,
@@ -2319,14 +2322,30 @@ async def test_night_keeps_failed_publication_after_another_run_writes_it(db: Se
                 rules=settling.RULES,
                 night_step=item.id,
             )
+        assert await in_read(db, store_.count_failed) == 1
+        if resume:
+            await db.execute(
+                "UPDATE work_items SET lease_until=now()-interval '1 minute' WHERE id=%s",
+                (item.id,),
+            )
+            await in_write(db, queue.take_back, [item.kind])
+            claim = await working.take(working.WorkGate(gate), [item.kind])
+            assert claim and claim.id == item.id and claim.attempts == 2
+            with under_lease(Work(claim)):
+                await digests.nightly(
+                    gate, run, TREE, TUE, rules=settling.RULES, night_step=item.id
+                )
     assert await in_write(db, queue.end, claim, work.Outcome.DONE)
-    assert await in_read(db, store_.count_failed) == 1
-    await day(db, w, TUE)
+    if not resume:
+        await day(db, w, TUE)
     assert await in_read(db, store_.count_failed) == 0
     async with client(db, w) as http:
         group = (await http.get(f"/api/activity/groups/night:{parent.id}")).json()
         detail = (await http.get(f"/api/activity/items/{item.id}")).json()
     assert group["group"]["failed"] == 1
-    assert group["night"]["steps"][-1]["status"] == "failed"
+    assert group["night"]["steps"][-1]["status"] == "done"
+    assert detail["error"] is None and detail["history"]["recovered_at"] is None
+    assert detail["history"]["progress"].get("digests_written", 0) == int(resume)
+    assert detail["history"]["progress"]["service_failures"] == 1
     assert detail["history"]["progress"]["digests_failed"] == 1
     assert "outage" in detail["history"]["details"][0]["service_error"]

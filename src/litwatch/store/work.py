@@ -758,12 +758,13 @@ async def done_elsewhere(
             )
         ).fetchone()
         assert row is not None  # items are never deleted
+        evidence = (Jsonb({"executed_by": besides} if besides else {}), _stored(error), found["id"])
         if row["state"] == "pending":
             await unit.execute(
                 "UPDATE work_items SET state = 'ended', outcome = 'done', ended_at = now(), "
                 "progress = progress || %s, service_error = coalesce(%s, service_error) "
                 "WHERE id = %s",
-                (Jsonb({"executed_by": besides} if besides else {}), _stored(error), found["id"]),
+                evidence,
             )
             if row["parent_id"] is not None:
                 await _hold_parent(unit, row["parent_id"])
@@ -771,8 +772,10 @@ async def done_elsewhere(
             return
         if row["state"] == "running":
             await unit.execute(
-                "UPDATE work_items SET resubmitted = true, not_before = now() WHERE id = %s",
-                (found["id"],),
+                "UPDATE work_items SET resubmitted = true, not_before = now(), "
+                "progress = progress || %s, service_error = coalesce(%s, service_error) "
+                "WHERE id = %s",
+                evidence,
             )
             return
 
@@ -1078,7 +1081,7 @@ async def end(
 _SERVICE_FAILURE = """
 WITH failed AS (
     UPDATE work_items w SET
-        service_error = CASE WHEN %(retrying)s THEN w.service_error ELSE %(error)s END,
+        service_error = CASE WHEN %(attempt_only)s THEN w.service_error ELSE %(error)s END,
         progress = CASE WHEN EXISTS (
             SELECT FROM work_attempts a WHERE a.work_id=w.id AND a.attempt=w.attempts
                 AND a.service_error IS NOT NULL
@@ -1108,13 +1111,14 @@ async def service_result(
     error: str | None,
     *,
     resolved: bool = False,
-    retrying: bool = False,
+    attempt_only: bool = False,
 ) -> None:
     """Commit a service result with its own claim, separately from lease settlement.
 
     A retry can reuse the interrupted item. Only a real result clears its earlier failure.
     A delivery can also resolve a cursor blocked by a different item (`resolved`).
-    A retryable outage belongs to the attempt alone. The gate owns the retry streak.
+    A retryable outage or one failure among many results belongs to the attempt alone.
+    The gate owns the retry streak.
     """
     active = current_work()
     if active is None or active.item.kind != kind or active.item.key != key:
@@ -1123,7 +1127,7 @@ async def service_result(
     params = {"id": item.id, "lease": item.lease_token}
     if error is not None:
         await unit.execute(
-            _SERVICE_FAILURE, params | {"error": stored(error), "retrying": retrying}
+            _SERVICE_FAILURE, params | {"error": stored(error), "attempt_only": attempt_only}
         )
     elif resolved or item.attempts > 1:
         await unit.execute(_SERVICE_RECOVERY, params | {"resolved": resolved})

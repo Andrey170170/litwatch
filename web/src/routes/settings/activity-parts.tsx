@@ -135,7 +135,9 @@ export function IncidentLine({ incident }: { incident: Schemas["Incident"] }) {
 }
 
 export const progressText = (progress: Record<string, number>) =>
-  Object.entries(progress).filter(([k]) => k !== "service_failures").map(([k, n]) => `${n.toLocaleString()} ${k.replaceAll("_", " ")}`).join(" · ");
+  Object.entries(progress).filter(([k]) => k !== "service_failures").map(([k, n]) =>
+    k === "digests_failed" ? plural(n, "failed publication attempt") : `${n.toLocaleString()} ${k.replaceAll("_", " ")}`
+  ).join(" · ");
 
 export const itemState = (state: string, outcome: string | null) =>
   activityName(state === "ended" ? outcome ?? "ended" : state);
@@ -153,6 +155,7 @@ export function ItemRow({ item }: { item: Schemas["ActivityItem"] }) {
         <div className="activity-meta">
           {item.wait_reason && item.state !== "ended" ? `Waiting · ${activityName(item.wait_reason)} · ` : ""}
           {plural(item.attempts, "attempt")}{item.failures > 0 ? ` · ${plural(item.failures, "failure")}` : ""}
+          {!!item.progress.service_failures && ` · ${plural(item.progress.service_failures, "attempt")} with a service failure`}
           {item.paper_id ? ` · ${item.paper_id}` : ""}
         </div>
         {progressText(item.progress) && <div className="activity-meta">{progressText(item.progress)}</div>}

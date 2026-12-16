@@ -65,11 +65,15 @@ def digest(unit: WriteUnit, item_id: int, run_id: int, state: str, error: str | 
     """Count a recorded digest outcome with its publication or failure."""
     _increment(unit, item_id, run_id, f"digests_{state}", _PROGRESS)
     if state == "failed" and (active := current_work()) and active.item.id == item_id:
-        # Other digests on this claim can still publish. Keep the failure with its count.
+        # A step can publish several digests. The count describes attempts, not open failures.
         unit.at_commit(
             ("digest failure", item_id),
             lambda: work.service_result(
-                unit, "nightly:digests", active.item.key, error or "Digest publication failed"
+                unit,
+                "nightly:digests",
+                active.item.key,
+                error or "Digest publication failed",
+                attempt_only=True,
             ),
         )
 

@@ -146,12 +146,22 @@ async def _retire(unit: WriteUnit, c: Claimed, error: str | None = None) -> None
     item = active.item if active else None
     kind, key = work_kind(c.kind), str(c.id)
     await work.done_elsewhere(unit, kind, key, besides=item.id if item else None, error=error)
-    if item and item.kind in ("command:fulltext", "command:deep"):
-        # One command can run several passes. A different pass succeeding cannot undo this one.
-        if error:
-            await work.service_result(unit, item.kind, item.key, error)
+    await _pass_result(unit, c, error)
+
+
+async def _pass_result(
+    unit: WriteUnit, c: Claimed, error: str | None, *, retry: bool = False
+) -> None:
+    """A command works many passes. Only the individual pass has a terminal service result."""
+    kind = work_kind(c.kind)
+    active = current_work()
+    if active and active.item.kind == f"command:{kind}":
+        if error is not None:
+            await work.service_result(
+                unit, active.item.kind, active.item.key, error, attempt_only=True
+            )
     else:
-        await work.service_result(unit, kind, key, error)
+        await work.service_result(unit, kind, str(c.id), error, attempt_only=retry)
 
 
 # Of `fulltext_passes f` and its paper `p`: the passes a claim of `deep` ones may take at all,
@@ -774,7 +784,9 @@ async def release(unit: WriteUnit, c: Claimed, *, ready: bool = False) -> None:
         await submit(unit, c.id)
 
 
-async def let_go(unit: WriteUnit, c: Claimed, error: str, again: datetime) -> None:
+async def let_go(
+    unit: WriteUnit, c: Claimed, error: str, again: datetime, *, stopped: bool = False
+) -> None:
     """End the worker's lease on a pass it started, now: it stays running, so no settle drops
     it, and the next claim takes it over at once, its work item from `again`."""
     row = await (
@@ -785,14 +797,13 @@ async def let_go(unit: WriteUnit, c: Claimed, error: str, again: datetime) -> No
         )
     ).fetchone()
     if row is not None and row["job_id"] is None:
-        operation = {
-            "finding the deep job": "Deep lookup failed",
-            "submitting failed": "Deep submission failed",
-            "following the deep job": "Deep follow failed",
-        }.get(error.partition(":")[0], "Deep service failed")
-        await work.service_result(
-            unit, DEEP_WORK, str(c.id), transport_failure(operation, error), retrying=True
-        )
+        if not stopped:
+            operation = {
+                "finding the deep job": "Deep lookup failed",
+                "submitting failed": "Deep submission failed",
+                "following the deep job": "Deep follow failed",
+            }.get(error.partition(":")[0], "Deep service failed")
+            await _pass_result(unit, c, transport_failure(operation, error), retry=True)
         await submit(unit, c.id, again)
 
 
@@ -812,13 +823,7 @@ async def wait_again(
     ).fetchone()
     if row is not None and row["job_id"] is None:
         if c.kind == PassKind.DEEP:
-            await work.service_result(
-                unit,
-                DEEP_WORK,
-                str(c.id),
-                transport_failure("Deep job failed", error),
-                retrying=True,
-            )
+            await _pass_result(unit, c, transport_failure("Deep job failed", error), retry=True)
         await submit(unit, c.id, again)
 
 
@@ -843,14 +848,13 @@ async def awaiting(
     ).fetchone()
     if row is not None and row["job_id"] is None:
         if archive_failed:
-            await work.service_result(
+            await _pass_result(
                 unit,
-                work_kind(c.kind),
-                str(c.id),
+                c,
                 transport_failure("Archive check failed", error)
                 if error
                 else "Archive retry pending",
-                retrying=True,
+                retry=True,
             )
         await submit(unit, c.id, datetime.now(UTC) + TEXT_WAIT)
 

@@ -129,7 +129,7 @@ async def _let_go(
                 await store_.release(unit, c)
             else:
                 stopped = "its command stopped while its deep job ran"
-                await store_.let_go(unit, c, stopped, datetime.now(UTC))
+                await store_.let_go(unit, c, stopped, datetime.now(UTC), stopped=True)
         if attempt is not None and left is not None:
             await left(c.paper.id)
     except Exception:

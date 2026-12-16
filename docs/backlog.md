@@ -162,6 +162,42 @@ there is no general way for the app to learn what changed. Make the app update i
   when a shelf empties for a moment; and refreshing every read at once would drop a Calibrate save's follow-up
   read and Needs you's in-visit marks.
 
+### Execution Inspector
+
+Give this a separate design and architecture pass. A4 records enough operational history to
+diagnose failures. The inspector should also answer "Why did this paper count as central that
+night?" and "Why was it picked for the digest?" even after a revision, a new rubric or a regrade.
+
+The owner's two sketches from 2026-12-15, redrawn with illustrative data, start with the paper
+page. The wide blue area holds the result at the time. The narrow red area holds its timeline.
+
+```text
+Paper title · revision 1 · Grade · December 15
+┌─ Historical result ────────────────────┬─ Execution ──────────────┐
+│ Topic and rubric in force             │ 02:31  Attempt 1         │
+│ Individual judgments and disagreement │ 02:32  Timeout ›         │
+│ Final verdict and reasons             │ 02:35  Attempt 2         │
+│ Why the digest picked it ›            │ 02:36  Verdict saved     │
+│ Open current paper ›                  │ Model · usage · spend ›  │
+└───────────────────────────────────────┴──────────────────────────┘
+```
+
+The second sketch adds navigation on the left. Explore replacing the Settings rail while
+inspecting work. Let the owner enter from either a run or a paper.
+
+```text
+Nightly · December 25       Selected result          Execution
+└─ Intake                   Paper as fetched         Timing and cost
+   └─ Attempt 1             Source and revision      Events and errors
+      ├─ Paper 13 ›
+      └─ More papers…
+```
+
+Open one level at a time and page large sets, including successful papers. Keep failures and
+subsequent attempts in order. Design how to link a paper across attempts, preserve decisions
+and compare them over time. Set storage, privacy and expiry rules before capturing more.
+Mark missing evidence explicitly. Earlier runs may never have enough to reconstruct a result.
+
 ### Privacy and security audit
 
 Review the completed architecture against the

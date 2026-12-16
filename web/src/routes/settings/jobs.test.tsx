@@ -449,3 +449,25 @@ it("links to Needs you from a pass waiting on text without an error", async () =
   const summary = (await screen.findByText("Pass")).closest<HTMLElement>(".activity-note")!;
   expect(within(summary).getByRole("link", { name: /Needs you/ })).toHaveAttribute("href", "/settings/needs");
 });
+
+it("keeps publication errors visible without guessing the final state of each digest", async () => {
+  const group = { ...nightGroup, active: 0, incident: null };
+  const progress = { digests_written: 14, digests_failed: 1, service_failures: 1 };
+  const item = { ...activityItem, work_id: 43, kind: "nightly:digests", progress, state: "ended", outcome: "done", wait_reason: null };
+  scriptFetch({
+    ...base,
+    "GET /api/activity": (c: Call) => feed(params(c).get("view") === "attention" ? [] : [group]),
+    [apiGroup(group.key)]: { group, items: [activityItem], night: { ...night, steps: [{ name: "digests", status: "done", item }] }, next_cursor: null },
+    "GET /api/activity/items/43": { ...detail, incident: null, can_cancel: false, history: { ...detail.history, ...item } },
+  });
+  renderApp("/settings/jobs?view=nights");
+  fireEvent.click(await screen.findByRole("link", { name: /Nightly .*1 with errors/ }));
+  expect(await screen.findByText(/14 digests written · 1 failed publication attempt/)).toBeVisible();
+  expect(screen.getByText("Done")).toBeVisible();
+  expect(screen.queryByText("Recovered")).toBeNull();
+  fireEvent.click(screen.getByRole("link", { name: "Digests" }));
+  expect(await screen.findByRole("heading", { name: "Digests" })).toBeVisible();
+  expect(screen.getByText(/1 failed publication attempt/)).toBeVisible();
+  expect(screen.getByText("Done")).toBeVisible();
+  expect(screen.queryByText("Recovered")).toBeNull();
+});
