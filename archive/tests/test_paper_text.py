@@ -144,6 +144,21 @@ class LatexTextTests(unittest.TestCase):
         self.assertIn("B", text)
         self.assertEqual(text.count("\\documentclass"), 1)
 
+    def test_empty_inputs_are_dropped(self):
+        # 2610.36449's appendix holds a bare `\\input{}`; it once failed the whole text.
+        text = self.text(
+            [
+                (
+                    "main.tex",
+                    b"\\documentclass{article}\\begin{document}Body.\\input{sections/app}\\end{document}",
+                ),
+                ("sections/app.tex", b"Appendix. \\input{} \\input{ } \\import{}{}\n"),
+            ]
+        )
+        self.assertIn("Body.", text)
+        self.assertIn("Appendix.", text)
+        self.assertNotIn("\\input", text)
+
     def test_bare_inputs_and_paths_out_of_a_subdirectory_are_inlined(self):
         text = self.text(
             [

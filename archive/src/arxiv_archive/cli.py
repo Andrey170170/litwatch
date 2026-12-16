@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import json
+import logging
 from pathlib import Path
 import sys
 
@@ -69,6 +70,8 @@ def run(argv=None) -> int:
     store = Store(work=args.work, archive=args.archive, guard=not args.no_mount_guard)
     try:
         if args.command == "serve":
+            # The journal stamps the time; errors only (requests themselves are not logged).
+            logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
             server = PaperServer((args.host, args.port), store, token, args.max_workers)
             try:
                 server.serve_forever()
