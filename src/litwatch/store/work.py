@@ -56,6 +56,7 @@ from litwatch.core.work import (
     level_of,
     step_of,
 )
+from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.text import stored
 
@@ -1072,11 +1073,43 @@ async def end(
     return True
 
 
-async def service_failed(unit: WriteUnit, item_id: int, error: str) -> None:
-    """Save a service failure even when the worker finishes its turn normally."""
-    await unit.execute(
-        "UPDATE work_items SET service_error = %s WHERE id = %s", (stored(error), item_id)
-    )
+_SERVICE_FAILURE = """
+WITH failed AS (
+    UPDATE work_items SET service_error = %(error)s
+    WHERE id = %(id)s AND lease_token = %(lease)s
+    RETURNING id, attempts, service_error
+)
+UPDATE work_attempts a SET service_error = f.service_error FROM failed f
+WHERE a.work_id = f.id AND a.attempt = f.attempts
+"""
+
+_SERVICE_RECOVERY = """
+UPDATE work_items SET recovered_at = now(), service_error = NULL,
+    progress = CASE WHEN service_error IS NULL THEN progress ELSE
+        progress || jsonb_build_object('service_recoveries',
+            coalesce((progress->>'service_recoveries')::int, 0) + 1) END
+WHERE id = %(id)s AND lease_token = %(lease)s
+  AND (service_error IS NOT NULL OR %(resolved)s)
+"""
+
+
+async def service_result(
+    unit: WriteUnit, kind: str, key: str, error: str | None, *, resolved: bool = False
+) -> None:
+    """Commit a service result with its own claim, separately from lease settlement.
+
+    A retry can reuse the interrupted item. Only a real result clears its earlier failure.
+    A delivery can also resolve a cursor blocked by a different item (`resolved`).
+    """
+    active = current_work()
+    if active is None or active.item.kind != kind or active.item.key != key:
+        return
+    item = active.item
+    params = {"id": item.id, "lease": item.lease_token}
+    if error is not None:
+        await unit.execute(_SERVICE_FAILURE, params | {"error": stored(error)})
+    elif resolved or item.attempts > 1:
+        await unit.execute(_SERVICE_RECOVERY, params | {"resolved": resolved})
 
 
 def _stored(error: str | None) -> str | None:

@@ -5,7 +5,7 @@ import pytest
 from litwatch import events
 from litwatch.core import Event
 from litwatch.gates.database import DatabaseGate
-from litwatch.store import activity, outbox
+from litwatch.store import activity, outbox, work_history
 from tests.conftest import settled, start
 from tests.sessions import Session, in_read, in_write
 from tests.test_dispatch import Recorder, SetupOnce, delivering, emit, served, turns
@@ -116,5 +116,8 @@ async def test_retry_after_crash_can_clear_a_delivery_failure_on_the_same_item(
     assert await in_write(conn, work.end, next_claim, Outcome.DONE)
     original = (await turns(conn, rec.name))[0]
     assert bool(original["service_error"]) == later_fails and original["recovered_at"]
-    assert original["progress"]["delivery_recoveries"] == 1
+    history = await in_read(conn, work_history.history, turn.id)
+    assert history and history.details[0].service_error == "Event delivery failed"
+    assert bool(history.details[1].service_error) == later_fails
+    assert original["progress"]["service_recoveries"] == 1
     assert rec.seen == ([first] if later_fails else [first, second])

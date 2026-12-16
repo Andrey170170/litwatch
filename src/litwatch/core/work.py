@@ -447,6 +447,7 @@ class Attempt:
     outcome: str | None
     reason: str | None
     next_at: datetime | None
+    service_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -481,3 +482,4 @@ class WorkHistory:
     omitted: int
     missing: int
     details: tuple[Attempt, ...]
+    service_error: str | None = None

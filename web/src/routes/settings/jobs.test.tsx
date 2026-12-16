@@ -237,7 +237,7 @@ it("shows database pressure and diagnostic loss even when the activity reads are
 it("shows item cost and pages attempts and gate events independently", async () => {
   viewport(true);
   const attempt = (n: number): Schemas["Attempt"] => ({
-    attempt: n, queued_at: at, due_at: at, eligible_at: at, admitted_after: "lane", started_at: at,
+    attempt: n, service_error: n === 1 ? "Invalid Brief" : null, queued_at: at, due_at: at, eligible_at: at, admitted_after: "lane", started_at: at,
     batch_until: null, provider_until: null, ended_at: at, outcome: "retry", reason: "pool_timeout", next_at: at,
   });
   const event = (id: number, operation: string): Schemas["ActivityEvent"] => ({
@@ -264,6 +264,7 @@ it("shows item cost and pages attempts and gate events independently", async () 
   expect(within(attempts).getAllByText(/^Attempt #/).map((el) => el.textContent)).toEqual(["Attempt #2", "Attempt #3"]);
   fireEvent.click(within(attempts).getByRole("button", { name: "Older attempts" }));
   expect(await within(attempts).findByText("Attempt #1")).toBeVisible();
+  expect(within(attempts).getByText("Invalid Brief")).toBeVisible();
   expect(within(events).getByText("Database · Checkout")).toBeVisible();
   fireEvent.click(within(events).getByRole("button", { name: "Older gate events" }));
   expect(await within(events).findByText("Database · Connect")).toBeVisible();

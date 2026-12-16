@@ -385,6 +385,11 @@ recovery and latest 100 attempts. Use `--before-attempt N` with the earliest att
 on the page to read the preceding page. `--limit` accepts 1 to 1,000. The `omitted` count covers
 all retained attempts outside the page.
 
+A worker can finish its turn after recording a failed result. Each attempt keeps that
+service failure for 30 days, even if a later attempt succeeds. The item keeps its final
+outcome and recovery summary indefinitely. Taking over an interrupted item alone
+does not clear a failure.
+
 Open **Settings → System → Jobs** to see work that needs attention. The count includes
 pending owner decisions and operational warnings. A red 1+ means the database queue
 is slow and the rest of the count is unavailable. A single nightly occupies one row.

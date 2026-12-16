@@ -160,7 +160,7 @@ export function ItemRow({ item }: { item: Schemas["ActivityItem"] }) {
       </div>
       <div className="activity-item-status">
         <span className={item.outcome === "failed" ? "badt" : undefined}>{state}</span>
-        {item.recovered_at && !item.incident && <span className="activity-recovered">Recovered</span>}
+        {item.recovered_at && !item.incident && item.outcome !== "failed" && <span className="activity-recovered">Recovered</span>}
         <span className="activity-meta mono">{costText(item.cost, item.unknown_charges)}</span>
       </div>
     </li>

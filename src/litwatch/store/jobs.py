@@ -439,6 +439,8 @@ async def progress(
             },
         )
     ).fetchone()
+    if row is not None:
+        await work.service_result(unit, WORK, str(job_id), None)
     await arrange(unit, job_id)
     return row
 
@@ -490,6 +492,9 @@ async def finish(
         """,
         {"state": state, "error": None if error is None else stored(error), "id": job_id},
     )
+    if cur.rowcount and state in ("failed", "done", "stopped"):
+        failure = (error or "Job failed") if state == "failed" else None
+        await work.service_result(unit, WORK, str(job_id), failure)
     await arrange(unit, job_id)
     return cur.rowcount == 1
 
@@ -507,6 +512,8 @@ async def fail(unit: WriteUnit, job_id: int, error: str) -> dict[str, Any] | Non
             (stored(error), job_id),
         )
     ).fetchone()
+    if row is not None:
+        await work.service_result(unit, WORK, str(job_id), error)
     await arrange(unit, job_id)
     return row
 

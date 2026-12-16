@@ -1670,6 +1670,8 @@ export interface components {
             reason: string | null;
             /** Next At */
             next_at: string | null;
+            /** Service Error */
+            service_error?: string | null;
         };
         /**
          * Awaiting
@@ -4663,6 +4665,8 @@ export interface components {
             missing: number;
             /** Details */
             details: components["schemas"]["Attempt"][];
+            /** Service Error */
+            service_error?: string | null;
         };
         /**
          * YamlIn

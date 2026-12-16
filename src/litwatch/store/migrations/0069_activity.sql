@@ -6,3 +6,5 @@ CREATE INDEX work_items_submitted ON work_items(submitted_at);
 -- Completing a turn can mean recording a failed result. It belongs to that
 -- item alone, unlike scope which a resubmitted successor inherits.
 ALTER TABLE work_items ADD COLUMN service_error text;
+-- Keep the failed claim's diagnostic through recovery. It expires with the attempt.
+ALTER TABLE work_attempts ADD COLUMN service_error text;

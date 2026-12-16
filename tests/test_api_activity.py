@@ -398,9 +398,7 @@ async def test_night_date_and_cost_follow_the_run_and_failed_result(activity, co
     assert item["history"]["outcome"] == "done" and item["error"] == "no digests written"
 
 
-async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
-    activity, conn: Session, db
-):
+async def failed_brief(conn: Session, db):
     from litwatch.fulltext.worker import TextPassWorker
     from litwatch.gates.context import Work, working
     from litwatch.store import papers
@@ -411,6 +409,7 @@ async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
     await in_write(conn, papers.upsert, [briefs.P])
     await seed.classify(conn, briefs.P, INTERP.slug)
     await briefs.graded(conn, "central")
+    await conn.execute("UPDATE fulltext_passes SET failed_runs=2 WHERE kind='brief'")
     item = await take(WorkGate(db), ["fulltext"])
     assert item
     fake = FakeArchive()
@@ -420,6 +419,67 @@ async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
     with working(Work(item)):
         worker = TextPassWorker(db, briefs.CONFIG, briefs.archive(fake), writer.gate(briefs.CONFIG))
         assert await worker(item) is None
+    return item, fake
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_only_a_new_brief_resolves_the_failure_after_takeback(
+    activity, conn: Session, db, retry
+):
+    from litwatch.fulltext.worker import TextPassWorker
+    from litwatch.gates.context import Work, working
+    from litwatch.store import telemetry
+    from tests import briefs
+
+    item, fake = await failed_brief(conn, db)
+    path = f"/api/activity/items/{item.id}"
+    error = (await activity.get(path)).json()["error"]
+    assert error
+    if retry:
+        assert (await activity.post(f"/api/settings/fulltext/{item.key}/now")).status_code == 204
+    await conn.execute(
+        "UPDATE work_items SET lease_until=now()-interval '1 minute' WHERE id=%s", (item.id,)
+    )
+    await in_write(conn, queue.take_back, ["fulltext"])
+    again = await take(WorkGate(db), ["fulltext"])
+    assert again and again.id == item.id
+    with working(Work(again)):
+        worker = TextPassWorker(
+            db, briefs.CONFIG, briefs.archive(fake), briefs.Writer().gate(briefs.CONFIG)
+        )
+        assert await worker(again) is None
+    assert await in_write(conn, queue.end, again, work.Outcome.DONE)
+    (row,) = await briefs.passes(conn)
+    assert row["state"] == ("done" if retry else "failed")
+
+    async def result():
+        detail = (await activity.get(path)).json()
+        assert detail["error"] == (None if retry else error)
+        assert bool(detail["history"]["recovered_at"]) == retry
+        group = (
+            await activity.get(f"/api/activity/groups/{detail['group_key']}?failed=true")
+        ).json()
+        assert len(group["items"]) == int(not retry)
+        return detail["history"]
+
+    history = await result()
+    assert [(a["outcome"], a["service_error"]) for a in history["details"]] == [
+        ("interrupted", error),
+        ("done", None),
+    ]
+    await conn.execute(
+        "UPDATE work_attempts SET ended_at=now()-interval '31 days' WHERE work_id=%s", (item.id,)
+    )
+    await in_write(conn, telemetry.summarize_work)
+    assert await in_write(conn, work_history.expire) == 2
+    after = await result()
+    assert after["expired"] == 2 and after["details"] == []
+
+
+async def test_a_failed_brief_is_in_failed_history_after_the_pass_changes(
+    activity, conn: Session, db
+):
+    item, _ = await failed_brief(conn, db)
     assert await in_write(conn, queue.end, item, work.Outcome.DONE)
     await conn.execute("UPDATE fulltext_passes SET last_error=NULL WHERE id=%s", (int(item.key),))
     detail = (await activity.get(f"/api/activity/items/{item.id}")).json()

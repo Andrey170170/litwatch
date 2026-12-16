@@ -61,7 +61,7 @@ async def test_process_failure_keeps_counts_until_the_owner_requeues_it(
     models.analyses[A.title] = {"broken": True}
 
     async def stop(*args, **kwargs):
-        raise RuntimeError("test: failure after analysis recorded its outcome")
+        raise RuntimeError("test: failure after analysis, token=private-canary")
 
     async with models.gate(CONFIG) as gate:
         w = worker.JobWorker(db, CONFIG, gate)
@@ -82,6 +82,12 @@ async def test_process_failure_keeps_counts_until_the_owner_requeues_it(
     old, new = await items_of(conn, jobs.WORK, str(process))
     assert old["progress"] == failed["counts"]
     assert new["progress"] == finished["counts"]
+    assert old["service_error"] == "[private detail withheld]"
+    assert new["service_error"] is None
+    (attempt,) = await rows(
+        conn, "SELECT service_error FROM work_attempts WHERE work_id=%s", old["id"]
+    )
+    assert attempt["service_error"] == old["service_error"]
 
 
 async def test_process_count_updates_both_rows_by_primary_key(db: DatabaseGate):

@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
@@ -371,6 +372,16 @@ async def test_history_reads_only_current_work_and_indexed_attempts(conn: Sessio
             queue._PASSES_ELIGIBLE,
             (datetime.now(UTC),),
             ("work_items_lane_running", "work_attempts_freed"),
+        ),
+        (
+            queue._SERVICE_FAILURE,
+            {"id": item.id, "lease": uuid4(), "error": "invalid"},
+            ("work_items_pkey", "work_attempts_pkey"),
+        ),
+        (
+            queue._SERVICE_RECOVERY,
+            {"id": item.id, "lease": uuid4(), "resolved": False},
+            ("work_items_pkey",),
         ),
         (records._RETAINED, (1, 10, 100), ("work_attempts_pkey",)),
         (records._EXPIRE, (500,), ("work_attempts_ended",)),

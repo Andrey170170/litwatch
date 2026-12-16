@@ -1692,6 +1692,16 @@ async def test_a_class_rerun_fails_its_classifications_for_try_again_and_on_a_tr
         "failed",
         "the taxonomy was edited since; re-run it from there",
     )
+    app = create_app("unused", TOKEN, CONFIG, db=db)
+    async with AppClient(
+        app, base_url="http://test", headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as client:
+        group = (await client.get(f"/api/activity/groups/job:{later}?failed=true")).json()
+        (chunk,) = group["items"]
+        assert chunk["outcome"] == "failed"
+        item = (await client.get(f"/api/activity/items/{chunk['work_id']}")).json()
+        assert item["history"]["outcome"] == "done"
+        assert item["error"] == item["history"]["details"][0]["service_error"] == gone["error"]
 
 
 async def test_a_class_rerun_classifies_again_a_paper_whose_newest_classification_is_elsewhere(

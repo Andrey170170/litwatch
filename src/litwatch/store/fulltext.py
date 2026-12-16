@@ -848,10 +848,7 @@ async def failed(
     clears the owner's Acknowledge. Call it in a transaction that `held` the pass. Its work item,
     if another's, is retired (`_retire`): a failed pass waits for its next run's retry."""
     await _retire(unit, c)
-    # The pass can succeed on a later item. Preserve this attempt's result independently.
-    active = current_work()
-    if active and active.item.kind == work_kind(c.kind) and active.item.key == str(c.id):
-        await work.service_failed(unit, active.item.id, error)
+    await work.service_result(unit, work_kind(c.kind), str(c.id), error)
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'failed', lease_until = NULL, last_error = %(error)s,
@@ -945,6 +942,7 @@ async def done(unit: WriteUnit, c: Claimed, text: TextRead) -> None:
     """The pass wrote what it writes from `text`. Call it in a transaction that `held` it. Its
     work item, if another's, is retired (`_retire`)."""
     await _retire(unit, c)
+    await work.service_result(unit, work_kind(c.kind), str(c.id), None)
     await unit.execute(
         """
         UPDATE fulltext_passes SET state = 'done', lease_until = NULL, last_error = NULL,

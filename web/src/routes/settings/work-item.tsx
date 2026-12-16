@@ -43,7 +43,7 @@ function WorkItem({ id }: { id: number }) {
           <div className="activity-note" data-tone={d.incident || d.error || h.outcome === "failed" ? "alert" : h.state !== "ended" ? "active" : undefined}>
             <div className="activity-note-head">
               <strong>{d.cancelling ? "Cancelling" : d.error && h.outcome === "done" ? "Failed" : itemState(h.state, h.outcome)}</strong>
-              {h.recovered_at && !d.incident && <span className="activity-recovered">Recovered</span>}
+              {h.recovered_at && !d.incident && !d.error && <span className="activity-recovered">Recovered</span>}
               <span className="mono">{costText(d.cost, d.unknown_charges)}</span>
             </div>
             {d.incident && <p><IncidentLine incident={d.incident} /></p>}
@@ -107,6 +107,7 @@ function Attempt({ a }: { a: Schemas["Attempt"] }) {
         ["Started", dateTime(a.started_at)],
         ["Ended", dateTime(a.ended_at)],
         ["Reason", a.reason && activityName(a.reason)],
+        ["Service failure", a.service_error],
         ["Next check", a.next_at?.startsWith("9999-") ? "After child work" : dateTime(a.next_at)],
         ["Batch until", dateTime(a.batch_until)],
         ["Provider until", dateTime(a.provider_until)],

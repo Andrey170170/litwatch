@@ -479,8 +479,11 @@ before restarting. On re-upgrade, check the same IDs in Jobs and compare the ret
 P2 can finish a night without recording the passes it checked. P3 shows only observed links.
 A missing association cannot prove a pass did not run. A pass can have different work items
 at dispatch and at the digest check. Keep both links and count that pass once. P2 also lacks the item-level
-service error that P3 retains for a failed pass or delivery turn. An older Done outcome
-only establishes that the worker completed its turn.
+service error P3 retains for a failed pass, delivery or job chunk. Each claim keeps its
+sanitized failure for 30 days. The item keeps its latest result and recovery summary.
+A P2 worker cannot update this evidence. If it handled a retry during rollback, compare
+the pass, job or cursor with Jobs. An older Done outcome only establishes that the
+worker completed its turn.
 
 P3 records Process counts in the transaction that writes each judgment. P2 can still lose
 a partial chunk's counts on restart. A chunk that straddles the switch can have incomplete

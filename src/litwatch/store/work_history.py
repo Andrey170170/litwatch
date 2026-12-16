@@ -1,7 +1,8 @@
-"""Operational reads of the queue. No key, scope, token, message or result crosses this boundary."""
+"""Operational reads of the queue. No key, scope, token or raw result crosses this boundary."""
 
 from typing import LiteralString
 
+from litwatch.core.privacy import diagnostic
 from litwatch.core.work import DECLARED, Attempt, Incident, WorkHistory, reason_code
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store import work
@@ -22,7 +23,7 @@ _COUNTS = {
     "digests_written",
     "digests_nothing_new",
     "digests_failed",
-    "delivery_recoveries",
+    "service_recoveries",
 }
 
 
@@ -91,7 +92,7 @@ async def incidents(unit: ReadUnit) -> list[Incident]:
 
 _RETAINED = """
 SELECT attempt, queued_at, due_at, eligible_at, admitted_after, started_at, batch_until,
-       provider_until, ended_at, outcome, reason, next_at
+       provider_until, ended_at, outcome, reason, next_at, service_error
 FROM work_attempts WHERE work_id = %s
 AND (ended_at IS NULL OR ended_at > now() - interval '30 days')
 AND attempt < %s
@@ -114,8 +115,8 @@ async def history(
                    w.progress, w.progress_at, {wait_reason()} AS wait_reason,
                    work_deadline(w) AS deadline,
                    w.consecutive_failures, w.failure_since, w.recovered_at, w.attempts,
-                   w.failures, w.interruptions,
-            w.queue_seconds + CASE WHEN w.attempts=0 THEN
+                   w.failures, w.interruptions, w.service_error,
+                   w.queue_seconds + CASE WHEN w.attempts=0 THEN
                        greatest(0,extract(epoch FROM coalesce(w.ended_at,now())-w.submitted_at))
                    WHEN w.state='pending' THEN greatest(0,extract(epoch FROM now()-w.queued_at))
                        ELSE 0 END AS queue_seconds,
@@ -147,7 +148,11 @@ async def history(
     for detail in reversed(rows):
         for key in ("reason", "admitted_after"):
             detail[key] = reason_code(detail[key])
+        if detail["service_error"]:
+            detail["service_error"] = diagnostic(detail["service_error"])
         details.append(Attempt(**detail))
+    if row["service_error"]:
+        row["service_error"] = diagnostic(row["service_error"])
     row["kind"] = kind(row["kind"])
     row["wait_reason"] = reason_code(row["wait_reason"])
     if row["deadline"] is not None:
