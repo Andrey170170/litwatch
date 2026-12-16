@@ -2264,3 +2264,29 @@ async def test_the_day_carries_todays_run_on_today_only(db: Session):
         before = (await http.get(f"/api/digests/days/{today - timedelta(days=1)}")).json()
     assert now["run"]["state"] in ("waiting", "late") and now["run"]["due"].startswith(str(today))
     assert before["run"] is None
+
+
+@pytest.mark.parametrize("succeeds", [False, True])
+async def test_digest_accounting_alone_cannot_resolve_a_failed_attempt(db: Session, gate, succeeds):
+    w = Writer()
+    digest_id = await failed_day(db, w)
+    path = f"/api/digests/{digest_id}/write"
+    async with client(db, w, SCHEDULED) as http:
+        w.failures = [ProviderError("still down")] * 4
+        job_id = (await http.post(path)).json()["job"]["id"]
+        await working.interrupt_after_chunk(
+            db, worker.JobWorker(gate, SCHEDULED, w.gate(SCHEDULED))
+        )
+        assert (await working.job_of(db, job_id))["state"] == "failed"
+        assert (await http.post(path)).json()["job"]["id"] == job_id
+        w.failures = [] if succeeds else [ProviderError("outage continues")] * 4
+        assert await step(worker.JobWorker(gate, SCHEDULED, w.gate(SCHEDULED)))
+
+        (chunk,) = await working.items_of(db, "job", str(job_id))
+        detail = (await http.get(f"/api/activity/items/{chunk['id']}")).json()
+        history = detail["history"]
+        first, second = history["details"]
+        assert first["service_error"] and bool(second["service_error"]) != succeeds
+        assert bool(detail["error"]) != succeeds
+        assert bool(history["recovered_at"]) == succeeds
+        assert history["progress"].get("service_recoveries", 0) == int(succeeds)

@@ -415,10 +415,14 @@ async def progress(
     counts: dict[str, int] | None,
     ladder: dict[str, Any] | None = None,
     deferred: list[str] | None = None,
+    *,
+    advanced: bool = False,
 ) -> dict[str, Any] | None:
     """Record how far the running job got and what its steps recorded so far (a re-run's
     `ladder` and `deferred` papers too, when given); None when it is no longer running (the
     owner ended it). Process results already counted as they committed leave `counts` unset.
+    Only a successful intermediate result (`advanced`) can resolve a prior failure here.
+    A failed attempt can still move the cursor. Single-chunk jobs report success at finish.
     Its chunk's unit is fenced on its item's lease, so a chunk whose item was taken back
     writes nothing. Its next chunk is arranged (`arrange`)."""
     row = await (
@@ -439,7 +443,7 @@ async def progress(
             },
         )
     ).fetchone()
-    if row is not None:
+    if row is not None and advanced:
         await work.service_result(unit, WORK, str(job_id), None)
     await arrange(unit, job_id)
     return row
@@ -492,7 +496,7 @@ async def finish(
         """,
         {"state": state, "error": None if error is None else stored(error), "id": job_id},
     )
-    if cur.rowcount and state in ("failed", "done", "stopped"):
+    if cur.rowcount and state in ("failed", "done"):
         failure = (error or "Job failed") if state == "failed" else None
         await work.service_result(unit, WORK, str(job_id), failure)
     await arrange(unit, job_id)

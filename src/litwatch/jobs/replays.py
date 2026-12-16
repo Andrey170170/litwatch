@@ -126,22 +126,30 @@ async def work(
     async with db.read("replay: resume") as unit:
         r = await replay.resume(unit, config, eval_run)
     tried.difference_update(r.stale)  # a paper whose text changed since is to do again
-    ids = [p for p in r.left if p not in tried][:size]
+    left = r.left
+    ids = [p for p in left if p not in tried][:size]
     before = run.chunk_began()
     await replay.work(db, config, r, run, ids)
     cut = run.gateway.ceiling is not None and run.gateway.ceiling.reached
     if not cut:
         tried.update(ids)
     counts = Counter(job["counts"]) + (run.tally() - before)
-    concluded = len(r.papers) - len(r.left)
+    remaining = r.left
+    concluded = len(r.papers) - len(remaining)
     async with db.write("replay: progress") as unit:
-        after = await jobs_store.progress(unit, job["id"], concluded, dict(counts))
+        after = await jobs_store.progress(
+            unit,
+            job["id"],
+            concluded,
+            dict(counts),
+            advanced=not cut and len(remaining) < len(left),
+        )
     run.chunk_recorded()
     if after is None:
         return Chunk("gone")
     if cut:
         return Chunk("stopped", f"stopped at the ceiling after {concluded} of {len(r.papers)}")
-    if any(p not in tried for p in r.left):
+    if any(p not in tried for p in remaining):
         return Chunk("more")
     async with db.write("replay: finish") as unit:
         await evaluation.finish(unit, eval_run)
