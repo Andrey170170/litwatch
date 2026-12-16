@@ -1,6 +1,6 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
 import { underWay } from "@/lib/jobs";
-import { api, ok, type Schemas } from "./client";
+import { api, ApiError, ok, type Schemas } from "./client";
 
 export type ActivityView = Schemas["ActivityGroup"]["category"] | "all";
 export const ACTIVITY_POLL = 10_000;
@@ -48,6 +48,7 @@ export const passesQuery = (work_id: number) => infiniteQueryOptions({
   getNextPageParam: (last) => last.next_cursor,
   ...cached,
   refetchInterval: ({ state }) => {
+    if (state.error instanceof ApiError && state.error.status === 404) return false;
     if (state.status === "error") return ACTIVITY_POLL;
     const pages = state.data?.pages;
     if (pages?.some((p) => p.night_open || p.passes.some((row) =>
@@ -65,6 +66,7 @@ export const itemQuery = (work_id: number, before_attempt?: number, before_event
   ...cached,
   refetchInterval: ({ state }) => {
     if (before_attempt != null || before_event != null) return false;
+    if (state.error instanceof ApiError && state.error.status === 404) return false;
     // The recorder can flush a final diagnostic after the item ends.
     return state.data?.history.state === "ended" && !state.data.digest_wait?.active ? 60_000 : ACTIVITY_POLL;
   },

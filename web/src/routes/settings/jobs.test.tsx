@@ -86,6 +86,7 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
   const link = await screen.findByRole("link", { name: /^Nightly ·/ });
   expect(params(calls.find((c) => c.url.includes("cursor="))!).get("cursor")).toBe("time|opaque");
   screen.getByRole("main").scrollTop = 180;
+  fireEvent.scroll(screen.getByRole("main"));
   fireEvent.click(link);
   expect(await screen.findByRole("heading", { name: "Nightly steps" })).toBeInTheDocument();
   expect(within(screen.getByRole("complementary")).getByRole("link", { name: "Jobs", current: "page" })).toHaveAttribute("href", "/settings/jobs");
@@ -109,11 +110,11 @@ it("shows every nightly step, pages linked passes, and restores list filter, pag
   const position = vi.spyOn(HTMLAnchorElement.prototype, "getBoundingClientRect")
     .mockReturnValue(new DOMRect(0, 56, 100, 20));
   await act(async () => router.history.back());
-  position.mockRestore();
   const returned = await screen.findByRole("link", { name: /^Nightly ·/ });
   expect(returned).toHaveFocus();
   expect(router.state.location.search).toMatchObject({ view: "nights" });
-  expect(screen.getByRole("main").scrollTop).toBe(236);
+  await waitFor(() => expect(screen.getByRole("main").scrollTop).toBe(236));
+  position.mockRestore();
   expect(calls.filter((c) => params(c).get("view") === "nights")).toHaveLength(2);
 });
 
@@ -412,6 +413,7 @@ it("receives a late diagnostic on a finished item without inventing a digest wai
     await act(async () => { renderApp("/settings/jobs/items/42"); });
     await act(async () => { await vi.advanceTimersByTimeAsync(30); });
     expect(screen.queryByText("Digest wait for text passes")).toBeNull();
+    expect(screen.getByText(/Digest cutoff/)).toBeVisible();
     expect(screen.getByText("No gate events recorded on this page.")).toBeVisible();
     flushed = true;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_050); });

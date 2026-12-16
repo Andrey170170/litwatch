@@ -9,7 +9,7 @@ import { usd } from "@/lib/settings";
 import { Failed } from "./parts";
 import "./jobs.css";
 
-const places = new Map<string, { href: string; top: number; rowTop: number }>();
+const places = new Map<string, { href: string; rowTop: number }>();
 
 export function JobsScreen({ title, sub, ready = true, children }: { title: string; sub?: ReactNode; ready?: boolean; children: ReactNode }) {
   const { href, pathname, state } = useLocation();
@@ -32,11 +32,12 @@ export function JobsScreen({ title, sub, ready = true, children }: { title: stri
       if (focused === document.body || focused === heading.current) {
         opener.focus({ preventScroll: true });
         const scroller = page.closest("main");
-        if (scroller) {
-          scroller.scrollTop = saved.top;
-          // A refresh can move the opener while this page is unmounted.
-          scroller.scrollTop += opener.getBoundingClientRect().top - saved.rowTop;
-        }
+        // Adjust the anchor after the router restores its saved scroll offset.
+        requestAnimationFrame(() => {
+          if (scroller && document.activeElement === opener) {
+            scroller.scrollTop += opener.getBoundingClientRect().top - saved.rowTop;
+          }
+        });
       }
       return true;
     };
@@ -56,7 +57,7 @@ export function JobsScreen({ title, sub, ready = true, children }: { title: stri
     const opener = e.target.closest("a");
     const href = opener?.getAttribute("href");
     if (!opener || !href?.startsWith("/") || href.split("?")[0] === pathname) return;
-    places.set(key, { href, top: e.currentTarget.closest("main")?.scrollTop ?? 0, rowTop: opener.getBoundingClientRect().top });
+    places.set(key, { href, rowTop: opener.getBoundingClientRect().top });
     if (places.size > 12) places.delete(places.keys().next().value!);
   }
 
@@ -167,7 +168,9 @@ export function ItemRow({ item }: { item: Schemas["ActivityItem"] }) {
 }
 
 export function WaitInfo({ night }: { night: Schemas["DigestWait"] }) {
-  if (night.wait_began == null) return null;
+  if (night.wait_began == null) {
+    return night.cutoff ? <p className="activity-meta">Digest cutoff {dateTime(night.cutoff)}</p> : null;
+  }
   return (
     <div className="activity-note">
       <strong>Digest wait for text passes</strong>
