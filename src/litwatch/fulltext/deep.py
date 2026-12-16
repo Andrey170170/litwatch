@@ -47,7 +47,7 @@ from litwatch.core.fulltext import REQUESTED, TextRead
 from litwatch.feedback import word
 from litwatch.fulltext import judged, read, record_in_change, still_wanted
 from litwatch.gates.database import DatabaseGate, WriteUnit
-from litwatch.integrations.deep import Deep, RejectedError
+from litwatch.integrations.deep import Deep, RejectedError, http_failure
 from litwatch.store import fulltext as store_
 from litwatch.store import integrations as cards
 from litwatch.store import night_progress, outbox
@@ -129,7 +129,7 @@ async def _let_go(
                 await store_.release(unit, c)
             else:
                 stopped = "its command stopped while its deep job ran"
-                await store_.let_go(unit, c, stopped, datetime.now(UTC), stopped=True)
+                await store_.let_go(unit, c, stopped, datetime.now(UTC))
         if attempt is not None and left is not None:
             await left(c.paper.id)
     except Exception:
@@ -176,7 +176,13 @@ async def _work_one(
         try:
             job_id = await deep.client.job_for(_key(attempt["id"], c))
         except httpx.HTTPError as exc:
-            return await _service_failed(db, c, attempt["id"], f"finding the deep job: {exc}")
+            return await _service_failed(
+                db,
+                c,
+                attempt["id"],
+                http_failure("Deep lookup failed", exc),
+                detail=f"finding the deep job: {exc}",
+            )
         if job_id is not None:
             await _job_started(db, attempt["id"], job_id)
             attempt = {**attempt, "job_id": job_id}  # followed from when it was submitted
@@ -226,18 +232,31 @@ async def _work_one(
             )
         except httpx.HTTPError as exc:
             # The service may have taken it all the same: found by its key after the pause.
-            return await _service_failed(db, c, attempt_id, f"submitting failed: {exc}")
+            return await _service_failed(
+                db,
+                c,
+                attempt_id,
+                http_failure("Deep submission failed", exc),
+                detail=f"submitting failed: {exc}",
+            )
         await _job_started(db, attempt_id, job_id)
         attempt = {"id": attempt_id, "job_id": job_id, "at": datetime.now(UTC)}
     try:
         outcome = await deep.client.follow(attempt["job_id"], attempt["at"], label=c.paper.id)
     except httpx.HTTPError as exc:
         # The job goes on: followed again by the pass's next claim, after the pause.
-        return await _service_failed(db, c, attempt["id"], f"following the deep job: {exc}")
+        return await _service_failed(
+            db,
+            c,
+            attempt["id"],
+            http_failure("Deep follow failed", exc),
+            detail=f"following the deep job: {exc}",
+        )
     if outcome.still_running:
-        # Past its deadline the job may still run: kept, and followed again after the pause,
-        # never submitted again while it may.
-        return await _service_failed(db, c, attempt["id"], outcome.error or "")
+        # Keep following after the pause. The client generates the deadline reason locally.
+        return await _service_failed(
+            db, c, attempt["id"], outcome.error or "Deep follow deadline reached"
+        )
     if outcome.error or outcome.result is None:
         return await _ended(
             db,
@@ -334,13 +353,16 @@ async def _ended(
     return "card_failed"
 
 
-async def _service_failed(db: DatabaseGate, c: Claimed, attempt_id: int, error: str) -> str:
+async def _service_failed(
+    db: DatabaseGate, c: Claimed, attempt_id: int, reason: str, *, detail: str | None = None
+) -> str:
     """Submitting or following the attempt's job failed: the attempt goes on, and the pass,
     let go still running, is taken by its next claim once the queue's pause is over."""
+    error = detail or reason
     log.warning("%s: the deep service failed: %s; the queue waits %s", c.paper.id, error, PAUSE)
     async with db.write("deep service failed") as unit:
         await cards.service_failed(unit, attempt_id, error)
-        await store_.let_go(unit, c, error, await _pause_end(unit))
+        await store_.let_go(unit, c, error, await _pause_end(unit), reason=reason)
     return "card_service_failed"
 
 

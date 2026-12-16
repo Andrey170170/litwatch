@@ -116,9 +116,20 @@ async def test_healthy_long_deep_wait_is_not_a_recovery(
     assert history and history.recovered_at is None and history.running_seconds >= 1200
 
 
-@pytest.mark.parametrize("failure", ["submit", "archive", "poll"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("submit", "Deep submission failed (HTTP 503)"),
+        ("timeout", "Deep submission failed (timeout)"),
+        ("connection", "Deep follow failed (connection failed)"),
+        ("queued", "Deep follow deadline reached"),
+        ("unreachable", "Deep follow deadline reached (HTTP 503)"),
+        ("archive", "Archive check failed (HTTP 503)"),
+        ("poll", None),
+    ],
+)
 async def test_inline_deep_keeps_the_outage_on_the_executing_command(
-    conn: Session, db: DatabaseGate, failure
+    conn: Session, db: DatabaseGate, failure, reason
 ):
     from litwatch.core import work
     from litwatch.fulltext import deep
@@ -133,7 +144,22 @@ async def test_inline_deep_keeps_the_outage_on_the_executing_command(
     fake = FakeArchive(status="pending" if failure == "poll" else "complete")
     fake.texts[briefs.P.id] = (briefs.P.version, "Full text.")
     provider = FakeDeep(DONE)
-    provider.fail_submits = 1
+    provider.fail_submits = int(failure == "submit")
+    provider.queued = failure == "queued"
+    provider.fail_polls = int(failure == "unreachable")
+    service = make(provider)
+    if failure in ("queued", "unreachable"):
+        service.client.timeout_seconds = 0
+    if failure in ("timeout", "connection"):
+
+        def fail(req: httpx.Request) -> httpx.Response:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("", request=req)
+            if req.method == "GET":
+                raise httpx.ConnectError("private HTTP 503", request=req)
+            return provider.handle(req)
+
+        service.client.http = mock(fail)
     archive = briefs.archive(fake)
     if failure == "archive":
         archive = ArchiveClient(
@@ -143,16 +169,10 @@ async def test_inline_deep_keeps_the_outage_on_the_executing_command(
     claim = await take(WorkGate(db), [cmd.kind])
     assert claim
     with working(Work(claim)):
-        counts = await deep.work(db, archive, make(provider), rules=settling.RULES)
-    assert counts["card_service_failed" if failure == "submit" else "awaiting_text"] == 1
+        counts = await deep.work(db, archive, service, rules=settling.RULES)
+    assert counts["awaiting_text" if failure in ("archive", "poll") else "card_service_failed"] == 1
     assert await in_write(conn, queue.end, claim, work.Outcome.DONE)
     history = await in_read(conn, work_history.history, cmd.id)
     assert history and history.service_error is None
     assert history.progress.get("service_failures", 0) == int(failure != "poll")
-    error = history.details[0].service_error
-    if failure == "poll":
-        assert error is None
-    else:
-        assert error and error.startswith(
-            "Archive check" if failure == "archive" else "Deep submission"
-        )
+    assert history.details[0].service_error == reason

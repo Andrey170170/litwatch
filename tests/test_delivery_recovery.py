@@ -16,7 +16,9 @@ async def _turns(conn: Session, name: str, *states: str) -> bool:
     return [item["state"] for item in await turns(conn, name)] == list(states)
 
 
-@pytest.mark.parametrize("blocker", ["setup", "event", "webdav", "zotero"])
+@pytest.mark.parametrize(
+    "blocker", ["setup", "event", "webdav", "zotero", "archive", "bad_request"]
+)
 async def test_delivery_records_recovery_only_on_the_resolving_turn(
     conn: Session, db: DatabaseGate, blocker: str
 ):
@@ -24,14 +26,22 @@ async def test_delivery_records_recovery_only_on_the_resolving_turn(
     if blocker != "setup":
         import httpx
 
+        from litwatch.archive import ArchiveClient
         from litwatch.integrations.webdav import WebDAVWriter
         from litwatch.integrations.zotero import ZoteroClient
+        from tests import briefs
         from tests.fakes_http import mock
 
         await start(db, rec)
         rec.fail = set(await emit(conn, events.PAPER_SAVED))
 
         async def outage():
+            if blocker in ("archive", "bad_request"):
+                code = 503 if blocker == "archive" else 400
+                async with mock(lambda req: httpx.Response(code)) as http:
+                    await ArchiveClient("http://archive.test", "test", http=http).upsert_paper(
+                        briefs.P
+                    )
             if blocker == "zotero":
                 async with mock(lambda req: httpx.Response(403, text="private HTTP 503")) as http:
                     await ZoteroClient("test", "test", http=http)._get("/items")
@@ -66,7 +76,7 @@ async def test_delivery_records_recovery_only_on_the_resolving_turn(
     assert recovered["id"] == waiting["id"]
     assert failed["service_error"]
     if blocker != "setup":
-        status = 403 if blocker == "zotero" else 503
+        status = {"zotero": 403, "bad_request": 400}.get(blocker, 503)
         assert failed["service_error"] == f"Event delivery failed (HTTP {status})"
     assert recovered["service_error"] is None and ordinary["service_error"] is None
     assert recovered["recovered_at"] is not None

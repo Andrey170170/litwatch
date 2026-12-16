@@ -785,10 +785,11 @@ async def release(unit: WriteUnit, c: Claimed, *, ready: bool = False) -> None:
 
 
 async def let_go(
-    unit: WriteUnit, c: Claimed, error: str, again: datetime, *, stopped: bool = False
+    unit: WriteUnit, c: Claimed, error: str, again: datetime, *, reason: str | None = None
 ) -> None:
     """End the worker's lease on a pass it started, now: it stays running, so no settle drops
-    it, and the next claim takes it over at once, its work item from `again`."""
+    it, and the next claim takes it over at once, its work item from `again`. Only service
+    failures have a safe Work history reason. A stopped command leaves none."""
     row = await (
         await unit.execute(
             "UPDATE fulltext_passes SET lease_until = now(), last_error = %s "
@@ -797,13 +798,8 @@ async def let_go(
         )
     ).fetchone()
     if row is not None and row["job_id"] is None:
-        if not stopped:
-            operation = {
-                "finding the deep job": "Deep lookup failed",
-                "submitting failed": "Deep submission failed",
-                "following the deep job": "Deep follow failed",
-            }.get(error.partition(":")[0], "Deep service failed")
-            await _pass_result(unit, c, transport_failure(operation, error), retry=True)
+        if reason is not None:
+            await _pass_result(unit, c, reason, retry=True)
         await submit(unit, c.id, again)
 
 

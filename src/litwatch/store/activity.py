@@ -26,9 +26,9 @@ _MEMBERS = f"""
 SELECT w.id, w.submitted_at, greatest(w.ended_at,w.progress_at,w.started_at) AS last_at,
        w.state, w.outcome, w.recovered_at, w.parent_id,
        w.kind, r.cost AS night_cost,
-       -- A refused submission never started a Deep job. A skipped find can
-       -- still have paid for a result before the paper changed.
-       CASE WHEN w.kind='links' AND w.cost IS NULL AND (
+       -- A skip or refusal rules out spend on this claim only. Deep can lose
+       -- an earlier claim's submission key on restart.
+       CASE WHEN w.kind='links' AND w.cost IS NULL AND w.attempts=1 AND (
             w.error ~ '^FindError: the deep service refused the find: 4[0-9]{{2}}$'
             OR (w.outcome='done' AND NOT w.result ? 'usage'
                 AND (w.result ? 'skipped' OR w.result ? 'superseded'))

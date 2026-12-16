@@ -637,6 +637,33 @@ async def test_link_finds_keep_the_priced_subtotal(activity, conn: Session, db):
     assert (group["cost"], group["unknown_charges"]) == (0.25, 1)
 
 
+@pytest.mark.parametrize("refused", [True, False])
+async def test_skipping_a_retried_find_cannot_price_an_earlier_send(
+    activity, conn: Session, db, refused
+):
+    item = await in_write(conn, queue.submit, work.FIND, "earlier send")
+    first = await take(WorkGate(db), [item.kind])
+    assert first and await in_write(conn, queue.again, first, reason="provider", failed=True)
+    second = await take(WorkGate(db), [item.kind])
+    assert second and second.id == item.id
+    if refused:
+        assert await in_write(
+            conn,
+            queue.end,
+            second,
+            work.Outcome.FAILED,
+            error="FindError: the deep service refused the find: 422",
+        )
+    else:
+        assert await in_write(
+            conn, queue.end, second, work.Outcome.DONE, result={"skipped": "dismissed"}
+        )
+    detail = (await activity.get(f"/api/activity/items/{item.id}")).json()
+    group = (await activity.get(f"/api/activity/groups/{detail['group_key']}")).json()
+    assert detail["cost"] is None and group["items"][0]["cost"] is None
+    assert group["group"]["cost"] is None and group["group"]["unknown_charges"] == 1
+
+
 async def test_only_a_pass_waiting_on_the_owner_links_to_needs_you(activity, conn: Session, db):
     item, _ = await failed_brief(conn, db)
     path = f"/api/activity/items/{item.id}"

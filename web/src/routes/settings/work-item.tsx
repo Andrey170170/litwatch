@@ -52,7 +52,7 @@ function WorkItem({ id }: { id: number }) {
               ["Paper", d.paper_id && <PaperLink id={d.paper_id} className="activity-link">{d.paper_id}</PaperLink>],
               ["Job", d.job_id],
               ["Pass", d.pass_id],
-              ["Executed by", d.executed_by != null ? <WorkLink id={d.executed_by}>Work #{d.executed_by}</WorkLink> : null],
+              ["Inline execution", d.executed_by != null ? <WorkLink id={d.executed_by}>Work #{d.executed_by}</WorkLink> : null],
               ["Submitted", dateTime(h.submitted_at)],
               ["Not before", h.state === "pending" && h.wait_reason !== "children" && !h.not_before.startsWith("9999-") ? dateTime(h.not_before) : null],
               ["Started", dateTime(h.started_at)],

@@ -11,9 +11,8 @@ from litwatch.core.privacy import diagnostic
 # remote response text, which can itself quote an unrelated HTTP status.
 _STATUS = re.compile(
     r"^(?:(?:ZoteroError|GoneError|WebDAVError|NotionError): (?:GET|POST|PUT|PATCH|DELETE) \S+: "
-    r"|RuntimeError: the webhook answered HTTP |the archive: archive HTTP "
-    r"|(?:finding the deep job|following the deep job|submitting failed): "
-    r"(?:Client|Server) error ')"
+    r"|RuntimeError: the webhook answered HTTP "
+    r"|(?:the archive|ArchiveUnavailable|ArchiveError): archive HTTP )"
     r"([1-5][0-9]{2})\b"
 )
 
