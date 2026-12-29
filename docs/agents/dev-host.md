@@ -1,19 +1,72 @@
-# The owner's server
+# Development hosts and data
 
-This checkout lives on the server that also runs litwatch in production. Production, the v1 deployment and
-development share one Docker daemon and one process table.
+Check `hostname -s` first. Keep edits, builds, tests and sandbox writes on the current development host.
+The dev VM is the primary development and research machine. Zombi is a separate laptop for lighter work.
+Leave room for T3 and local Postgres within its WSL memory budget.
+Dell (`dell-server`) runs production and the authoritative arXiv archive.
 
-## What runs here
+## Local setup
 
-| Name | What | Where |
-| --- | --- | --- |
-| containers `litwatch`, `litwatch-db`, `litwatch-deep` | v1, in production since 2026-10-17; 0.14 stopped on 2026-10-16, kept until N8's P4 (its database dumped to `~/backups/litwatch-0.14-2026-10-16.dump`) | stack `/opt/homelab-config/stacks/litwatch` (its README) |
-| containers `litwatch-v1`, `litwatch-v1-db`, `litwatch-deep-v1` | the first v1's deployment, **stopped** since 2026-10-14 (not removed; its database dumped to `~/backups/litwatch-v1-first-build-2026-10-14.dump`) | stack `/opt/homelab-config/stacks/litwatch-v1` (its README) |
-| container `litwatch-v1-dev` | development Postgres | 127.0.0.1:55432; databases `litwatch` (an adopted copy of 0.14's production), `test` (pytest), `sandbox` (end-to-end runs, below) |
-| user unit `litwatch-sketches` | the UI sketches | port 8791, serving `docs/specs/v1/sketches/` |
+Use each host's own gitignored `.env.v1`. Source it from the checkout root in the shell that runs the commands.
 
-Production and the stopped v1 deployment are touched only when the task is about them; production's database is
-also read, never written, to copy it into the sandbox (below).
+```sh
+set -a; . ./.env.v1; set +a
+env -i HOME="$HOME" PATH="$PATH" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run pytest --strict-markers tests/test_sandbox_refresh.py
+```
+
+- Check that `LITWATCH_DATABASE_URL` selects `litwatch` on `127.0.0.1:55432` and `TEST_DATABASE_URL` selects
+  the disposable `test` database there. Keep `LITWATCH_API_TOKEN` local. Never print secrets or copy Dell's
+  environment files into a development checkout. The CLI fills unset variables from `./.env`, which selects
+  **production on Dell**. On Dell source its `.env.v1` first even for a quick development command.
+- On zombi, `systemctl --user status litwatch-postgres` checks the user service. The local cluster uses UTC.
+  Sourcing `.env.v1` also selects Deep's Node 24 toolchain. Local database and test work needs no Docker or SSH.
+- For sandbox refreshes use a dedicated local development cluster. For native PostgreSQL set
+  `LITWATCH_DEV_PG_SOCKET` in `.env.v1` to its absolute Unix socket directory. The cluster must listen on
+  `127.0.0.1:55432`, with peer administration as the local user and `psql` and `pg_restore` on PATH.
+  Zombi uses `$HOME/.local/share/litwatch`. For Docker leave the variable unset and use the
+  `litwatch-v1-dev` container publishing that same loopback port. Verify which is provisioned on a new host.
+- From a development host check `ssh -oBatchMode=yes -oStrictHostKeyChecking=yes homelab_dell hostname`
+  before using real data. Expect `dell-server`. If unavailable, continue local tests and report the missing
+  real-data check. Production stays on Dell.
+
+## Real data for development
+
+Start with a small window of public metadata. This example rebuilds the local `sandbox` with one weekday
+in the configured categories, then serves that database with the scheduler and integrations off by default.
+
+```sh
+scripts/refresh-sandbox.sh --since 2026-12-21 --until 2026-12-21
+LITWATCH_DATABASE_URL="${LITWATCH_DATABASE_URL%/*}/sandbox" LITWATCH_STRICT_GATES=1 \
+  env -u ANTHROPIC_BASE_URL uv run litwatch serve --port 8766
+```
+
+- The default window is 14 days. Use `--days N` or inclusive `--since` and `--until`. Intake runs
+  `intake archive --here` without a model call. The result has paper metadata. Judgments, saved papers,
+  Deep cards and digests need a production snapshot.
+- On the VM and zombi the script uses `scripts/with-dell-archive.py`. It provides a temporary authenticated
+  loopback endpoint and sends each metadata or search request over SSH. Dell's archive token stays there.
+  Keep downloads, registration and other writes on a [disposable archive](verification.md#integrations-zotero-webdav-deep-archive-webhook).
+  To search from the app, use a temporary config. Leave `url` unset so the helper supplies it.
+
+  ```sh
+  config=$(mktemp -t litwatch-search.XXXXXX)
+  printf '[integrations.archive]\nregister = false\n' > "$config"
+  LITWATCH_CONFIG="$config" LITWATCH_DATABASE_URL="${LITWATCH_DATABASE_URL%/*}/sandbox" LITWATCH_STRICT_GATES=1 \
+    env -u ANTHROPIC_BASE_URL scripts/with-dell-archive.py uv run litwatch serve --port 8766
+  ```
+- Off Dell, run `scripts/refresh-sandbox.sh --production` only when the owner explicitly requests a
+  full local copy on this host. An ordinary verification or shipping request does not authorize that copy.
+  Check the host's disk protection first. The script streams one read-only `pg_dump` from Dell's
+  `litwatch-db` into local Postgres and leaves the private data on disk. It migrates the copy, disconnects
+  open batches and Deep attempts, advances event cursors and ends copied commands and nightlies.
+  Keep the schedule and integrations off for web and migration checks.
+- Refresh before a run that writes. Stop your sandbox server first. The script replaces the target and
+  disconnects its sessions after successfully building the new database. Use `--db NAME` for a separate
+  disposable sandbox and `--env /path/to/main/checkout/.env.v1` from a worktree. If `NAME_next` or
+  `NAME_old` exists, check for an active or interrupted refresh before doing anything with it.
+  Inspect `pg_database` and `pg_stat_activity` on the local development cluster. An interrupted swap
+  can leave the previous database closed to connections or under `NAME_old`. Preserve it until you
+  identify the usable copy. Only remove staging data you know belongs to your failed run.
 
 ## Running litwatch in development
 
@@ -22,11 +75,6 @@ set -a; . ./.env.v1; set +a
 env -u ANTHROPIC_BASE_URL uv run litwatch …
 ```
 
-- `.env` in this checkout points at the **production** database, and every `litwatch` command loads it for any
-  variable not already set. The gitignored `.env.v1` sets `LITWATCH_DATABASE_URL` (dev `litwatch`),
-  `TEST_DATABASE_URL` (dev `test`), `LITWATCH_API_TOKEN`, and the host archive: `LITWATCH_ARCHIVE_URL`
-  (`http://127.0.0.1:8787`) and `LITWATCH_ARCHIVE_TOKEN_FILE` (`/srv/arxiv-work/catalog/api-token`, the file
-  production's stack mounts). Source it first so `.env` only fills in the API keys.
 - Database commands can apply this checkout's migrations automatically; `serve` does. Read-only evaluation commands
   opt out. Point one only at a database built for this checkout's schema or one behind it: a stale copy can fail
   halfway through and stay half-migrated.
@@ -78,22 +126,10 @@ env -u ANTHROPIC_BASE_URL uv run litwatch …
   first. An evaluation's out paths are read on this host, by the command, not by `serve`. `intake archive --here`
   alone runs in the command, with no item, for a database no `serve` works from (a fresh sandbox's); it calls no
   model.
-- The sandbox: `scripts/refresh-sandbox.sh` rebuilds `sandbox` and replaces the old one only once the new one is
-  complete. Its two sources:
-  - `--production`: a copy of production's database (one read-only `pg_dump` in `litwatch-db`, a few seconds),
-    brought to this checkout's schema, with production's open model batches and Deep jobs settled as not followed,
-    every integration's cursor at the end of the copied events, its `serve`'s `workers` rows gone and its open
-    command items ended, so a sandbox `serve` runs none of production's commands. It has the owner's word, verdicts,
-    Deep cards and digests: the source for web checks and data migrations.
-  - by default, the migrations plus the papers of a window read from the archive (`--days 14` by default, or
-    `--since`/`--until`), as the restart builds one, for pipeline runs from nothing. It only reads the archive.
-
-  From a worktree, pass `--env` with the main checkout's `.env.v1`. Point `LITWATCH_DATABASE_URL` at `sandbox` to
-  run against it, and refresh it before a run that writes.
 - Stop only what you started: the PID you captured when starting it, or the owner of your port
   (`ss -H -ltnp 'sport = :8766'`) after checking that `/proc/<pid>/cwd` is your checkout. Never kill by a name or
   path pattern: the production container and other worktrees run `litwatch serve` too.
-- What Deep did: `litwatch deep trace <paper>` prints the paper's Deep attempts and the latest one's trace and
+- On Dell, `litwatch deep trace <paper>` prints the paper's Deep attempts and the latest one's trace and
   review rounds (`--attempt N` another, `--json` the full redacted record), and `litwatch deep notes [--since YYYY-MM-DD]` the
   cards' process notes. Both only read, and never migrate. On production they run inside its container,
   which has its database and configuration:
@@ -103,8 +139,22 @@ env -u ANTHROPIC_BASE_URL uv run litwatch …
   docker exec litwatch litwatch deep notes --since 2026-10-20
   ```
 
-  The container runs the deployed version: the commands are there once P2 of
-  [deep-open-web.md](../plans/deep-open-web.md) is deployed.
-- Zotero: the test account's `LITWATCH_ZOTERO_USER_ID` and `ZOTERO_API_KEY` go in `.env.v1`. `.env` carries the
+- Zotero: the test account's `LITWATCH_ZOTERO_USER_ID` and `ZOTERO_API_KEY` go in `.env.v1`. On Dell, `.env` carries the
   owner's real library ID and key file, and fills them in whenever `.env.v1` doesn't. Before any real Zotero run,
   check that `.env.v1` sets both, and stop if it doesn't.
+
+## Dell only
+
+Dell's development `.env.v1` sets `LITWATCH_ARCHIVE_URL` to `http://127.0.0.1:8787` and
+`LITWATCH_ARCHIVE_TOKEN_FILE` to `/srv/arxiv-work/catalog/api-token`. Refreshes there use the
+host archive directly. Keep the token file on Dell.
+
+| Name | What | Where |
+| --- | --- | --- |
+| containers `litwatch`, `litwatch-db`, `litwatch-deep` | v1, in production since 2026-10-17; 0.14 stopped on 2026-10-16, kept until N8's P4 (its database dumped to `~/backups/litwatch-0.14-2026-10-16.dump`) | stack `/opt/homelab-config/stacks/litwatch` (its README) |
+| containers `litwatch-v1`, `litwatch-v1-db`, `litwatch-deep-v1` | the first v1's deployment, **stopped** since 2026-10-14 (not removed; its database dumped to `~/backups/litwatch-v1-first-build-2026-10-14.dump`) | stack `/opt/homelab-config/stacks/litwatch-v1` (its README) |
+| container `litwatch-v1-dev` | development Postgres | 127.0.0.1:55432; databases `litwatch` (an adopted copy of 0.14's production), `test` (pytest), `sandbox` (end-to-end runs) |
+| user unit `litwatch-sketches` | the UI sketches | port 8791, serving `docs/specs/v1/sketches/` |
+
+On Dell, development and production share a Docker daemon. Leave the production and stopped deployments
+alone unless the task concerns them. Sandbox refreshes only read production.
