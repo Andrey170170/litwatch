@@ -325,9 +325,14 @@ Built between milestones, on whatever structure exists then.
   (`store/quality.py`, `splits_window`), so about 30 a night leave the list unlabelled after one day, their more
   inclusive Fit standing. Agreed direction (2026-10-23): splits out of the count, waiting until labelled, and asked
   on the paper's page and in Calibrate. *Needs shaping.*
-- **Save to Zotero,** in place of syncing grades to collections: file a paper into the owner's own collections with
-  full metadata; shares go share → Process → save, and a shared paper litwatch graded low everywhere counts as a
-  likely miss. *Needs shaping* (which collections, WebDAV PDFs, paperflow).
+- **Save to Zotero and bring Paperflow's manual intake into Litwatch.** When the owner shares a paper, look for
+  an existing copy, offer to process it, then let the owner decide whether to save it. Keep reporting a miss
+  explicit. A shared paper graded low everywhere can still suggest a likely miss. Explore filing saved papers
+  with full metadata, notes and tags in the owner's own Zotero collections in place of syncing grades to collections.
+  Consider the owner's existing personal Notion Papers database as a reading queue for saved papers, separate
+  from the PI's Notion export. Preserve existing pages, reading status and personal notes, and avoid duplicates
+  with the Zotero → Notion workflow. *Needs shaping* (non-arXiv PDFs, WebDAV, Zotero Inbox intake, destination
+  choices and how to hand over existing Paperflow and n8n mappings).
 - **Removing 0.14 and the first v1 deployment** (their stacks and containers; the dumps in `~/backups/` stay). Needs
   the owner's go-ahead.
 - **A Calibrate session whose drawn topic left Focus:** answering it is a 422 now. *Needs a decision* on what an
