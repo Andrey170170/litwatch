@@ -5,7 +5,10 @@ the agent on each change: the real app, on real data, driven the way the owner u
 measures what the models write and decide against the owner's recorded judgments. What only weeks of use can show
 (an interaction that works but doesn't feel right) is left to the owner's use and is not chased here.
 
-The commands below assume the dev setup in [dev-host.md](dev-host.md).
+Use the current dev host and its local databases as described in [dev-host.md](dev-host.md).
+Off Dell, every `--production` step below requires the owner's explicit request for a full local copy on
+that host. Otherwise run the independent checks and report which evidence still needs a snapshot.
+A metadata window alone cannot demonstrate an owner action or a migration of existing verdicts.
 
 ## Kinds of change
 
@@ -122,7 +125,7 @@ The commands below assume the dev setup in [dev-host.md](dev-host.md).
 - **Real Postgres, always.** SQL is never mocked; tests use `TEST_DATABASE_URL`.
 - **Tests see only their own environment.** Run them under `env -i` with `PATH`, `HOME` and `TEST_DATABASE_URL`,
   plus any variable the test needs, so the shell's exports (`ANTHROPIC_BASE_URL`, the archive's settings) don't
-  reach them. That does not keep out `.env` (production): every litwatch command loads `./.env` from the working
+  reach them. Every litwatch command also loads `./.env` (production on Dell) from the working
   directory and fills in whatever is unset, so a test that drives the CLI first changes to a temporary directory
   (`monkeypatch.chdir(tmp_path)`). A delegated implementer or reviewer is told where the URL comes from
   (`TEST_DATABASE_URL` in `.env.v1`, [dev-host.md](dev-host.md)), not handed `.env`; without it, a reviewer stalls.

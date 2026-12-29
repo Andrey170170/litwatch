@@ -73,7 +73,9 @@ schema added to `CONTRACTS` there, then this. CI fails on a generated file that 
 LaTeX parser (`core/outline.py`) or to what litwatch sends deep: `uv run python -m tests.deep_fixtures --rewrite`,
 which rewrites the submissions deep's tests read of it (`deep/tests/fixtures/job-*.json`).
 
-## On the owner's server
+## Development and production hosts
 
-`.env` in this checkout points at the production database, and every `litwatch` command loads it. Before running
-litwatch against any database, or starting or stopping a server, read `docs/agents/dev-host.md`.
+Develop in the current checkout on the dev VM or zombi. Dell holds production and the arXiv archive.
+Read `docs/agents/dev-host.md` before database commands, server changes or accessing Dell. Use local Postgres
+for tests and sandbox writes. Read archive metadata over SSH or refresh a local sandbox for real data.
+Every litwatch command loads `.env`, which points at production on Dell. Keep credentials and host settings local.
