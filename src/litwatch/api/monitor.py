@@ -26,7 +26,7 @@ from litwatch.config import ROLES, Config, secret
 from litwatch.core import FAILED_RUNS
 from litwatch.core.budget import Spend
 from litwatch.core.privacy import diagnostic
-from litwatch.core.work import NIGHTLIES, Incident
+from litwatch.core.work import NIGHTLIES, Harvest, Incident
 from litwatch.events import Integration
 from litwatch.gates.database import DatabaseGate, PoolTimeoutError, ReadUnit
 from litwatch.gates.pressure import DatabasePressure
@@ -146,7 +146,7 @@ class Facts:
     unkeyed: dict[str, str] = field(default_factory=dict)  # provider: why it has no key
     incidents: list[Incident] = field(default_factory=list)
     mcp: McpCalls | None = None  # while /mcp is served
-    intakes: list[dict[str, Any]] = field(default_factory=list)
+    intakes: list[Harvest] = field(default_factory=list)
 
 
 async def facts(
@@ -518,37 +518,37 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     return out
 
 
-def _intake(harvests: list[dict[str, Any]], since: datetime, now: datetime) -> dict[str, Any]:
-    if harvests:
-        latest = harvests[0]
-        if latest["finished_at"] is None and latest["alive"] and not latest["error"]:
-            if now - latest["started_at"] >= INTAKE_GRACE:
-                reason = f"harvest {latest['id']} is still running after 36 hours"
-                return _component("intake", "degraded", reason, now)
-            harvests = harvests[1:]
+def _intake(harvests: list[Harvest], since: datetime, now: datetime) -> dict[str, Any]:
+    running = harvests[0] if harvests and harvests[0].running else None
+    if running:
+        harvests = harvests[1:]
 
-    if not harvests:
+    # A running replacement can add a warning, but only a result clears a failure.
+    run = harvests[0] if harvests else None
+    reasons = []
+    failed = False
+    if run is None:
         if now - since >= INTAKE_GRACE:
-            reason = f"no harvest completed since {since.isoformat()}; expected one within 36 hours"
-            return _component("intake", "degraded", reason, now)
-        return _component("intake", "healthy", None, now)
-
-    run = harvests[0]
-    run_id, finished = run["id"], run["finished_at"]
-    if run["error"] or finished is None:
-        error = run["error"] or "the run's process ended without closing it"
-        reason = f"last harvest {run_id}: {error}; expected it to finish without an error"
-        return _component("intake", "failed", reason, now)
-    if (run["intake"] or {}).get("status") != "complete":
-        reason = f"last harvest {run_id} was incomplete; expected complete intake"
-        return _component("intake", "degraded", reason, now)
-    if now - finished >= INTAKE_GRACE:
-        reason = (
-            f"last harvest {run_id} finished at {finished.isoformat()}; "
+            reasons.append(
+                f"no harvest completed since {since.isoformat()}; expected one within 36 hours"
+            )
+    elif run.error or run.finished_at is None:
+        failed = True
+        error = run.error or "the run's process ended without closing it"
+        reasons.append(
+            f"last harvest {run.run_id}: {error}; expected it to finish without an error"
+        )
+    elif run.coverage != "complete":
+        reasons.append(f"last harvest {run.run_id} was incomplete; expected complete intake")
+    elif now - run.finished_at >= INTAKE_GRACE:
+        reasons.append(
+            f"last harvest {run.run_id} finished at {run.finished_at.isoformat()}; "
             "expected a harvest to finish every 36 hours"
         )
-        return _component("intake", "degraded", reason, now)
-    return _component("intake", "healthy", None, now)
+    if running and now - running.started_at >= INTAKE_GRACE:
+        reasons.append(f"harvest {running.run_id} is still running after 36 hours")
+    status = "failed" if failed else "degraded" if reasons else "healthy"
+    return _component("intake", status, "; ".join(reasons) or None, now)
 
 
 def _pipeline(night: Night | None, now: datetime) -> dict[str, Any]:

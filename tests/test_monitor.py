@@ -641,6 +641,10 @@ async def test_intake_health_reads_harvest_runs_from_the_pause(
     retry = await begin()
     assert "incomplete" in (await intake())["reason"]
     await in_write(conn, runs.finish, retry, error="harvest failed")
+    await conn.execute(
+        "UPDATE runs SET started_at = %s, finished_at = %s WHERE id = %s",
+        (now - timedelta(hours=38), now - timedelta(hours=37), retry),
+    )
     await record("intake-catalog", now, error="catalog failed")
     await record("intake-archive", now, intake={"status": "complete", "source": "archive"})
     await in_write(conn, runs.finish, await started(conn, "intake"), intake={"source": "archive"})
@@ -649,6 +653,12 @@ async def test_intake_health_reads_harvest_runs_from_the_pause(
 
     retry = await begin()
     assert (await intake())["status"] == "failed"
+    await conn.execute(
+        "UPDATE runs SET started_at = %s WHERE id = %s", (now - timedelta(hours=36), retry)
+    )
+    stalled = await intake()
+    assert stalled["status"] == "failed"
+    assert "harvest failed" in stalled["reason"] and "still running" in stalled["reason"]
     await in_write(conn, runs.finish, retry, intake={"status": "complete"}, fetched=0)
     assert (await intake())["status"] == "healthy"
     last = await begin()

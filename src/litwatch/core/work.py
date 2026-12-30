@@ -422,6 +422,22 @@ def reason_code(reason: str | None) -> str | None:
 
 
 @dataclass(frozen=True)
+class Harvest:
+    """One external intake run and its observed coverage and lease state."""
+
+    run_id: int
+    started_at: datetime
+    finished_at: datetime | None
+    alive: bool
+    error: str | None
+    coverage: str | None
+
+    @property
+    def running(self) -> bool:
+        return self.finished_at is None and self.alive and not self.error
+
+
+@dataclass(frozen=True)
 class Incident:
     """One current operational warning. Age is in seconds."""
 
