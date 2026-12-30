@@ -9,6 +9,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from litwatch.core import privacy
+from litwatch.core.work import Harvest
 from litwatch.gates.context import current_work
 from litwatch.gates.database import ReadUnit, WriteUnit
 from litwatch.store.failures import ACTIONABLE
@@ -68,6 +69,27 @@ async def latest(unit: ReadUnit, kind: str) -> dict[str, Any] | None:
             (kind,),
         )
     ).fetchone()
+
+
+async def recent_intakes(unit: ReadUnit, since: datetime) -> list[Harvest]:
+    """The last two `litwatch intake` harvests since the pause began, newest first.
+
+    Harvests hold `nightly` exclusively, so only the newest can be running.
+    Keep the preceding outcome visible until its replacement finishes.
+
+    Catalog-only and archive reads share its run kind, even when they fail before
+    recording intake details. The work item identifies the command in all those states.
+    """
+    rows = await (
+        await unit.execute(
+            f"SELECT r.id AS run_id, r.started_at, r.finished_at, {ALIVE} AS alive, r.error, "
+            "r.intake->>'status' AS coverage FROM runs r JOIN work_items w ON w.id = r.work_id "
+            "WHERE r.kind = 'intake' AND w.kind = 'command:intake' AND r.started_at >= %s "
+            "ORDER BY r.id DESC LIMIT 2",
+            (since,),
+        )
+    ).fetchall()
+    return [Harvest(**row) for row in rows]
 
 
 async def latest_finished(unit: ReadUnit, kind: str) -> dict[str, Any] | None:

@@ -111,6 +111,19 @@ openrouter_monthly = 25
 
 The file in `deploy/` ships with `timezone = "UTC"`: set your own zone.
 
+For an intake-only pause, run `litwatch intake` from a daily external timer and set
+`enabled = false` and `intake_only_since = 2026-12-30T08:00:00Z` under `[schedule]`. Use the
+actual pause start with `Z` or a UTC offset, then restart litwatch to load the configuration.
+During the pause, `/status` ignores nightly failures and nightly-derived pipeline and provider evidence
+from runs that finished before that time. Manual nightlies during the pause still report their
+failures. The `intake` component reports failed or partial harvests. It also warns if the
+first harvest is missing after 36 hours, the last completed harvest is 36 hours old, or a
+harvest has been running for 36 hours. Starting a retry leaves the preceding result in effect
+until the retry finishes. A stalled retry adds a warning and keeps a prior failure visible.
+Catalog-only and archive imports do not count. Run
+history and metrics still include the older nightlies. Remove `intake_only_since` when ending
+the pause.
+
 Models: each role is a `[models.<role>]` section with `provider` (`anthropic` or `openrouter`), `model`, and
 optionally `effort` and `fallbacks`. A role written here replaces its default, fallbacks included; a role left out
 keeps its default. The judge's and the check's model lists must share no lab, and only OpenRouter serves a
