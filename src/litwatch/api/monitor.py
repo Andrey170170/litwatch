@@ -146,7 +146,7 @@ class Facts:
     unkeyed: dict[str, str] = field(default_factory=dict)  # provider: why it has no key
     incidents: list[Incident] = field(default_factory=list)
     mcp: McpCalls | None = None  # while /mcp is served
-    intake: dict[str, Any] | None = None  # latest harvest run since an intake-only pause began
+    intakes: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def facts(
@@ -203,7 +203,7 @@ async def _read(
         deep_failure=await integrations_store.service_failure(conn),
         unkeyed=_unkeyed(),
         incidents=await work_history.incidents(conn),
-        intake=await runs.latest_intake(conn, pause) if pause is not None else None,
+        intakes=await runs.recent_intakes(conn, pause) if pause is not None else [],
     )
 
 
@@ -450,7 +450,7 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     else:
         out.append(_component("nightly", "healthy", None, now))
     if pause is not None:
-        out.append(_intake(f.intake, pause, now))
+        out.append(_intake(f.intakes, pause, now))
 
     # Vergil detects newly failing component IDs. A chronic archive failure
     # must not hide the start of a nightly incident.
@@ -518,24 +518,35 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     return out
 
 
-def _intake(run: dict[str, Any] | None, since: datetime, now: datetime) -> dict[str, Any]:
-    if run is None:
+def _intake(harvests: list[dict[str, Any]], since: datetime, now: datetime) -> dict[str, Any]:
+    if harvests:
+        latest = harvests[0]
+        if latest["finished_at"] is None and latest["alive"] and not latest["error"]:
+            if now - latest["started_at"] >= INTAKE_GRACE:
+                reason = f"harvest {latest['id']} is still running after 36 hours"
+                return _component("intake", "degraded", reason, now)
+            harvests = harvests[1:]
+
+    if not harvests:
         if now - since >= INTAKE_GRACE:
-            reason = f"no harvest since {since.isoformat()}; expected one within 36 hours"
+            reason = f"no harvest completed since {since.isoformat()}; expected one within 36 hours"
             return _component("intake", "degraded", reason, now)
         return _component("intake", "healthy", None, now)
 
-    run_id, started, finished = run["id"], run["started_at"], run["finished_at"]
-    if run["error"] or (finished is None and not run["alive"]):
+    run = harvests[0]
+    run_id, finished = run["id"], run["finished_at"]
+    if run["error"] or finished is None:
         error = run["error"] or "the run's process ended without closing it"
         reason = f"last harvest {run_id}: {error}; expected it to finish without an error"
         return _component("intake", "failed", reason, now)
-    if finished is not None and (run["intake"] or {}).get("status") != "complete":
+    if (run["intake"] or {}).get("status") != "complete":
         reason = f"last harvest {run_id} was incomplete; expected complete intake"
         return _component("intake", "degraded", reason, now)
-    if now - (finished or started) >= INTAKE_GRACE:
-        observed = f"finished at {finished.isoformat()}" if finished else "is still running"
-        reason = f"last harvest {run_id} {observed}; expected a harvest to finish every 36 hours"
+    if now - finished >= INTAKE_GRACE:
+        reason = (
+            f"last harvest {run_id} finished at {finished.isoformat()}; "
+            "expected a harvest to finish every 36 hours"
+        )
         return _component("intake", "degraded", reason, now)
     return _component("intake", "healthy", None, now)
 

@@ -118,7 +118,8 @@ During the pause, `/status` ignores nightly failures and nightly-derived pipelin
 from runs that finished before that time. Manual nightlies during the pause still report their
 failures. The `intake` component reports failed or partial harvests. It also warns if the
 first harvest is missing after 36 hours, the last completed harvest is 36 hours old, or a
-harvest has been running for 36 hours. Catalog-only and archive imports do not count. Run
+harvest has been running for 36 hours. Starting a retry leaves the preceding result in effect
+until the retry finishes. Catalog-only and archive imports do not count. Run
 history and metrics still include the older nightlies. Remove `intake_only_since` when ending
 the pause.
 

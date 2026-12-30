@@ -600,12 +600,16 @@ async def test_intake_health_reads_harvest_runs_from_the_pause(
     since = now - timedelta(days=2)
     monitoring_app.state.config = Config(schedule=Schedule(intake_only_since=since))
 
-    async def record(kind: str, at: datetime, **fields) -> int:
+    async def begin(kind: str = "intake") -> int:
         run = await started(conn, "intake", alive=True)
         await conn.execute(
             "UPDATE work_items SET kind = %s WHERE id = (SELECT work_id FROM runs WHERE id = %s)",
             (f"command:{kind}", run),
         )
+        return run
+
+    async def record(kind: str, at: datetime, **fields) -> int:
+        run = await begin(kind)
         await in_write(conn, runs.finish, run, **fields)
         await conn.execute(
             "UPDATE runs SET started_at = %s, finished_at = %s WHERE id = %s", (at, at, run)
@@ -616,24 +620,38 @@ async def test_intake_health_reads_harvest_runs_from_the_pause(
         return component((await monitor.get("/status")).json(), "intake")
 
     await record("intake", since - timedelta(minutes=1), intake={"status": "complete"})
-    assert "no harvest since" in (await intake())["reason"]
-    await record("intake", now - timedelta(hours=37), intake={"status": "complete"})
+    assert (await intake())["status"] == "degraded"
+    first = await begin()
+    assert "no harvest completed" in (await intake())["reason"]
+    await conn.execute("UPDATE runs SET started_at = %s WHERE id = %s", (since, first))
+    assert "still running" in (await intake())["reason"]
+    await in_write(conn, runs.finish, first, intake={"status": "complete"})
+    assert (await intake())["status"] == "healthy"
+    await conn.execute(
+        "UPDATE runs SET finished_at = %s WHERE id = %s", (now - timedelta(hours=37), first)
+    )
     stale = await intake()
     assert stale["status"] == "degraded" and "36 hours" in stale["reason"]
 
-    await record("intake", now, intake={"status": "partial"})
+    retry = await begin()
+    assert (await intake())["status"] == "degraded"
+    await in_write(conn, runs.finish, retry, intake={"status": "partial"})
     partial = await intake()
     assert partial["status"] == "degraded" and "incomplete" in partial["reason"]
-    await record("intake", now, error="harvest failed")
+    retry = await begin()
+    assert "incomplete" in (await intake())["reason"]
+    await in_write(conn, runs.finish, retry, error="harvest failed")
     await record("intake-catalog", now, error="catalog failed")
     await record("intake-archive", now, intake={"status": "complete", "source": "archive"})
     await in_write(conn, runs.finish, await started(conn, "intake"), intake={"source": "archive"})
     failed = await intake()
     assert failed["status"] == "failed" and "harvest failed" in failed["reason"]
 
-    last = await record("intake", now, intake={"status": "complete"}, fetched=0)
+    retry = await begin()
+    assert (await intake())["status"] == "failed"
+    await in_write(conn, runs.finish, retry, intake={"status": "complete"}, fetched=0)
     assert (await intake())["status"] == "healthy"
-    await conn.execute("UPDATE runs SET finished_at = NULL WHERE id = %s", (last,))
+    last = await begin()
     assert (await intake())["status"] == "healthy"
     await lease_lapses(conn, last)
     dead = await intake()

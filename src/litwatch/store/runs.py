@@ -70,8 +70,11 @@ async def latest(unit: ReadUnit, kind: str) -> dict[str, Any] | None:
     ).fetchone()
 
 
-async def latest_intake(unit: ReadUnit, since: datetime) -> dict[str, Any] | None:
-    """The newest `litwatch intake` harvest since the pause began, with `alive`.
+async def recent_intakes(unit: ReadUnit, since: datetime) -> list[dict[str, Any]]:
+    """The last two `litwatch intake` harvests since the pause began, newest first.
+
+    Harvests hold `nightly` exclusively, so only the newest can be running.
+    Keep the preceding outcome visible until its replacement finishes.
 
     Catalog-only and archive reads share its run kind, even when they fail before
     recording intake details. The work item identifies the command in all those states.
@@ -80,10 +83,10 @@ async def latest_intake(unit: ReadUnit, since: datetime) -> dict[str, Any] | Non
         await unit.execute(
             f"SELECT r.*, {ALIVE} AS alive FROM runs r JOIN work_items w ON w.id = r.work_id "
             "WHERE r.kind = 'intake' AND w.kind = 'command:intake' AND r.started_at >= %s "
-            "ORDER BY r.id DESC LIMIT 1",
+            "ORDER BY r.id DESC LIMIT 2",
             (since,),
         )
-    ).fetchone()
+    ).fetchall()
 
 
 async def latest_finished(unit: ReadUnit, kind: str) -> dict[str, Any] | None:
