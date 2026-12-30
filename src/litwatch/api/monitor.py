@@ -41,6 +41,8 @@ SERVICE = "litwatch"
 JOBS = {"nightly": "classified", "publications": "looked_up"}
 # The owner reads at 09:00; the nightly's deadline is 07:30 by default, its digests done by it.
 READY_AFTER_DEADLINE = timedelta(minutes=90)
+# Daily intake is run by an external timer during an explicit pause.
+INTAKE_GRACE = timedelta(hours=36)
 # Probes run together, inside the ten seconds Prometheus and Vergil wait for an answer.
 PROBE_SECONDS = 3.0
 DATABASE_SECONDS = 3.0
@@ -144,6 +146,7 @@ class Facts:
     unkeyed: dict[str, str] = field(default_factory=dict)  # provider: why it has no key
     incidents: list[Incident] = field(default_factory=list)
     mcp: McpCalls | None = None  # while /mcp is served
+    intake: dict[str, Any] | None = None  # latest harvest run since an intake-only pause began
 
 
 async def facts(
@@ -182,6 +185,7 @@ async def _probed(
 async def _read(
     conn: ReadUnit, now: datetime, config: Config, integrations: list[Integration]
 ) -> Facts:
+    pause = config.schedule.intake_pause(now)
     jobs = {}
     for k in JOBS:
         latest = await runs.latest(conn, k)
@@ -194,11 +198,12 @@ async def _read(
         passes=await fulltext.count_by_state(conn),
         cursors=await outbox.cursors(conn, [i.name for i in events.reacting(integrations)]),
         spend=await budget_lines(conn, config.budget),
-        night=await _night(conn),
+        night=await _night(conn, pause),
         observed=await calls.observations(conn),
         deep_failure=await integrations_store.service_failure(conn),
         unkeyed=_unkeyed(),
         incidents=await work_history.incidents(conn),
+        intake=await runs.latest_intake(conn, pause) if pause is not None else None,
     )
 
 
@@ -215,11 +220,11 @@ def _unkeyed() -> dict[str, str]:
     return out
 
 
-async def _night(conn: ReadUnit) -> Night | None:
+async def _night(conn: ReadUnit, pause: datetime | None) -> Night | None:
     """The latest finished nightly: from its start to its end, its digest wait included. One
     whose process died reads failed on `nightly`, and has no known end."""
     run = await runs.latest_finished(conn, "nightly")
-    if run is None:
+    if run is None or (pause is not None and run["finished_at"] < pause):
         return None
     during = (run["started_at"], run["finished_at"], FAILED_RUNS)
     stopped: dict[str, int] = dict(await failures.stopped_between(conn, *during))
@@ -422,9 +427,12 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     """The status document's components, each with the observed and expected value in its
     reason whenever it is not healthy."""
     now, s, out = f.now, f.status, []
+    pause = config.schedule.intake_pause(now)
+    finished = s.get("finished_at")
+    before_pause = pause is not None and finished is not None and finished < pause
     ok = f.jobs["nightly"].success
     night = due_night(config, now)
-    if s["state"] == "failed":
+    if s["state"] == "failed" and not before_pause:
         out.append(
             _component(
                 "nightly",
@@ -441,6 +449,8 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
         out.append(_component("nightly", "degraded", reason, now))
     else:
         out.append(_component("nightly", "healthy", None, now))
+    if pause is not None:
+        out.append(_intake(f.intake, pause, now))
 
     # Vergil detects newly failing component IDs. A chronic archive failure
     # must not hide the start of a nightly incident.
@@ -506,6 +516,28 @@ def components(f: Facts, config: Config) -> list[dict[str, Any]]:
     if f.mcp is not None:
         out.append(f.mcp.component(now))
     return out
+
+
+def _intake(run: dict[str, Any] | None, since: datetime, now: datetime) -> dict[str, Any]:
+    if run is None:
+        if now - since >= INTAKE_GRACE:
+            reason = f"no harvest since {since.isoformat()}; expected one within 36 hours"
+            return _component("intake", "degraded", reason, now)
+        return _component("intake", "healthy", None, now)
+
+    run_id, started, finished = run["id"], run["started_at"], run["finished_at"]
+    if run["error"] or (finished is None and not run["alive"]):
+        error = run["error"] or "the run's process ended without closing it"
+        reason = f"last harvest {run_id}: {error}; expected it to finish without an error"
+        return _component("intake", "failed", reason, now)
+    if finished is not None and (run["intake"] or {}).get("status") != "complete":
+        reason = f"last harvest {run_id} was incomplete; expected complete intake"
+        return _component("intake", "degraded", reason, now)
+    if now - (finished or started) >= INTAKE_GRACE:
+        observed = f"finished at {finished.isoformat()}" if finished else "is still running"
+        reason = f"last harvest {run_id} {observed}; expected a harvest to finish every 36 hours"
+        return _component("intake", "degraded", reason, now)
+    return _component("intake", "healthy", None, now)
 
 
 def _pipeline(night: Night | None, now: datetime) -> dict[str, Any]:

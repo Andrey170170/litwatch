@@ -70,6 +70,22 @@ async def latest(unit: ReadUnit, kind: str) -> dict[str, Any] | None:
     ).fetchone()
 
 
+async def latest_intake(unit: ReadUnit, since: datetime) -> dict[str, Any] | None:
+    """The newest `litwatch intake` harvest since the pause began, with `alive`.
+
+    Catalog-only and archive reads share its run kind, even when they fail before
+    recording intake details. The work item identifies the command in all those states.
+    """
+    return await (
+        await unit.execute(
+            f"SELECT r.*, {ALIVE} AS alive FROM runs r JOIN work_items w ON w.id = r.work_id "
+            "WHERE r.kind = 'intake' AND w.kind = 'command:intake' AND r.started_at >= %s "
+            "ORDER BY r.id DESC LIMIT 1",
+            (since,),
+        )
+    ).fetchone()
+
+
 async def latest_finished(unit: ReadUnit, kind: str) -> dict[str, Any] | None:
     """The newest run of `kind` that finished, with an error or not. One whose process died has
     no known end, nor its counts."""

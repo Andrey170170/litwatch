@@ -255,6 +255,8 @@ def system_zone() -> tzinfo:
 class Schedule(_Section):
     # Off until cutover: jobs run by hand before then (spec decision 22).
     enabled: bool = False
+    # With the scheduler off, monitor daily external intake from this instant.
+    intake_only_since: datetime | None = None
     # Results are read at 09:00 (docs/plans/model-spend.md).
     nightly: str = "0 2 * * *"
     # Publication lookup for library papers: new saves, and monthly re-checks (spec section 3).
@@ -264,6 +266,17 @@ class Schedule(_Section):
     deadline: time = time(7, 30)
     # The zone the cron times are read in. None is the server's own zone.
     timezone: str | None = None
+
+    @field_validator("intake_only_since")
+    @classmethod
+    def _intake_only_since(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("intake_only_since needs a UTC offset")
+        return value
+
+    def intake_pause(self, now: datetime) -> datetime | None:
+        since = self.intake_only_since
+        return since if not self.enabled and since is not None and since <= now else None
 
     @field_validator("nightly", "publications")
     @classmethod

@@ -7,11 +7,11 @@ from datetime import UTC, datetime, time, timedelta
 
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from litwatch.api import create_app
 from litwatch.api.monitor import Facts, Job, Night, components, create_monitor, due_night, metrics
-from litwatch.config import Config, Models, RoleConfig, Schedule
+from litwatch.config import Config, Models, RoleConfig, Schedule, load
 from litwatch.core import FAILED_RUNS
 from litwatch.core.work import Incident
 from litwatch.llm import CallError, Gateway, ProviderError, Reply, Request, Stop, Usage
@@ -45,10 +45,16 @@ def keys(monkeypatch):
 
 
 @pytest.fixture
-async def monitor(conn: Session):
+def monitoring_app(conn: Session):
     dsn = f"{conn.test_dsn}?options=-csearch_path%3D{conn.test_schema}"
-    app = create_app(dsn, "t0ken")
-    async with AppClient(create_monitor(app), of=app, base_url="http://m") as c:
+    return create_app(dsn, "t0ken")
+
+
+@pytest.fixture
+async def monitor(monitoring_app):
+    async with AppClient(
+        create_monitor(monitoring_app), of=monitoring_app, base_url="http://m"
+    ) as c:
         yield c
 
 
@@ -516,3 +522,119 @@ def test_nightly_failure_stays_visible_among_older_archive_warnings():
     assert "archive" in warnings["work"]
     assert "22 (nightly:analyse)" in warnings["nightly-work"]
     assert "failures" in warnings["nightly-work"]
+
+
+def test_intake_pause_uses_an_offset_in_the_config_file(tmp_path):
+    path = tmp_path / "litwatch.toml"
+    path.write_text("[schedule]\nenabled = false\nintake_only_since = 2026-12-30T08:00:00-08:00\n")
+    schedule = load(path).schedule
+    since = datetime(2026, 12, 30, 16, tzinfo=UTC)
+    assert schedule.intake_pause(since) == since
+    assert schedule.intake_pause(since - timedelta(seconds=1)) is None
+
+    path.write_text("[schedule]\nintake_only_since = 2026-12-30T08:00:00\n")
+    with pytest.raises(ValidationError, match="needs a UTC offset"):
+        load(path)
+
+
+async def test_only_the_explicit_pause_ignores_completed_nightly_history(
+    conn: Session, monitor, monitoring_app, monkeypatch
+):
+    since = datetime.now(UTC) - timedelta(hours=1)
+    await settling.save_tree(conn, TREE)
+    await in_write(conn, papers_store.upsert, PAPERS[:6])
+    for p in PAPERS[:6]:
+        await stop(conn, p)
+    run_id = await started(conn, "nightly")
+    await in_write(conn, runs.finish, run_id, error="old failure", counts={"classified": 42})
+    await conn.execute(
+        "UPDATE runs SET started_at = %s, finished_at = %s WHERE id = %s",
+        (since - timedelta(hours=2), since - timedelta(minutes=1), run_id),
+    )
+    await conn.execute("UPDATE step_failures SET failed_at = %s", (since - timedelta(hours=1),))
+    await conn.execute(
+        "INSERT INTO inference_calls (run_id, operation, request_key, usage, error) "
+        "VALUES (%s, 'brief', 'old', '{\"model\": \"m\", \"via\": \"openrouter\"}', 'timeout')",
+        (run_id,),
+    )
+
+    async def assert_old_failure() -> None:
+        document = (await monitor.get("/status")).json()
+        assert component(document, "nightly")["status"] == "failed"
+        assert component(document, "pipeline")["status"] == "degraded"
+        assert component(document, "provider-openrouter")["status"] == "degraded"
+        assert all(c["id"] != "intake" for c in document["components"])
+
+    await assert_old_failure()
+    monitoring_app.state.config = Config(schedule=Schedule(enabled=True, intake_only_since=since))
+    await assert_old_failure()
+    monitoring_app.state.config = Config(schedule=Schedule(intake_only_since=since))
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    document = (await monitor.get("/status")).json()
+    for name in ("nightly", "pipeline", "provider-openrouter", "intake"):
+        assert component(document, name)["status"] == "healthy"
+    assert component(document, "provider-anthropic")["status"] == "degraded"
+    assert sample((await monitor.get("/metrics")).text, "homelab_job_last_items") == 42
+    assert (await in_read(conn, reading.status))["error"] == "old failure"
+
+    await conn.execute(
+        "INSERT INTO provider_observations (provider, account_error, account_error_at) "
+        "VALUES ('openrouter', 'account: AuthenticationError', now())"
+    )
+    provider = component((await monitor.get("/status")).json(), "provider-openrouter")
+    assert provider["status"] == "degraded" and "account" in provider["reason"]
+
+    manual = await started(conn, "nightly", alive=True)
+    await lease_lapses(conn, manual)
+    nightly = component((await monitor.get("/status")).json(), "nightly")
+    assert nightly["status"] == "failed" and "ended without closing it" in nightly["reason"]
+    await in_write(conn, runs.finish, manual, error="manual failure")
+    nightly = component((await monitor.get("/status")).json(), "nightly")
+    assert nightly["status"] == "failed" and "manual failure" in nightly["reason"]
+
+
+async def test_intake_health_reads_harvest_runs_from_the_pause(
+    conn: Session, monitor, monitoring_app
+):
+    now = datetime.now(UTC)
+    since = now - timedelta(days=2)
+    monitoring_app.state.config = Config(schedule=Schedule(intake_only_since=since))
+
+    async def record(kind: str, at: datetime, **fields) -> int:
+        run = await started(conn, "intake", alive=True)
+        await conn.execute(
+            "UPDATE work_items SET kind = %s WHERE id = (SELECT work_id FROM runs WHERE id = %s)",
+            (f"command:{kind}", run),
+        )
+        await in_write(conn, runs.finish, run, **fields)
+        await conn.execute(
+            "UPDATE runs SET started_at = %s, finished_at = %s WHERE id = %s", (at, at, run)
+        )
+        return run
+
+    async def intake() -> dict:
+        return component((await monitor.get("/status")).json(), "intake")
+
+    await record("intake", since - timedelta(minutes=1), intake={"status": "complete"})
+    assert "no harvest since" in (await intake())["reason"]
+    await record("intake", now - timedelta(hours=37), intake={"status": "complete"})
+    stale = await intake()
+    assert stale["status"] == "degraded" and "36 hours" in stale["reason"]
+
+    await record("intake", now, intake={"status": "partial"})
+    partial = await intake()
+    assert partial["status"] == "degraded" and "incomplete" in partial["reason"]
+    await record("intake", now, error="harvest failed")
+    await record("intake-catalog", now, error="catalog failed")
+    await record("intake-archive", now, intake={"status": "complete", "source": "archive"})
+    await in_write(conn, runs.finish, await started(conn, "intake"), intake={"source": "archive"})
+    failed = await intake()
+    assert failed["status"] == "failed" and "harvest failed" in failed["reason"]
+
+    last = await record("intake", now, intake={"status": "complete"}, fetched=0)
+    assert (await intake())["status"] == "healthy"
+    await conn.execute("UPDATE runs SET finished_at = NULL WHERE id = %s", (last,))
+    assert (await intake())["status"] == "healthy"
+    await lease_lapses(conn, last)
+    dead = await intake()
+    assert dead["status"] == "failed" and "ended without closing it" in dead["reason"]
